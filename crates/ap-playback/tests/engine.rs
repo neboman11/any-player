@@ -2,6 +2,7 @@ mod support;
 use ap_model::{BackendKind, PendingBreak, PlaybackStateType, QueueOps, RepeatMode, SourceType};
 use ap_playback::{
     Backend, BackendEvent, BackendRun, ChangeOrigin, Engine, EngineDeps, EngineEvent, ItemKey,
+    ListeningEvent,
 };
 use async_trait::async_trait;
 use std::sync::{
@@ -109,6 +110,7 @@ impl Backend for Fake {
 }
 struct Rig {
     engine: Engine,
+    listening: tokio::sync::mpsc::UnboundedReceiver<ListeningEvent>,
     local: Arc<Fake>,
     spotify: Arc<Fake>,
     memory: Arc<Memory>,
@@ -121,7 +123,7 @@ impl Rig {
         let local = Fake::new(BackendKind::Local, Arc::clone(&calls));
         let spotify = Fake::new(BackendKind::Spotify, Arc::clone(&calls));
         let gate = Gate::new();
-        let engine = Engine::spawn(EngineDeps {
+        let (engine, listening) = Engine::spawn_recording(EngineDeps {
             backends: vec![local.clone(), spotify.clone()],
             persistence: memory.clone(),
             gate: gate.clone(),
@@ -130,6 +132,7 @@ impl Rig {
         settle().await;
         Self {
             engine,
+            listening,
             local,
             spotify,
             memory,
@@ -150,6 +153,97 @@ impl Rig {
         settle().await;
     }
 }
+async fn listen_for(seconds: u64) {
+    tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+    settle().await;
+}
+
+async fn final_listens(rig: &mut Rig) -> Vec<u128> {
+    rig.engine.finish_listening();
+    let mut listens = Vec::new();
+    while let Some(play) = rig.listening.recv().await {
+        if play.finalized {
+            listens.push(play.listened.as_millis());
+        }
+    }
+    listens
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_entry_repeat_one_and_repeat_all_count_as_separate_plays() {
+    for repeat in [RepeatMode::One, RepeatMode::All] {
+        let mut rig = Rig::new(Arc::default()).await;
+        rig.engine.set_repeat(repeat, ChangeOrigin::User);
+        rig.engine.set_queue(
+            vec![track("song", SourceType::Plex)],
+            0,
+            ChangeOrigin::User,
+            true,
+        );
+        settle().await;
+        listen_for(30).await;
+        let (load_id, _, _) = rig.local.latest();
+        rig.local.event(if repeat == RepeatMode::One {
+            BackendEvent::ItemRepeated { load_id }
+        } else {
+            BackendEvent::RunEnded { load_id }
+        });
+        settle().await;
+        listen_for(30).await;
+        assert_eq!(final_listens(&mut rig).await, [30_000, 30_000]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn backend_reload_and_same_song_sync_replacement_preserve_one_listen() {
+    for source in [SourceType::Plex, SourceType::Spotify] {
+        let mut rig = Rig::new(Arc::default()).await;
+        let song = track("aaAaBbBbCcCcDdDdEeEe12", source);
+        rig.engine
+            .set_queue(vec![song.clone()], 0, ChangeOrigin::User, true);
+        settle().await;
+        listen_for(16).await;
+        let backend = if source == SourceType::Spotify {
+            &rig.spotify
+        } else {
+            &rig.local
+        };
+        let (load_id, _, _) = backend.latest();
+        let uid = rig.engine.player().borrow().current_uid.unwrap();
+        backend.position.store(16_000, Ordering::Relaxed);
+        backend.event(BackendEvent::PlayingChanged {
+            load_id,
+            is_playing: false,
+            buffering: true,
+            by_player: false,
+        });
+        settle().await;
+        listen_for(5).await;
+        backend.event(BackendEvent::ItemStarted {
+            load_id,
+            key: ItemKey::Song(uid),
+        });
+        backend.event(BackendEvent::PlayingChanged {
+            load_id,
+            is_playing: true,
+            buffering: false,
+            by_player: false,
+        });
+        settle().await;
+        listen_for(15).await;
+        rig.engine.set_queue(
+            vec![song, track("other", SourceType::Plex)],
+            0,
+            ChangeOrigin::Sync,
+            true,
+        );
+        settle().await;
+        assert_ne!(rig.engine.player().borrow().current_uid, Some(uid));
+        listen_for(15).await;
+        assert_eq!(final_listens(&mut rig).await, [46_000]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn paused_restore_first_play_keeps_position() {
     let memory = Arc::new(Memory::default());

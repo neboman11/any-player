@@ -358,12 +358,7 @@ async fn gapless_boundaries_at_consumed_sample_and_repeat_one() {
                 .any(|e| matches!(e, BackendEvent::Error { .. })),
             "{repeated:?}"
         );
-        if repeated
-            .iter()
-            .filter(|e| matches!(e, BackendEvent::ItemStarted { load_id: 10, .. }))
-            .count()
-            >= 2
-        {
+        if repeated.contains(&BackendEvent::ItemRepeated { load_id: 10 }) {
             break;
         }
     }
@@ -372,8 +367,9 @@ async fn gapless_boundaries_at_consumed_sample_and_repeat_one() {
             .iter()
             .filter(|e| matches!(e, BackendEvent::ItemStarted { load_id: 10, .. }))
             .count(),
-        2
+        1
     );
+    assert!(repeated.contains(&BackendEvent::ItemRepeated { load_id: 10 }));
     assert!(
         !repeated
             .iter()

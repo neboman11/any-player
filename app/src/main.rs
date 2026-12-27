@@ -191,7 +191,8 @@ fn production_inner(runtime: &tokio::runtime::Runtime) -> Result<(), Box<dyn std
             settings.set_tray_available(availability.load(std::sync::atomic::Ordering::Relaxed));
         },
     );
-    slint::run_event_loop_until_quit()?;
-    runtime.block_on(services.engine.flush());
+    let result = slint::run_event_loop_until_quit();
+    runtime.block_on(services.shutdown());
+    result?;
     Ok(())
 }

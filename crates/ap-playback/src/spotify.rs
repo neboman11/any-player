@@ -469,6 +469,9 @@ impl Actor {
         origin: ChangeOrigin,
         adopt: bool,
     ) -> Result<(), SpotifyError> {
+        if self.a().playing {
+            self.report(false, false);
+        }
         self.device = self.devices.resolve(origin).await?;
         let snapshot = self.api.current_playback().await?;
         if snapshot.as_ref().is_some_and(|s| s.shuffle) {
@@ -840,6 +843,19 @@ impl Actor {
             self.stopped_count = 0;
         }
         let a = self.a();
+        // Connect provides snapshots, not repeat events. Explicit seeks and every reload/retry
+        // clear raw_position; only a playing near-end to near-start wrap signals repeat-one.
+        let since_progress =
+            i64::try_from(self.progress_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let wrap_window = since_progress.saturating_add(DRIFT_TOLERANCE_MS);
+        let repeated = self.repeat
+            && !changed
+            && a.playing
+            && s.is_playing
+            && duration > 0
+            && self.raw_position > s.position_ms
+            && duration.saturating_sub(self.raw_position) <= wrap_window
+            && s.position_ms <= wrap_window;
         let state_changed = a.playing != s.is_playing;
         if !s.is_playing
             && self.playing_seen
@@ -870,11 +886,15 @@ impl Actor {
             self.progress_at = Instant::now();
         }
         if changed
+            || repeated
             || state_changed
             || (a.position() - s.position_ms).abs() > DRIFT_TOLERANCE_MS
             || a.duration != duration
         {
             self.anchor(s.position_ms, duration, s.is_playing);
+            if repeated {
+                self.emit(BackendEvent::ItemRepeated { load_id: self.load });
+            }
             self.position_event();
         }
         Ok(())

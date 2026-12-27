@@ -282,6 +282,7 @@ dependencies = [
  "ap-sync",
  "arboard",
  "async-trait",
+ "chrono",
  "dirs",
  "i-slint-backend-testing",
  "image",
@@ -306,6 +307,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "tray-icon",
+ "uuid",
  "wiremock",
 ]
 

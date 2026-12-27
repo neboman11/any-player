@@ -22,6 +22,30 @@ pub const ANY_PLAYER_STATE_FORMAT: &str = "any-player-state";
 pub const ANY_PLAYER_STATE_VERSION: i32 = 1;
 pub const CONFIG_EXPORT_VERSION: i32 = 1;
 pub const ENCRYPTION_ALGORITHM: &str = "AES-256-GCM";
+
+/// A qualifying song play sent to the listening-history endpoint.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Play {
+    pub id: String,
+    pub source: SourceType,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub image_url: Option<String>,
+    pub started_at: String,
+    pub ended_at: String,
+    pub utc_offset_minutes: i32,
+    pub listened_ms: i64,
+}
+
+/// The append-only listening-history endpoint's request, not a sync namespace.
+#[derive(Serialize)]
+pub struct PlaysUpload<'a> {
+    pub client_id: &'a str,
+    pub plays: &'a [Play],
+}
 pub const ENCRYPTION_KDF: &str = "PBKDF2-HMAC-SHA256";
 
 fn default_format() -> String {

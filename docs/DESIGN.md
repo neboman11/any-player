@@ -541,6 +541,17 @@ clients interoperate against the same account.
   - There is no internet reachability probe, so LAN-only sync servers work. This matches Android's
     `NET_CAPABILITY_INTERNET` check.
 
+**Your Year.** Desktop records real listening time while a song is playing, excluding pauses,
+buffering, seeks and DJ audio. At half the song's duration or 30 seconds, whichever comes first
+(30 seconds if unknown), it writes a checkpoint to `play_outbox` (migration 2 → 3).
+It finalizes at the song boundary or on quit; startup finalizes unfinished checkpoints using the
+last saved time. Each natural repeat is a separate play.
+
+The outbox posts finalized plays to `POST /v1/plays` with stable UUIDs using the configured sync
+server, token and client ID, regardless of selected sync domains. With no server, plays wait
+locally. Transient failures retry with backoff, and only Spotify plays include artwork. Demo
+mode does not record or upload; desktop has no review screen.
+
 ### 9.2 Engine behavior
 
 The behavior follows Android §5.5 point by point:

@@ -41,7 +41,7 @@ use symphonia::core::{
     meta::MetadataOptions,
     probe::Hint,
 };
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocalError {
@@ -270,6 +270,7 @@ impl AudioSink for CaptureSink {
 }
 struct Shared {
     playing: AtomicBool,
+    rendering: AtomicBool,
     normalization: AtomicBool,
     volume: AtomicI32,
     repeat: AtomicBool,
@@ -281,6 +282,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             playing: AtomicBool::new(false),
+            rendering: AtomicBool::new(false),
             normalization: AtomicBool::new(false),
             volume: AtomicI32::new(100),
             repeat: AtomicBool::new(false),
@@ -360,7 +362,6 @@ impl LocalBackend {
                     },
                     ended: false,
                     prefetch: None,
-                    output_events: None,
                     next_default_check: std::time::Instant::now(),
                     default_name: None,
                     audible: None,
@@ -453,8 +454,9 @@ impl Backend for LocalBackend {
 fn render(
     mut consumer: Consumer<Message>,
     shared: Arc<Shared>,
-    events: std::sync::mpsc::SyncSender<BackendEvent>,
+    events: mpsc::Sender<BackendEvent>,
     format: OutputFormat,
+    load_id: u64,
 ) -> Render {
     let mut gain = 1.0_f32;
     let mut applied = 0.0_f32;
@@ -467,11 +469,25 @@ fn render(
         if !shared.playing.load(Ordering::Acquire) {
             return;
         }
+        let mut rendering = shared.rendering.load(Ordering::Acquire);
         for sample in output.iter_mut() {
             loop {
                 let message = pending.take().or_else(|| consumer.pop().ok());
                 match message {
                     Some(Message::Sample(value)) => {
+                        if !rendering
+                            && events
+                                .try_send(BackendEvent::PlayingChanged {
+                                    load_id,
+                                    is_playing: true,
+                                    buffering: false,
+                                    by_player: false,
+                                })
+                                .is_ok()
+                        {
+                            rendering = true;
+                            shared.rendering.store(true, Ordering::Release);
+                        }
                         #[allow(clippy::cast_precision_loss)]
                         let next = shared.volume.load(Ordering::Relaxed) as f32 / 100.0
                             * if shared.normalization.load(Ordering::Relaxed) {
@@ -503,35 +519,37 @@ fn render(
                         position,
                         duration,
                         gain: next_gain,
-                    }) => match events.try_send(event) {
-                        Ok(()) => {
-                            gain = next_gain;
-                            channel = 0;
-                            shared.position.store(position, Ordering::Release);
-                            shared.duration.store(duration, Ordering::Release);
+                    }) => {
+                        shared.position.store(position, Ordering::Release);
+                        shared.duration.store(duration, Ordering::Release);
+                        match events.try_send(event) {
+                            Ok(()) => {
+                                gain = next_gain;
+                                channel = 0;
+                            }
+                            Err(mpsc::error::TrySendError::Full(event)) => {
+                                pending = Some(Message::Boundary {
+                                    event,
+                                    position,
+                                    duration,
+                                    gain: next_gain,
+                                });
+                                return;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
                         }
-                        Err(std::sync::mpsc::TrySendError::Full(event)) => {
-                            pending = Some(Message::Boundary {
-                                event,
-                                position,
-                                duration,
-                                gain: next_gain,
-                            });
-                            return;
-                        }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
-                    },
+                    }
                     Some(Message::Position(event)) => {
                         if let BackendEvent::PositionDiscontinuity { duration_ms, .. } = &event {
                             shared.duration.store(*duration_ms, Ordering::Release);
                         }
                         match events.try_send(event) {
                             Ok(()) => {}
-                            Err(std::sync::mpsc::TrySendError::Full(event)) => {
+                            Err(mpsc::error::TrySendError::Full(event)) => {
                                 pending = Some(Message::Position(event));
                                 return;
                             }
-                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
                         }
                     }
                     Some(Message::End(event)) => {
@@ -539,14 +557,28 @@ fn render(
                             Ok(()) => {
                                 shared.playing.store(false, Ordering::Release);
                             }
-                            Err(std::sync::mpsc::TrySendError::Full(event)) => {
+                            Err(mpsc::error::TrySendError::Full(event)) => {
                                 pending = Some(Message::End(event));
                             }
-                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
                         }
                         return;
                     }
-                    None => return,
+                    None => {
+                        if rendering
+                            && events
+                                .try_send(BackendEvent::PlayingChanged {
+                                    load_id,
+                                    is_playing: false,
+                                    buffering: true,
+                                    by_player: false,
+                                })
+                                .is_ok()
+                        {
+                            shared.rendering.store(false, Ordering::Release);
+                        }
+                        return;
+                    }
                 }
             }
         }
@@ -805,25 +837,38 @@ struct Worker {
     format: OutputFormat,
     ended: bool,
     prefetch: Option<ItemKey>,
-    output_events: Option<std::sync::mpsc::Receiver<BackendEvent>>,
     next_default_check: std::time::Instant,
     default_name: Option<String>,
-    audible: Option<ItemKey>,
+    audible: Option<Arc<Mutex<Option<ItemKey>>>>,
 }
 impl Worker {
     fn emit(&self, event: BackendEvent) {
         let _ = self.events.send(event);
     }
+    fn stop_output(&mut self) {
+        if let Some(audible) = self.audible.take() {
+            *audible.lock().expect("audible item poisoned") = None;
+        }
+        self.stream = None;
+    }
     fn stop(&mut self) {
         self.shared.playing.store(false, Ordering::Release);
-        self.stream = None;
+        self.stop_output();
         self.producer = None;
         self.decoder = None;
         self.messages.clear();
-        self.output_events = None;
+    }
+    fn audible_index(&self) -> Option<usize> {
+        let key = self
+            .audible
+            .as_ref()?
+            .lock()
+            .expect("audible item poisoned")
+            .clone()?;
+        self.run.iter().position(|i| i.key() == key)
     }
     fn start_stream(&mut self) -> Result<(), LocalError> {
-        self.stream = None;
+        self.shared.rendering.store(false, Ordering::Release);
         self.format = self.sink.format(self.device.as_deref())?;
         self.shared
             .sample_rate
@@ -831,19 +876,34 @@ impl Worker {
         let (producer, consumer) = RingBuffer::new(
             self.format.sample_rate as usize * usize::from(self.format.channels) / 2,
         );
-        let (tx, rx) = std::sync::mpsc::sync_channel(64);
-        self.output_events = Some(rx);
+        let (tx, mut rx) = mpsc::channel(64);
+        let audible = Arc::new(Mutex::new(self.run.get(self.index).map(RunItem::key)));
+        self.audible = Some(audible.clone());
+        let events = self.events.clone();
+        // A decoder blocked on I/O must not delay notification that its audio buffer ran dry.
+        self.runtime.spawn(async move {
+            while let Some(event) = rx.recv().await {
+                let mut key = audible.lock().expect("audible item poisoned");
+                if key.is_none() {
+                    break;
+                }
+                if let BackendEvent::ItemStarted { key: next, .. } = &event {
+                    *key = Some(next.clone());
+                }
+                let _ = events.send(event);
+            }
+        });
         self.lost.store(false, Ordering::Release);
         self.stream = Some(self.sink.start(
             self.device.as_deref(),
-            render(consumer, self.shared.clone(), tx, self.format),
+            render(consumer, self.shared.clone(), tx, self.format, self.load),
             self.lost.clone(),
         )?);
         self.producer = Some(producer);
         self.default_name = self.sink.default_device_name();
         Ok(())
     }
-    fn open(&mut self, position: i64) -> Result<(), LocalError> {
+    fn open(&mut self, position: i64, repeated: bool) -> Result<(), LocalError> {
         let item = self
             .run
             .get(self.index)
@@ -883,9 +943,13 @@ impl Worker {
                 .block_on(self.persistence.put_track_gain(&key, gain));
             decoded.skip_to(position);
         }
-        let event = BackendEvent::ItemStarted {
-            load_id: self.load,
-            key: item.key(),
+        let event = if repeated {
+            BackendEvent::ItemRepeated { load_id: self.load }
+        } else {
+            BackendEvent::ItemStarted {
+                load_id: self.load,
+                key: item.key(),
+            }
         };
         self.messages.push_back(Message::Boundary {
             event,
@@ -919,9 +983,18 @@ impl Worker {
     }
     fn restart(&mut self, position: i64) -> Result<(), LocalError> {
         let playing = self.shared.playing.swap(false, Ordering::AcqRel);
+        self.stop_output();
+        if playing {
+            self.emit(BackendEvent::PlayingChanged {
+                load_id: self.load,
+                is_playing: false,
+                buffering: true,
+                by_player: false,
+            });
+        }
         self.messages.clear();
         self.start_stream()?;
-        self.open(position)?;
+        self.open(position, false)?;
         self.shared.playing.store(playing, Ordering::Release);
         self.emit(BackendEvent::PositionDiscontinuity {
             load_id: self.load,
@@ -934,12 +1007,15 @@ impl Worker {
         match command {
             Command::Transport(playing) => {
                 self.shared.playing.store(playing, Ordering::Release);
-                self.emit(BackendEvent::PlayingChanged {
-                    load_id: self.load,
-                    is_playing: playing,
-                    buffering: false,
-                    by_player: false,
-                });
+                if !playing {
+                    self.shared.rendering.store(false, Ordering::Release);
+                    self.emit(BackendEvent::PlayingChanged {
+                        load_id: self.load,
+                        is_playing: false,
+                        buffering: false,
+                        by_player: false,
+                    });
+                }
             }
             Command::Load(id, run, index, position, play) => {
                 self.stop();
@@ -947,16 +1023,9 @@ impl Worker {
                 self.run = run.items;
                 self.index = index;
                 self.prefetch = None;
-                self.audible = self.run.get(index).map(RunItem::key);
                 self.start_stream()?;
-                self.open(position)?;
+                self.open(position, false)?;
                 self.shared.playing.store(play, Ordering::Release);
-                self.emit(BackendEvent::PlayingChanged {
-                    load_id: id,
-                    is_playing: play,
-                    buffering: false,
-                    by_player: false,
-                });
             }
             Command::Upcoming(id, run, current) if id == self.load => {
                 // Already-decoded look-ahead can contain removed items. Rebuild from consumed
@@ -988,7 +1057,7 @@ impl Worker {
             }
             Command::Seek(position) => {
                 // Resolve current audible item, not the decoder's preloaded next item.
-                if let Some(index) = self.run.iter().position(|i| Some(i.key()) == self.audible) {
+                if let Some(index) = self.audible_index() {
                     self.index = index;
                 }
                 self.restart(position.max(0))?;
@@ -1000,6 +1069,9 @@ impl Worker {
             Command::Device(name) => {
                 self.device = name;
                 if !self.run.is_empty() {
+                    if let Some(index) = self.audible_index() {
+                        self.index = index;
+                    }
                     self.restart(self.position())?;
                 }
             }
@@ -1064,7 +1136,7 @@ impl Worker {
                     self.index += 1;
                 }
                 if self.index < self.run.len() {
-                    self.open(0)?;
+                    self.open(0, repeat)?;
                 } else {
                     self.ended = true;
                     self.messages
@@ -1142,16 +1214,6 @@ impl Worker {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            while let Some(event) = self
-                .output_events
-                .as_ref()
-                .and_then(|rx| rx.try_recv().ok())
-            {
-                if let BackendEvent::ItemStarted { key, .. } = &event {
-                    self.audible = Some(key.clone());
-                }
-                self.emit(event);
-            }
             if self.stream.is_some() {
                 if self.lost.swap(false, Ordering::AcqRel) {
                     self.shared.playing.store(false, Ordering::Release);
@@ -1161,8 +1223,7 @@ impl Worker {
                         buffering: false,
                         by_player: true,
                     });
-                    if let Some(index) = self.run.iter().position(|i| Some(i.key()) == self.audible)
-                    {
+                    if let Some(index) = self.audible_index() {
                         self.index = index;
                     }
                     if let Err(error) = self.restart(self.position()) {
@@ -1173,9 +1234,7 @@ impl Worker {
                     self.next_default_check = std::time::Instant::now() + Duration::from_secs(1);
                     let name = self.sink.default_device_name();
                     if name != self.default_name {
-                        if let Some(index) =
-                            self.run.iter().position(|i| Some(i.key()) == self.audible)
-                        {
+                        if let Some(index) = self.audible_index() {
                             self.index = index;
                         }
                         if let Err(error) = self.restart(self.position()) {

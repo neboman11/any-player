@@ -261,6 +261,36 @@ async fn unknown_before_playing_does_not_end() {
     );
 }
 #[tokio::test(start_paused = true)]
+async fn same_track_wrap_is_repeat_but_seek_to_start_is_not() {
+    let (api, _, _, backend) = rig();
+    api.state(Some(state(ID, 58_000, true)));
+    let mut events = backend.subscribe();
+    backend.set_repeat_one(true).await;
+    backend
+        .load(8, run(&[ID]), 0, 58_000, true, ChangeOrigin::User)
+        .await;
+
+    api.state(Some(state(ID, 59_000, true)));
+    tick(1000).await;
+    api.state(Some(state(ID, 100, true)));
+    tick(1000).await;
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| event == BackendEvent::ItemRepeated { load_id: 8 })
+    );
+
+    api.state(Some(state(ID, 59_500, true)));
+    tick(2000).await;
+    backend.seek_to(0).await;
+    api.state(Some(state(ID, 100, true)));
+    tick(1000).await;
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| event == BackendEvent::ItemRepeated { load_id: 8 })
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn end_lead_pauses_before_run_end() {
     let (api, _, _, backend) = rig();
     api.state(Some(state(ID, 59_000, true)));

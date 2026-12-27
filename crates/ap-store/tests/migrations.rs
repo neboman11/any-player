@@ -9,7 +9,8 @@ use ap_store::rusqlite::Connection;
 use ap_store::{Db, StoreError};
 use common::{LegacySchema, TestEnv, dump, write_legacy_db};
 
-const NEW_TABLES: [&str; 10] = [
+const NEW_TABLES: [&str; 11] = [
+    "play_outbox",
     "settings",
     "queue_entries",
     "queue_meta",
@@ -47,6 +48,29 @@ fn count(db: &Db, sql: &'static str) -> impl Future<Output = i64> {
             .await
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn migrating_version_two_preserves_settings_and_adds_an_empty_outbox() {
+    let env = TestEnv::new();
+    let path = env.paths.db_path();
+    drop(env.db().await);
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "DROP TABLE IF EXISTS play_outbox;
+         INSERT INTO settings VALUES ('sentinel', '42');
+         PRAGMA user_version=2;",
+    )
+    .unwrap();
+    drop(old);
+
+    let db = Db::open(&path).await.unwrap();
+    assert_eq!(pragma_i64(&path, "user_version"), 3);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM play_outbox").await, 0);
+    assert_eq!(
+        count(&db, "SELECT value + 0 FROM settings WHERE key = 'sentinel'").await,
+        42
+    );
 }
 
 #[tokio::test]

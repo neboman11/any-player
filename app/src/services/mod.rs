@@ -3,6 +3,7 @@ pub mod dj;
 pub mod library;
 pub mod persistence;
 pub mod playback;
+mod plays;
 pub mod providers;
 pub mod settings;
 pub mod spotify;
@@ -38,6 +39,7 @@ pub struct ProductionServices {
     dj: Arc<dj::DjAdapter>,
     sync: Arc<sync::SyncAdapter>,
     sync_engine: ap_sync::SyncEngine,
+    play_history: plays::PlayHistory,
     catalog: ap_library::CatalogRepository,
     deferred: std::sync::atomic::AtomicBool,
 }
@@ -46,6 +48,9 @@ impl ProductionServices {
         paths.ensure_dirs().map_err(error)?;
         let legacy_db = crate::startup::legacy_schema_present(&paths.db_path());
         let db = Db::open(paths.db_path()).await.map_err(error)?;
+        db.call(|c| ap_store::play_outbox::recover(c))
+            .await
+            .map_err(error)?;
         let report = ap_store::legacy::run_first_run_migrations(&db, paths)
             .await
             .map_err(error)?;
@@ -96,7 +101,7 @@ impl ProductionServices {
             api,
             providers.devices.clone(),
         ));
-        let engine = Engine::spawn(EngineDeps {
+        let (engine, listening) = Engine::spawn_recording(EngineDeps {
             backends: vec![local.clone(), spotify],
             persistence: persistence.clone(),
             gate: providers.clone(),
@@ -139,6 +144,12 @@ impl ProductionServices {
             providers: providers.clone(),
             network: ap_sync::network_availability(),
         });
+        let play_history = plays::PlayHistory::start(
+            db.clone(),
+            settings_store.clone(),
+            secrets.clone(),
+            listening,
+        );
         let sync = sync::SyncAdapter::new(sync_engine.clone(), settings_store.clone(), secrets);
         Ok(Arc::new(Self {
             playback: playback::PlaybackAdapter::new(engine.clone()),
@@ -152,6 +163,7 @@ impl ProductionServices {
             dj,
             sync,
             sync_engine,
+            play_history,
             catalog,
             deferred: std::sync::atomic::AtomicBool::new(false),
         }))
@@ -167,6 +179,12 @@ impl ProductionServices {
             sync: self.sync.clone(),
         }
     }
+    pub async fn shutdown(&self) {
+        self.engine.finish_listening();
+        self.play_history.finish().await;
+        self.engine.flush().await;
+    }
+
     pub fn start_deferred(self: &Arc<Self>) {
         if self
             .deferred
