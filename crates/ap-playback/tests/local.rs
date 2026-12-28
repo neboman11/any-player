@@ -175,6 +175,18 @@ fn run(urls: &[&str]) -> BackendRun {
 async fn wait_worker() {
     tokio::time::sleep(Duration::from_millis(30)).await;
 }
+/// Waits until the worker has buffered what the exact-sample tests consume next.
+///
+/// The worker handles one command at a time and runs a decode step after each, so every
+/// completed command proves another step ran, however slow the machine is. A step yields up
+/// to 1024 frames, so 16 cover the ring. The stale load ID makes the command a no-op.
+async fn wait_buffered(backend: &LocalBackend) {
+    for _ in 0..16 {
+        backend
+            .update_upcoming(u64::MAX, run(&[]), ItemKey::Song(0))
+            .await;
+    }
+}
 fn setup() -> (LocalBackend, CaptureSink, Arc<Memory>) {
     let sink = CaptureSink::new(8000, 1);
     let memory = Arc::new(Memory::default());
@@ -324,8 +336,9 @@ async fn gapless_boundaries_at_consumed_sample_and_repeat_one() {
             ChangeOrigin::User,
         )
         .await;
-    wait_worker().await;
-    sink.pump(1600);
+    wait_buffered(&backend).await;
+    let samples = sink.pump(1600);
+    assert!((samples[1599] - 0.1).abs() < 0.001);
     wait_worker().await;
     let before = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
     assert!(!before.contains(&BackendEvent::ItemStarted {
@@ -334,12 +347,15 @@ async fn gapless_boundaries_at_consumed_sample_and_repeat_one() {
     }));
     let samples = sink.pump(1600);
     assert!((samples[0] - 0.2).abs() < 0.001);
-    wait_worker().await;
-    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e
-        == BackendEvent::ItemStarted {
-            load_id: 9,
-            key: ItemKey::Song(2)
-        }));
+    let started = BackendEvent::ItemStarted {
+        load_id: 9,
+        key: ItemKey::Song(2),
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.recv().await.unwrap() != started {}
+    })
+    .await
+    .expect("second song must start");
     backend.stop().await;
     backend.set_repeat_one(true).await;
     backend
@@ -384,7 +400,7 @@ async fn seek_pause_volume_and_normalization_ramp() {
     backend
         .load(1, run(&[&server.url]), 0, 0, true, ChangeOrigin::User)
         .await;
-    wait_worker().await;
+    wait_buffered(&backend).await;
     sink.pump(800);
     assert_eq!(backend.position_ms(), 100);
     backend.pause().await;
@@ -392,7 +408,7 @@ async fn seek_pause_volume_and_normalization_ramp() {
     assert_eq!(backend.position_ms(), 100);
     backend.seek_to(1000).await;
     backend.play(ChangeOrigin::User).await;
-    wait_worker().await;
+    wait_buffered(&backend).await;
     sink.pump(800);
     assert_eq!(backend.position_ms(), 1100);
     backend.set_normalization(true).await;
@@ -522,7 +538,7 @@ async fn gain_analysis_uses_first_six_seconds_even_when_restoring_a_seek() {
     backend
         .load(1, run(&[&server.url]), 0, 7000, true, ChangeOrigin::User)
         .await;
-    wait_worker().await;
+    wait_buffered(&backend).await;
     let samples = sink.pump(800);
     assert!((memory.gains.lock().unwrap()["PLEX:item0"] - 1.93).abs() < 0.01);
     assert!((samples[799] - 0.965).abs() < 0.001);
