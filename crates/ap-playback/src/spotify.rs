@@ -572,6 +572,20 @@ impl Actor {
                 if new.len() <= old.len() && new == &old[..new.len()] {
                     self.stop = index + new.len() - 1;
                     self.reload = None;
+                } else if let Some(end) = run
+                    .block_end_uid
+                    .and_then(|uid| old.iter().position(|i| i.key() == ItemKey::Song(uid)))
+                {
+                    // A reload would restart the current song of the block. Play on into the
+                    // loaded list while it is still right; otherwise the run ends with the block
+                    // and the engine loads what follows.
+                    let last = if new.starts_with(old) {
+                        old.len() - 1
+                    } else {
+                        end
+                    };
+                    self.stop = index + last;
+                    self.reload = None;
                 } else {
                     self.reload = Some((Instant::now() + RELOAD_DEBOUNCE, run.items, current));
                 }

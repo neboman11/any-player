@@ -277,6 +277,8 @@ struct Shared {
     position: AtomicU64,
     duration: AtomicI64,
     sample_rate: AtomicU64,
+    /// The run ends before the first opened item with this number; `u64::MAX` when it is not cut.
+    cut: AtomicU64,
 }
 impl Default for Shared {
     fn default() -> Self {
@@ -289,18 +291,25 @@ impl Default for Shared {
             position: AtomicU64::new(0),
             duration: AtomicI64::new(0),
             sample_rate: AtomicU64::new(48_000),
+            cut: AtomicU64::new(u64::MAX),
         }
     }
 }
 enum Message {
     Sample(f32),
     Boundary {
+        /// Number of the opened item that starts here ([`Worker::opened`]).
+        item: u64,
         event: BackendEvent,
         position: u64,
         duration: i64,
         gain: f32,
     },
-    End(BackendEvent),
+    End {
+        /// Number of the opened item that ends here.
+        item: u64,
+        event: BackendEvent,
+    },
     Position(BackendEvent),
 }
 enum Command {
@@ -350,6 +359,7 @@ impl LocalBackend {
                     load: 0,
                     run: vec![],
                     index: 0,
+                    opened: 0,
                     decoder: None,
                     producer: None,
                     stream: None,
@@ -473,6 +483,17 @@ fn render(
         for sample in output.iter_mut() {
             loop {
                 let message = pending.take().or_else(|| consumer.pop().ok());
+                let message = match message {
+                    Some(Message::Boundary { item, .. } | Message::End { item, .. })
+                        if item >= shared.cut.load(Ordering::Acquire) =>
+                    {
+                        Some(Message::End {
+                            item,
+                            event: BackendEvent::RunEnded { load_id },
+                        })
+                    }
+                    message => message,
+                };
                 match message {
                     Some(Message::Sample(value)) => {
                         if !rendering
@@ -515,6 +536,7 @@ fn render(
                         break;
                     }
                     Some(Message::Boundary {
+                        item,
                         event,
                         position,
                         duration,
@@ -529,6 +551,7 @@ fn render(
                             }
                             Err(mpsc::error::TrySendError::Full(event)) => {
                                 pending = Some(Message::Boundary {
+                                    item,
                                     event,
                                     position,
                                     duration,
@@ -552,13 +575,13 @@ fn render(
                             Err(mpsc::error::TrySendError::Closed(_)) => return,
                         }
                     }
-                    Some(Message::End(event)) => {
+                    Some(Message::End { item, event }) => {
                         match events.try_send(event) {
                             Ok(()) => {
                                 shared.playing.store(false, Ordering::Release);
                             }
                             Err(mpsc::error::TrySendError::Full(event)) => {
-                                pending = Some(Message::End(event));
+                                pending = Some(Message::End { item, event });
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {}
                         }
@@ -828,6 +851,8 @@ struct Worker {
     load: u64,
     run: Vec<RunItem>,
     index: usize,
+    /// How many items were opened so far, which numbers them for [`Shared::cut`].
+    opened: u64,
     decoder: Option<Decoded>,
     producer: Option<Producer<Message>>,
     stream: Option<Box<dyn SinkStream>>,
@@ -869,6 +894,7 @@ impl Worker {
     }
     fn start_stream(&mut self) -> Result<(), LocalError> {
         self.shared.rendering.store(false, Ordering::Release);
+        self.shared.cut.store(u64::MAX, Ordering::Release);
         self.format = self.sink.format(self.device.as_deref())?;
         self.shared
             .sample_rate
@@ -904,6 +930,7 @@ impl Worker {
         Ok(())
     }
     fn open(&mut self, position: i64, repeated: bool) -> Result<(), LocalError> {
+        self.opened += 1;
         let item = self
             .run
             .get(self.index)
@@ -952,6 +979,7 @@ impl Worker {
             }
         };
         self.messages.push_back(Message::Boundary {
+            item: self.opened,
             event,
             position: decoded.start_position,
             duration: decoded.duration,
@@ -1003,6 +1031,39 @@ impl Worker {
         });
         Ok(())
     }
+    /// Replaces the run while a block of two or more songs plays, without restarting the output.
+    /// The current song is at `old` in the present run and at `new` in `items`. When the decoder
+    /// is already past the first change, the run ends before that change and the engine loads what
+    /// follows.
+    fn update_inside_block(&mut self, old: usize, items: Vec<RunItem>, new: usize) {
+        let old_tail = &self.run[old..];
+        let same = old_tail
+            .iter()
+            .zip(&items[new..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        // The decoder's item, or one past the last item when the whole run is decoded.
+        let decoding = self.index.saturating_sub(old);
+        let last_opened = decoding.min(old_tail.len() - 1);
+        let decoded_past_change = same <= last_opened;
+        self.run = items;
+        self.index = new + decoding.min(same);
+        if decoded_past_change {
+            let dropped = u64::try_from(last_opened - same + 1).unwrap_or(1);
+            self.opened -= dropped;
+            self.shared.cut.store(self.opened + 1, Ordering::Release);
+            self.decoder = None;
+            self.ended = true;
+            self.messages.push_back(Message::End {
+                item: self.opened,
+                event: BackendEvent::RunEnded { load_id: self.load },
+            });
+        }
+        if decoding >= same {
+            // Fully decoded or cut: later updates must see that nothing after this is decoded.
+            self.run.truncate(self.index);
+        }
+    }
     fn handle(&mut self, command: Command) -> Result<(), LocalError> {
         match command {
             Command::Transport(playing) => {
@@ -1033,6 +1094,10 @@ impl Worker {
                 let old_index = self.run.iter().position(|i| i.key() == current);
                 let new_index = run.items.iter().position(|i| i.key() == current);
                 if let (Some(old), Some(new)) = (old_index, new_index) {
+                    if run.block_end_uid.is_some() {
+                        self.update_inside_block(old, run.items, new);
+                        return Ok(());
+                    }
                     let old_tail = &self.run[old..];
                     let new_tail = &run.items[new..];
                     // Appending a sliding window must not restart the audible item or ring.
@@ -1139,8 +1204,10 @@ impl Worker {
                     self.open(0, repeat)?;
                 } else {
                     self.ended = true;
-                    self.messages
-                        .push_back(Message::End(BackendEvent::RunEnded { load_id: self.load }));
+                    self.messages.push_back(Message::End {
+                        item: self.opened,
+                        event: BackendEvent::RunEnded { load_id: self.load },
+                    });
                 }
             }
         }
@@ -1246,11 +1313,14 @@ impl Worker {
                 if let Err(error) = self.fill() {
                     self.decoder = None;
                     self.ended = true;
-                    self.messages.push_back(Message::End(BackendEvent::Error {
-                        load_id: self.load,
-                        key: self.run.get(self.index).map(RunItem::key),
-                        message: error.to_string(),
-                    }));
+                    self.messages.push_back(Message::End {
+                        item: self.opened,
+                        event: BackendEvent::Error {
+                            load_id: self.load,
+                            key: self.run.get(self.index).map(RunItem::key),
+                            message: error.to_string(),
+                        },
+                    });
                 }
             }
         }

@@ -65,6 +65,28 @@ fn run_starting_mid_block_keeps_only_its_remaining_songs() {
 }
 
 #[test]
+fn run_knows_where_its_first_block_ends() {
+    let tracks = vec![jf("a"), jf("b"), dead("c"), jf("d"), sp("e")];
+    let s = linked(tracks, &[0, 1, 3], 0, RepeatMode::Off);
+    let end_from = |pos| {
+        let run = plan_run(&s, pos, None, DEFAULT_MAX_RUN_ITEMS).unwrap();
+        let end = run.block_end_uid.and_then(|uid| s.order_pos_of_uid(uid));
+        end.map(|pos| label(&s.entry_at(pos).track))
+    };
+    assert_eq!(end_from(0).as_deref(), Some("b"));
+    assert_eq!(end_from(1).as_deref(), Some("b"));
+    assert_eq!(end_from(3).as_deref(), Some("d"));
+    assert_eq!(end_from(4).as_deref(), Some("e"));
+    let unpaired = plan_run(
+        &q(vec![jf("a"), jf("b")], 0),
+        0,
+        None,
+        DEFAULT_MAX_RUN_ITEMS,
+    );
+    assert_eq!(unpaired.unwrap().block_end_uid, None);
+}
+
+#[test]
 fn unplayable_songs_at_window_boundary_do_not_cut_the_block() {
     let s = linked(
         vec![jf("x"), jf("a"), dead("u"), jf("b"), dead("v"), jf("y")],
@@ -359,7 +381,8 @@ fn spotify_run_stops_before_break_target() {
             items: vec![PlanItem::Break {
                 break_id: "brk".into(),
                 path: "file:///b.wav".into()
-            }]
+            }],
+            block_end_uid: None,
         }
     );
     // After the break the next Spotify run starts at the target.

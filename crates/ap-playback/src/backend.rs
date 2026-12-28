@@ -43,6 +43,10 @@ impl RunItem {
 pub struct BackendRun {
     pub kind: BackendKind,
     pub items: Vec<RunItem>,
+    /// The last song in the run of the block that plays now, or `None` when that block is a single
+    /// song. A change after this song must not interrupt the block: the backend either keeps
+    /// playing into what is still right, or ends the run after this song.
+    pub block_end_uid: Option<u64>,
 }
 
 /// Every event carries the `load_id` of the load that produced it; the engine drops stale ones.

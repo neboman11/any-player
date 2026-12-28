@@ -8,7 +8,7 @@
 //! applying commands and events, and the reconciler re-evaluates when it completes. Every load
 //! carries a fresh `load_id`; events of other loads are dropped.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,7 +17,8 @@ use std::time::Duration;
 use ap_model::planning::DEFAULT_MAX_RUN_ITEMS;
 use ap_model::{
     BackendKind, PendingBreak, PlanItem, PlaybackStateType, Previous, QueueOps, QueueState,
-    RepeatMode, Run, SourceType, Track, backend_for, break_run, plan_run, volume_normalization,
+    RepeatMode, Run, SourceType, Start, Track, backend_for, break_run, plan_run,
+    volume_normalization,
 };
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -61,6 +62,7 @@ pub struct EngineDeps {
 enum Command {
     SetQueue {
         tracks: Vec<Track>,
+        links: BTreeSet<usize>,
         start: isize,
         origin: ChangeOrigin,
         autoplay: bool,
@@ -178,6 +180,7 @@ impl Engine {
             reconcile_pending: false,
             recorder,
             seek_pending: false,
+            finished: None,
         };
         tokio::spawn(run(core, command_rx, event_rx, gate_rx, restored_tx));
         Self {
@@ -236,20 +239,36 @@ impl Engine {
         origin: ChangeOrigin,
         autoplay: bool,
     ) {
+        self.set_queue_linked(tracks, BTreeSet::new(), start, origin, autoplay);
+    }
+
+    /// [`Self::set_queue`] where each index in `links` is linked to the next track. A `User` queue
+    /// starts at the first song of the block that contains `start`; other origins start exactly
+    /// there.
+    pub fn set_queue_linked(
+        &self,
+        tracks: Vec<Track>,
+        links: BTreeSet<usize>,
+        start: isize,
+        origin: ChangeOrigin,
+        autoplay: bool,
+    ) {
         self.send(Command::SetQueue {
             tracks,
+            links,
             start,
             origin,
             autoplay,
         });
     }
 
-    /// Inserts `tracks` after the current entry (stacking in call order).
+    /// Inserts `tracks` after the current block (stacking in call order).
     pub fn play_next(&self, tracks: Vec<Track>) {
         self.send(Command::PlayNext(tracks));
     }
 
-    /// Makes the entry `uid` current and plays it (a pending DJ break before it is dropped).
+    /// Plays the block that contains the entry `uid` from its first song (a pending DJ break
+    /// before it is dropped).
     pub fn jump_to_uid(&self, uid: u64) {
         self.send(Command::JumpToUid(uid));
     }
@@ -372,6 +391,9 @@ struct Core {
     reconcile_pending: bool,
     recorder: Option<Recorder>,
     seek_pending: bool,
+    /// Content version and cursor of the queue whose last song played to its end. Never set by a
+    /// failure, where play retries the failed song instead. See [`Core::is_finished`].
+    finished: Option<(u64, isize)>,
 }
 
 async fn run(
@@ -498,26 +520,46 @@ async fn write_content(
     *cursor = Some((snapshot.current().map(|e| e.uid), snapshot.content_version));
 }
 
-fn first_song_uid(run: &Run) -> Option<u64> {
-    run.items.iter().find_map(|item| match item {
-        PlanItem::Song { uid, .. } => Some(*uid),
-        PlanItem::Break { .. } => None,
-    })
+/// Why playback moves on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Advance {
+    /// The user skipped.
+    Skip,
+    /// The song played to its end.
+    Ended,
+    /// The song could not be played.
+    Failed,
 }
 
 fn plan_from(q: &QueueState, from: usize, pending: Option<&PendingBreak>) -> Option<Run> {
     plan_run(q, from, pending, DEFAULT_MAX_RUN_ITEMS)
 }
 
-/// The run after advancing to `next`, wrapping for repeat ALL.
-fn plan_after_advance(next: &QueueState) -> Option<Run> {
-    next.cursor_pos()
-        .and_then(|c| plan_from(next, c, None))
-        .or_else(|| {
-            (next.repeat == RepeatMode::All)
-                .then(|| plan_from(next, 0, None))
-                .flatten()
-        })
+fn move_to(q: &QueueState, pos: usize) -> QueueState {
+    QueueOps::move_cursor(q, isize::try_from(pos).unwrap_or(isize::MAX))
+}
+
+/// The first position at or after `from` whose track can be played. Unlike a run it does not end
+/// with the current block on repeat ONE.
+fn first_playable(q: &QueueState, from: usize) -> Option<usize> {
+    (from..q.order.len())
+        .find(|&pos| backend_for(&q.entry_at(pos).track) != BackendKind::Unplayable)
+}
+
+/// The queue at the next playable song for `cause`, wrapping for repeat ALL. `None` when playback
+/// has nowhere to go.
+fn advanced(q: &QueueState, cause: Advance) -> Option<QueueState> {
+    let next = match cause {
+        Advance::Skip => QueueOps::skip(q, true),
+        Advance::Ended => QueueOps::ended(q),
+        Advance::Failed => QueueOps::advance(q, true),
+    }?;
+    let pos = first_playable(&next, next.cursor_pos()?).or_else(|| {
+        (next.repeat == RepeatMode::All)
+            .then(|| first_playable(&next, 0))
+            .flatten()
+    })?;
+    Some(move_to(&next, pos))
 }
 
 impl Core {
@@ -573,6 +615,7 @@ impl Core {
     }
 
     fn invalidate_load(&mut self) {
+        self.finished = None;
         self.generation += 1;
         self.seek_serial += 1;
         self.request_reconcile();
@@ -690,16 +733,18 @@ impl Core {
         let Some(&(_, last_pos)) = songs.last() else {
             return;
         };
-        let Some(next) = plan_from(&self.q, last_pos + 1, None) else {
+        let Some(after) = advanced(&move_to(&self.q, last_pos), Advance::Ended) else {
             return;
         };
-        if next.kind != BackendKind::Spotify {
-            return;
-        }
-        let Some(PlanItem::Song { uid: target, .. }) = next.items.first() else {
+        // A block on repeat ONE or a queue on repeat ALL goes back instead of crossing over.
+        let Some(next) = after
+            .current()
+            .filter(|_| after.cursor_pos() > Some(last_pos))
+        else {
             return;
         };
-        if Some(*target) == self.warmed_uid {
+        let target = next.uid;
+        if backend_for(&next.track) != BackendKind::Spotify || Some(target) == self.warmed_uid {
             return;
         }
         let rest: i64 = songs
@@ -709,7 +754,7 @@ impl Core {
             .sum();
         let until_boundary = (self.p.duration_ms - self.position_ms()).max(0) + rest;
         let wait = u64::try_from((until_boundary - PREWARM_LEAD_MS).max(0)).unwrap_or(0);
-        self.prewarm = Some((Instant::now() + Duration::from_millis(wait), *target));
+        self.prewarm = Some((Instant::now() + Duration::from_millis(wait), target));
     }
 
     fn fire_prewarm(&mut self) {
@@ -778,17 +823,18 @@ impl Core {
         match command {
             Command::SetQueue {
                 tracks,
+                links,
                 start,
                 origin,
                 autoplay,
             } => {
-                let next = QueueOps::replace(
-                    &self.q,
-                    tracks,
-                    start,
-                    &mut self.rng,
-                    autoplay && origin == ChangeOrigin::User,
-                );
+                let user = origin == ChangeOrigin::User;
+                let start = Start {
+                    index: start,
+                    random: autoplay && user,
+                    at_block_head: user,
+                };
+                let next = QueueOps::replace_linked(&self.q, tracks, &links, start, &mut self.rng);
                 let preserve_listen = origin == ChangeOrigin::Sync
                     && self.break_item.is_none()
                     && self
@@ -831,21 +877,22 @@ impl Core {
                 self.changed(ChangeOrigin::User, true);
             }
             Command::JumpToUid(uid) => {
-                if let Some(pos) = self.order_position(uid) {
+                if self.order_position(uid).is_some() {
                     self.finish_listening();
                     self.finish_break();
-                    self.q =
-                        QueueOps::move_cursor(&self.q, isize::try_from(pos).unwrap_or(isize::MAX));
+                    self.q = QueueOps::start_at_uid(&self.q, uid);
                     self.validate_break();
                     self.select_current(0);
                     self.invalidate_load();
                     self.transport(true, ChangeOrigin::User);
                 }
             }
+            Command::Play(ChangeOrigin::User) => self.user_play(),
             Command::Play(origin) => self.transport(true, origin),
             Command::Pause(origin) => self.transport(false, origin),
-            Command::Toggle => self.transport(!self.p.play_requested, ChangeOrigin::User),
-            Command::Next => self.advance(true),
+            Command::Toggle if self.p.play_requested => self.transport(false, ChangeOrigin::User),
+            Command::Toggle => self.user_play(),
+            Command::Next => self.advance(Advance::Skip),
             Command::Previous => self.previous(),
             Command::Seek(ms, origin) => self.seek(ms, origin),
             Command::SetVolume(percent, origin) => {
@@ -897,9 +944,37 @@ impl Core {
         }
     }
 
+    /// Play after the queue has finished is a new start, so it begins at the first playable song
+    /// of the last block.
+    fn user_play(&mut self) {
+        if self.is_finished() && self.return_to_block_start() {
+            self.select_current(0);
+            self.invalidate_load();
+        }
+        self.transport(true, ChangeOrigin::User);
+    }
+
+    /// Whether the queue played to its end and neither its content nor the current song changed
+    /// since.
+    fn is_finished(&self) -> bool {
+        self.finished == Some((self.q.content_version, self.q.cursor))
+    }
+
+    /// Moves back to the first playable song of the current block; false when no earlier song of
+    /// the block can be played.
+    fn return_to_block_start(&mut self) -> bool {
+        // Past the restart threshold, "previous" never leaves the block.
+        let Previous::MoveTo(pos) = QueueOps::previous(&self.q, i64::MAX) else {
+            return false;
+        };
+        self.q = move_to(&self.q, pos);
+        true
+    }
+
     fn previous(&mut self) {
         if self.break_item.is_some() {
             self.drop_break();
+            self.return_to_block_start();
             self.select_current(0);
             self.invalidate_load();
             self.transport(true, ChangeOrigin::User);
@@ -909,7 +984,7 @@ impl Core {
             Previous::SeekToStart => self.seek(0, ChangeOrigin::User),
             Previous::MoveTo(pos) => {
                 self.finish_listening();
-                self.q = QueueOps::move_cursor(&self.q, isize::try_from(pos).unwrap_or(isize::MAX));
+                self.q = move_to(&self.q, pos);
                 self.validate_break();
                 self.select_current(0);
                 self.invalidate_load();
@@ -968,18 +1043,14 @@ impl Core {
         self.changed(origin, false);
     }
 
-    fn advance(&mut self, manual: bool) {
+    fn advance(&mut self, cause: Advance) {
+        let manual = cause == Advance::Skip;
         let intent = manual || self.p.play_requested;
         let target = if self.break_item.is_some() {
             self.break_target
                 .map(|uid| QueueOps::jump_to_uid(&self.q, uid))
         } else {
-            QueueOps::advance(&self.q, true).and_then(|next| {
-                let uid = plan_after_advance(&next)
-                    .as_ref()
-                    .and_then(first_song_uid)?;
-                Some(QueueOps::jump_to_uid(&next, uid))
-            })
+            advanced(&self.q, cause)
         };
         if target.is_some() || !manual {
             self.finish_listening();
@@ -1014,6 +1085,7 @@ impl Core {
             if let Some(a) = &mut self.active {
                 a.ended = true;
             }
+            self.finished = Some((self.q.content_version, self.q.cursor));
             self.request_reconcile();
             self.changed(ChangeOrigin::User, false);
             return;
@@ -1025,20 +1097,14 @@ impl Core {
         self.transport(intent, ChangeOrigin::User);
     }
 
-    /// Moves the cursor to the first playable entry of the run at the cursor and resets the
-    /// position; reports a skipped or missing playable entry.
+    /// Moves the cursor to the first playable entry at or after it and resets the position; reports a skipped or missing playable entry.
     fn select_current(&mut self, position: i64) {
         let before = self.q.current().map(|e| (e.uid, e.track.title.clone()));
-        let first = self
-            .q
-            .cursor_pos()
-            .and_then(|c| plan_from(&self.q, c, None))
-            .as_ref()
-            .and_then(first_song_uid);
-        if let Some(uid) = first
-            && Some(uid) != before.as_ref().map(|b| b.0)
+        let first = self.q.cursor_pos().and_then(|c| first_playable(&self.q, c));
+        if let Some(pos) = first
+            && Some(pos) != self.q.cursor_pos()
         {
-            self.q = QueueOps::jump_to_uid(&self.q, uid);
+            self.q = move_to(&self.q, pos);
         }
         let current = self.q.current();
         let current_uid = current.map(|e| e.uid);
@@ -1049,7 +1115,7 @@ impl Core {
         self.anchor(position, duration);
         self.p.error = match (&before, first) {
             (Some(_), None) => Some("Nothing playable in the queue".to_owned()),
-            (Some((uid, title)), Some(first)) if *uid != first => {
+            (Some((uid, title)), Some(_)) if Some(*uid) != current_uid => {
                 Some(format!("Can't play \"{title}\""))
             }
             _ => None,
@@ -1089,9 +1155,12 @@ impl Core {
         let Some(before_uid) = self.pending.as_ref().map(|b| b.before_uid) else {
             return;
         };
+        // A break may only play before a block's first playable song, and only while that block is
+        // still ahead.
         let valid = self.order_position(before_uid).is_some_and(|pos| {
-            isize::try_from(pos).is_ok_and(|p| p > self.q.cursor)
-                && backend_for(&self.q.entry_at(pos).track) != BackendKind::Unplayable
+            let start = self.q.block_start(pos);
+            isize::try_from(start).is_ok_and(|s| s > self.q.cursor)
+                && first_playable(&self.q, start) == Some(pos)
         });
         if !valid {
             let dropped = self.pending.take().expect("checked");
@@ -1177,10 +1246,26 @@ impl Core {
                 .collect();
             history.reverse();
             history.extend(run.items);
-            history.truncate(DEFAULT_MAX_RUN_ITEMS);
+            history.truncate(self.window_end(&history));
             run.items = history;
         }
         Some(run)
+    }
+
+    /// Where to cut `items` so that at most [`DEFAULT_MAX_RUN_ITEMS`] remain, extended to the end
+    /// of the block the cut falls in.
+    fn window_end(&self, items: &[PlanItem]) -> usize {
+        let Some(PlanItem::Song { order_pos, .. }) = items.get(DEFAULT_MAX_RUN_ITEMS - 1) else {
+            return DEFAULT_MAX_RUN_ITEMS;
+        };
+        let block_end = self.q.block_end(*order_pos);
+        let rest = items[DEFAULT_MAX_RUN_ITEMS..].iter();
+        DEFAULT_MAX_RUN_ITEMS
+            + rest
+                .take_while(
+                    |item| matches!(item, PlanItem::Song { order_pos, .. } if *order_pos <= block_end),
+                )
+                .count()
     }
 
     fn desired_key(&self) -> Option<ItemKey> {
@@ -1200,7 +1285,7 @@ impl Core {
     }
 
     fn desired_repeat(&self) -> bool {
-        self.q.repeat == RepeatMode::One && self.break_item.is_none()
+        QueueOps::loops_current_song(&self.q) && self.break_item.is_none()
     }
 
     fn backend_run(&self, run: &Run) -> BackendRun {
@@ -1220,6 +1305,7 @@ impl Core {
                     },
                 })
                 .collect(),
+            block_end_uid: run.block_end_uid,
         }
     }
 
@@ -1394,8 +1480,7 @@ impl Core {
                     self.finish_break();
                 }
                 if self.q.cursor_pos() != Some(pos) {
-                    self.q =
-                        QueueOps::move_cursor(&self.q, isize::try_from(pos).unwrap_or(isize::MAX));
+                    self.q = move_to(&self.q, pos);
                 }
                 if let Some(a) = &mut self.active {
                     a.key = ItemKey::Song(uid);
@@ -1512,7 +1597,7 @@ impl Core {
             }
             BackendEvent::RunEnded { .. } => {
                 if !applied.ended {
-                    self.advance(false);
+                    self.advance(Advance::Ended);
                 }
                 return;
             }
@@ -1528,21 +1613,17 @@ impl Core {
                 {
                     // Decoder look-ahead can fail before the target's ItemStarted marker.
                     // Skip that failed occurrence, not the preceding audible song.
-                    self.q = QueueOps::move_cursor(
-                        &self.q,
-                        isize::try_from(position).unwrap_or(isize::MAX),
-                    );
+                    self.q = move_to(&self.q, position);
                     self.p.current_uid = Some(uid);
                 }
-                let has_next = self.break_target.is_some()
-                    || QueueOps::advance(&self.q, true)
-                        .is_some_and(|next| plan_after_advance(&next).is_some());
+                let has_next =
+                    self.break_target.is_some() || advanced(&self.q, Advance::Failed).is_some();
                 self.emit(EngineEvent::Error {
                     uid,
                     message: message.clone(),
                 });
                 if self.kinds[index] == BackendKind::Local && has_next && self.p.play_requested {
-                    self.advance(false);
+                    self.advance(Advance::Failed);
                 } else {
                     if let Some(a) = &mut self.active {
                         a.ended = true;

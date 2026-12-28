@@ -1,7 +1,9 @@
 mod support;
-use ap_model::{BackendKind, SourceType};
+use ap_model::{BackendKind, QueueOps, QueueState, RepeatMode, SourceType, Start, Track};
 use ap_playback::spotify::*;
-use ap_playback::{Backend, BackendEvent, BackendRun, ChangeOrigin, RunItem};
+use ap_playback::{
+    Backend, BackendEvent, BackendRun, ChangeOrigin, Engine, EngineDeps, ItemKey, RunItem,
+};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::{
@@ -9,7 +11,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use support::{settle, track};
+use support::{Gate, Memory, settle, track};
 const ID: &str = "0123456789012345678901";
 const NEXT: &str = "1123456789012345678901";
 struct Api {
@@ -149,6 +151,7 @@ fn run(ids: &[&str]) -> BackendRun {
                 track: track(id, SourceType::Spotify),
             })
             .collect(),
+        block_end_uid: None,
     }
 }
 fn rig() -> (
@@ -339,11 +342,7 @@ async fn volume_and_prefix_reload_debounce() {
     tick(1).await;
     assert!(api.calls.lock().unwrap().contains(&"volume:20".into()));
     backend
-        .update_upcoming(
-            1,
-            run(&[ID, "2123456789012345678901"]),
-            ap_playback::ItemKey::Song(1),
-        )
+        .update_upcoming(1, run(&[ID, "2123456789012345678901"]), ItemKey::Song(1))
         .await;
     tick(299).await;
     assert!(api.plays.lock().unwrap().is_empty());
@@ -419,7 +418,7 @@ async fn shortened_prefix_does_not_reload() {
         .load(1, run(&[ID, NEXT]), 0, 0, true, ChangeOrigin::User)
         .await;
     backend
-        .update_upcoming(1, run(&[ID]), ap_playback::ItemKey::Song(1))
+        .update_upcoming(1, run(&[ID]), ItemKey::Song(1))
         .await;
     tick(300).await;
     assert!(api.plays.lock().unwrap().is_empty());
@@ -492,4 +491,239 @@ async fn device_launch_wait_is_five_bounded_polls() {
     );
     assert_eq!(api.device_calls.load(Ordering::Relaxed), 6);
     assert_eq!(launcher.calls.load(Ordering::Relaxed), 1);
+}
+
+/// A Connect device that plays the list it was given, with songs of [`SONG_MS`].
+#[derive(Default)]
+struct SimulatedDevice {
+    playback: Mutex<Option<Simulated>>,
+    starts: Mutex<Vec<PlayRequest>>,
+}
+struct Simulated {
+    uris: Vec<String>,
+    /// Time played since the beginning of the list, up to `since`.
+    played_ms: i64,
+    since: Option<tokio::time::Instant>,
+}
+const SONG_MS: i64 = 10_000;
+fn song_start(index: usize) -> i64 {
+    i64::try_from(index).unwrap() * SONG_MS
+}
+impl Simulated {
+    fn played(&self) -> i64 {
+        let elapsed = self
+            .since
+            .map_or(0, |at| i64::try_from(at.elapsed().as_millis()).unwrap());
+        (self.played_ms + elapsed).min(song_start(self.uris.len()))
+    }
+}
+#[async_trait]
+impl SpotifyPlayerApi for SimulatedDevice {
+    async fn devices(&self) -> Result<Vec<SpotifyDevice>, SpotifyError> {
+        Ok(vec![device("computer", "Computer", true)])
+    }
+    async fn current_playback(&self) -> Result<Option<SpotifyPlayback>, SpotifyError> {
+        Ok(self.playback.lock().unwrap().as_ref().map(|p| {
+            let played = p.played();
+            let index = usize::try_from(played / SONG_MS).unwrap();
+            let index = index.min(p.uris.len() - 1);
+            let uri = &p.uris[index];
+            SpotifyPlayback {
+                id: uri.rsplit(':').next().unwrap().into(),
+                linked_from: None,
+                position_ms: played - song_start(index),
+                duration_ms: SONG_MS,
+                is_playing: p.since.is_some() && played < song_start(p.uris.len()),
+                shuffle: false,
+            }
+        }))
+    }
+    async fn play(&self, r: PlayRequest) -> Result<(), SpotifyError> {
+        *self.playback.lock().unwrap() = Some(Simulated {
+            uris: r.uris.clone(),
+            played_ms: song_start(r.offset) + r.position_ms,
+            since: Some(tokio::time::Instant::now()),
+        });
+        self.starts.lock().unwrap().push(r);
+        Ok(())
+    }
+    async fn pause(&self, _: &str) -> Result<(), SpotifyError> {
+        if let Some(p) = self.playback.lock().unwrap().as_mut() {
+            p.played_ms = p.played();
+            p.since = None;
+        }
+        Ok(())
+    }
+    async fn seek(&self, _: i64, _: &str) -> Result<(), SpotifyError> {
+        panic!("not used by these tests")
+    }
+    async fn volume(&self, _: i32, _: &str) -> Result<(), SpotifyError> {
+        Ok(())
+    }
+    async fn shuffle(&self, _: bool, _: &str) -> Result<(), SpotifyError> {
+        Ok(())
+    }
+    async fn repeat(&self, _: bool, _: &str) -> Result<(), SpotifyError> {
+        Ok(())
+    }
+}
+fn spotify_id(name: &str) -> String {
+    format!("{name:0<22}")
+}
+fn spotify_songs<const N: usize>(names: [&str; N]) -> Vec<Track> {
+    let songs = names.map(|name| Track {
+        duration_ms: Some(SONG_MS),
+        ..track(&spotify_id(name), SourceType::Spotify)
+    });
+    songs.into()
+}
+/// The engine on the real Spotify backend.
+struct EngineRig {
+    device: Arc<SimulatedDevice>,
+    engine: Engine,
+}
+impl EngineRig {
+    async fn new(saved: QueueState) -> Self {
+        let device = Arc::new(SimulatedDevice::default());
+        let launcher = Arc::new(Launcher {
+            calls: AtomicUsize::new(0),
+            api: Api::new(),
+            available: false,
+        });
+        let devices = Arc::new(SpotifyDeviceResolver::new(device.clone(), launcher));
+        let memory = Arc::new(Memory::default());
+        *memory.queue.lock().unwrap() = saved;
+        let engine = Engine::spawn(EngineDeps {
+            backends: vec![Arc::new(SpotifyBackend::new(device.clone(), devices))],
+            persistence: memory,
+            gate: Gate::new(),
+        });
+        engine.await_restored().await;
+        Self { device, engine }
+    }
+    async fn playing(tracks: Vec<Track>, links: &[usize]) -> Self {
+        let r = Self::new(QueueState::default()).await;
+        let links = links.iter().copied().collect();
+        r.engine
+            .set_queue_linked(tracks, links, 0, ChangeOrigin::User, true);
+        settle().await;
+        r
+    }
+    fn current(&self) -> String {
+        let queue = self.engine.queue();
+        let queue = queue.borrow();
+        queue.current().unwrap().track.id.clone()
+    }
+    fn starts(&self) -> usize {
+        self.device.starts.lock().unwrap().len()
+    }
+    fn last_started(&self) -> String {
+        let starts = self.device.starts.lock().unwrap();
+        let last = starts.last().unwrap();
+        last.uris[last.offset].rsplit(':').next().unwrap().into()
+    }
+}
+/// Advances in small steps so that every backend timer fires on time.
+async fn play_for(ms: u64) {
+    for _ in 0..ms / 100 {
+        tick(100).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn edit_during_spotify_block_never_restarts_it() {
+    for edit_at in [3_000, 13_000, 23_000] {
+        let r = EngineRig::playing(spotify_songs(["a", "b", "c", "d"]), &[0, 1]).await;
+        play_for(edit_at).await;
+        r.engine.play_next(spotify_songs(["x"]));
+        play_for(29_000 - edit_at).await;
+        assert_eq!(r.current(), spotify_id("c"), "edit at {edit_at}");
+        assert_eq!(r.starts(), 1, "edit at {edit_at}");
+        play_for(3_000).await;
+        assert_eq!(r.current(), spotify_id("x"), "edit at {edit_at}");
+        assert_eq!(r.starts(), 2, "edit at {edit_at}");
+        assert_eq!(r.last_started(), spotify_id("x"));
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn shuffle_during_spotify_pair_never_restarts_it() {
+    for edit_at in [3_000, 13_000] {
+        let tracks = spotify_songs(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        let r = EngineRig::playing(tracks, &[0]).await;
+        play_for(edit_at).await;
+        r.engine.set_shuffle(true, ChangeOrigin::User);
+        play_for(19_000 - edit_at).await;
+        assert_eq!(r.current(), spotify_id("b"));
+        assert_eq!(r.starts(), 1);
+        let next = r
+            .engine
+            .queue()
+            .borrow()
+            .upcoming()
+            .next()
+            .unwrap()
+            .track
+            .id
+            .clone();
+        play_for(3_000).await;
+        assert_eq!(r.current(), next);
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn edit_after_resuming_inside_spotify_pair_does_not_restart_song() {
+    let start = Start {
+        index: 1,
+        random: false,
+        at_block_head: false,
+    };
+    let saved = QueueOps::replace_linked(
+        &QueueState::default(),
+        spotify_songs(["a", "b", "c"]),
+        &[0].into(),
+        start,
+        &mut rand::rng(),
+    );
+    let r = EngineRig::new(saved).await;
+    r.engine.play(ChangeOrigin::User);
+    settle().await;
+    play_for(3_000).await;
+    r.engine.play_next(spotify_songs(["x"]));
+    play_for(5_000).await;
+    assert_eq!(r.current(), spotify_id("b"));
+    assert_eq!(r.starts(), 1);
+    play_for(4_000).await;
+    assert_eq!(r.current(), spotify_id("x"));
+    assert_eq!(r.last_started(), spotify_id("x"));
+}
+#[tokio::test(start_paused = true)]
+async fn sliding_window_never_restarts_spotify_pairs() {
+    let tracks = (0..60)
+        .flat_map(|i| spotify_songs([format!("s{i}x").as_str()]))
+        .collect();
+    let r = EngineRig::playing(tracks, &[0, 2, 4]).await;
+    play_for(59_000).await;
+    assert_eq!(r.current(), spotify_id("s5x"));
+    assert_eq!(r.starts(), 1);
+}
+#[tokio::test(start_paused = true)]
+async fn edit_during_unpaired_spotify_song_still_reloads() {
+    let r = EngineRig::playing(spotify_songs(["a", "b", "c"]), &[]).await;
+    play_for(13_000).await;
+    r.engine.play_next(spotify_songs(["x"]));
+    play_for(1_000).await;
+    assert_eq!(r.current(), spotify_id("b"));
+    assert_eq!(r.starts(), 2);
+    assert_eq!(r.last_started(), spotify_id("b"));
+}
+#[tokio::test(start_paused = true)]
+async fn repeat_one_during_spotify_pair_applies_at_its_end() {
+    let r = EngineRig::playing(spotify_songs(["a", "b", "c"]), &[0]).await;
+    play_for(13_000).await;
+    r.engine.set_repeat(RepeatMode::One, ChangeOrigin::User);
+    play_for(6_000).await;
+    assert_eq!(r.current(), spotify_id("b"));
+    assert_eq!(r.starts(), 1);
+    play_for(3_000).await;
+    assert_eq!(r.current(), spotify_id("a"));
+    assert_eq!(r.starts(), 2);
 }
