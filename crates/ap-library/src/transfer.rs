@@ -1080,30 +1080,44 @@ pub fn import_json_conn(
     })?)
 }
 
+/// The playlist id and the readable pairs of a sync `playlists` entry; `None` without any.
+fn entry_pairs(entry: &JsonElement) -> Option<(&str, Vec<SongLink>)> {
+    let entry = entry.as_object()?;
+    let JsonElement::String(id) = entry.get("playlist")?.as_object()?.get("id")? else {
+        return None;
+    };
+    let pairs = entry.get("pairs")?.as_array()?;
+    let links: Vec<_> = pairs
+        .iter()
+        .filter_map(|pair| serde_json::from_str(&pair.to_string()).ok())
+        .filter_map(parse_pair)
+        .collect();
+    (!links.is_empty()).then_some((id.as_str(), links))
+}
+
 /// Copies song pairs from a sync `playlists` payload into the local playlists with the same id
 /// that have none. An own playlist only gets pairs whose songs it still contains; a combined
 /// playlist gets all of them, since its songs can return. Changes nothing else, `updated_at`
-/// included. Runs in the caller's transaction.
+/// included. Reads only ids and pairs, and skips malformed ones, so that one of them cannot hold
+/// back the others. Runs in the caller's transaction.
 pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Result<()> {
-    let entries: Vec<ConfigCustomPlaylist> = serde_json::from_str(&playlists.to_string())?;
+    let entries = playlists.as_array().unwrap_or_default();
     Ok(in_tx(c, |c| {
-        for entry in entries.into_iter().filter(|e| !e.pairs.is_empty()) {
-            let id = entry.playlist.id;
-            let Some(playlist) = store::get_playlist(c, &id)? else {
+        for (id, mut links) in entries.iter().filter_map(entry_pairs) {
+            let Some(playlist) = store::get_playlist(c, id)? else {
                 continue;
             };
-            if !link_store::list(c, &id)?.is_empty() {
+            if !link_store::list(c, id)?.is_empty() {
                 continue;
             }
-            let mut links: Vec<_> = entry.pairs.into_iter().filter_map(parse_pair).collect();
             if playlist.playlist_type == PlaylistType::Standard {
-                let tracks: Vec<_> = store::list_tracks(c, &id)?
+                let tracks: Vec<_> = store::list_tracks(c, id)?
                     .iter()
                     .map(store::PlaylistTrackRecord::to_track)
                     .collect();
                 links = song_links::active(&links, &tracks);
             }
-            link_store::replace(c, &id, &song_links::check(&links).kept)?;
+            link_store::replace(c, id, &song_links::check(&links).kept)?;
         }
         Ok(())
     })?)

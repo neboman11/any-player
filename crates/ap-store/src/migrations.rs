@@ -33,7 +33,7 @@ fn migrate_2_to_3(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Paired songs: links per playlist, linked queue entries and the servers whose pairs were
+/// Paired songs: links per playlist, linked queue entries and the sync targets whose pairs were
 /// restored.
 fn migrate_3_to_4(conn: &Connection) -> Result<()> {
     conn.execute_batch(

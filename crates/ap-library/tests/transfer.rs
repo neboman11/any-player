@@ -1117,6 +1117,36 @@ async fn missing_pairs_are_copied_only_into_unpaired_local_playlists() {
     assert_eq!(actual, expected);
 }
 
+#[tokio::test]
+async fn restore_skips_malformed_entries_and_pairs() {
+    let (_dir, db, service) = service_with(songs(vec![])).await;
+    // Only the id and the pairs are read: the other fields of `p` are missing.
+    let payload = ap_model::JsonElement::parse(
+        r#"[
+          null,
+          {"pairs":[]},
+          {"playlist":{"id":"other"},"pairs":"broken"},
+          {"playlist":{"id":"p"},"pairs":[
+            "broken",
+            {"first_source":"plex","first_track_id":"a"},
+            {"first_source":"tidal","first_track_id":"a","second_source":"plex","second_track_id":"c"},
+            {"first_source":"plex","first_track_id":"a","second_source":"spotify","second_track_id":"b"}
+          ]}
+        ]"#,
+    )
+    .unwrap();
+    db.call(move |c| {
+        import_missing_pairs_conn(c, &payload)
+            .map_err(|e| ap_store::StoreError::Invalid(e.to_string()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        service.snapshot().await.unwrap().playlist_links,
+        [pair("p", A, B)]
+    );
+}
+
 /// Runs the pair restore on a local playlist `p` with the songs A and B but without C.
 async fn restore_without_c(
     kind: PlaylistType,

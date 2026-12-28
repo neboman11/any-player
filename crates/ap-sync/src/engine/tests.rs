@@ -1741,6 +1741,54 @@ async fn first_upload_after_update_restores_before_pushing() {
     assert_eq!(rig.pushed_playlists(), [both]);
 }
 #[tokio::test]
+async fn restore_runs_for_each_account_on_the_same_server() {
+    let mut rig = Rig::synced_by_older_app().await;
+    let a = rig.target.clone();
+    rig.target = SyncTarget::new(&a.server_target, "account-b");
+    rig.merge(&playlists_snapshot(1, playlists_payload("Base", &[])))
+        .await;
+    assert!(rig.pairs_restored().await);
+    rig.target = a.clone();
+    assert!(!rig.pairs_restored().await);
+
+    rig.snapshot(playlists_snapshot(
+        1,
+        playlists_payload("Base", &[("a", "b")]),
+    ));
+    assert!(rig.actor.push_domain(0, &a, None).await.unwrap());
+    assert_eq!(rig.paths(), ["/v1/snapshot", "/v1/state/playlists"]);
+    assert_eq!(
+        rig.pushed_playlists(),
+        [("Base".to_owned(), pairs_json(&[("a", "b")]))]
+    );
+    assert!(rig.pairs_restored().await);
+}
+#[tokio::test]
+async fn keep_local_replaces_unreadable_playlists_on_the_server() {
+    let mut rig = Rig::playlists().await;
+    rig.actor
+        .deps
+        .playlists
+        .create("Local", ap_model::PlaylistType::Standard)
+        .await
+        .unwrap();
+    rig.snapshot(
+        r#"{"version":7,"playlists":[5,{"playlist":{"id":"broken"},"tracks":"broken","pairs":{}}]}"#,
+    );
+    rig.actor.command(Command::Connect).await.unwrap();
+    assert!(rig.actor.state.borrow().conflict_pending);
+    assert!(!rig.pairs_restored().await);
+    rig.actor.command(Command::Resolve(true)).await.unwrap();
+    assert_eq!(
+        rig.pushed_playlists(),
+        [("Local".to_owned(), JsonElement::Null)]
+    );
+    assert_eq!(
+        rig.actor.state.borrow().status,
+        "Pushed local data to server."
+    );
+}
+#[tokio::test]
 async fn failed_restore_leaves_nothing_behind_and_runs_again() {
     let mut rig = Rig::synced_by_older_app().await;
     let base = rig.playlists_base().await;

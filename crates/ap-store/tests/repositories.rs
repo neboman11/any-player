@@ -645,7 +645,7 @@ async fn removing_one_of_two_copies_keeps_links() {
 }
 
 #[tokio::test]
-async fn pairs_restored_is_remembered_per_server() {
+async fn pairs_restored_is_remembered_per_account() {
     let env = TestEnv::new();
     env.db()
         .await
@@ -653,8 +653,8 @@ async fn pairs_restored_is_remembered_per_server() {
             assert!(!sync_state::pairs_restored(c, "http://one#user")?);
             sync_state::mark_pairs_restored(c, "http://one#user")?;
             sync_state::mark_pairs_restored(c, "http://one#user")?;
-            assert!(sync_state::pairs_restored(c, "http://one#other")?);
-            assert!(sync_state::pairs_restored(c, "http://one")?);
+            assert!(sync_state::pairs_restored(c, "http://one#user")?);
+            assert!(!sync_state::pairs_restored(c, "http://one#other")?);
             assert!(!sync_state::pairs_restored(c, "http://two#user")?);
             Ok(())
         })

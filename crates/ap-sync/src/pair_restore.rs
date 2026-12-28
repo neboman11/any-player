@@ -1,4 +1,4 @@
-//! One-time copy of song pairs from a sync server (Android `PairRestore.kt`). App versions
+//! One-time copy of song pairs from a sync target (Android `PairRestore.kt`). App versions
 //! without song pairs dropped them on import but recorded the playlists as in sync, so a normal
 //! merge would never fetch them and the next upload would erase them.
 use ap_library::{
@@ -12,8 +12,8 @@ use ap_store::{
     sync_state::{self, SyncDomain},
 };
 
-/// Does nothing once the server of `target` is marked. Otherwise copies the pairs in `playlists`,
-/// the server's current payload, into local playlists without any and marks the server, all or
+/// Does nothing once `target`, an account on a server, is marked. Otherwise copies the pairs in
+/// `playlists`, its current payload, into local playlists without any and marks it, all or
 /// nothing. The copied pairs are part of the agreed state, so they do not count as a local
 /// change; local edits from before the copy still do.
 pub(crate) fn restore_pairs(
