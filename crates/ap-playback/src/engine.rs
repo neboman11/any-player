@@ -1090,14 +1090,33 @@ impl Core {
             self.changed(ChangeOrigin::User, false);
             return;
         };
+        self.load_target(target, intent);
+    }
+
+    /// Where playback has to continue when the player moves from a block of two or more songs to
+    /// the entry at `pos`, although the queue changed at that moment and something else comes
+    /// next. `None` when `pos` is right.
+    fn overtaken(&self, pos: usize) -> Option<QueueState> {
+        let cursor = self.q.cursor_pos().filter(|_| self.break_item.is_none())?;
+        let (start, end) = (self.q.block_start(cursor), self.q.block_end(cursor));
+        if start == end || (start..=end).contains(&pos) {
+            return None;
+        }
+        advanced(&move_to(&self.q, end), Advance::Ended)
+            .filter(|next| next.cursor_pos() != Some(pos))
+    }
+
+    /// Loads `target` from its start.
+    fn load_target(&mut self, target: QueueState, play: bool) {
         self.q = target;
         self.validate_break();
         self.select_current(0);
         self.invalidate_load();
-        self.transport(intent, ChangeOrigin::User);
+        self.transport(play, ChangeOrigin::User);
     }
 
-    /// Moves the cursor to the first playable entry at or after it and resets the position; reports a skipped or missing playable entry.
+    /// Moves the cursor to the first playable entry at or after it and resets the position; reports a
+    /// skipped or missing playable entry.
     fn select_current(&mut self, position: i64) {
         let before = self.q.current().map(|e| (e.uid, e.track.title.clone()));
         let first = self.q.cursor_pos().and_then(|c| first_playable(&self.q, c));
@@ -1467,6 +1486,10 @@ impl Core {
                 let Some(pos) = self.order_position(uid) else {
                     return;
                 };
+                if let Some(next) = self.overtaken(pos) {
+                    self.load_target(next, self.p.play_requested);
+                    return;
+                }
                 let same_item = self.p.current_uid == Some(uid);
                 let skipped = usize::try_from(self.q.cursor + 1)
                     .ok()
@@ -1611,6 +1634,10 @@ impl Core {
                     && let Some(uid) = uid
                     && let Some(position) = self.order_position(uid)
                 {
+                    if let Some(next) = self.overtaken(position) {
+                        self.load_target(next, self.p.play_requested);
+                        return;
+                    }
                     // Decoder look-ahead can fail before the target's ItemStarted marker.
                     // Skip that failed occurrence, not the preceding audible song.
                     self.q = move_to(&self.q, position);

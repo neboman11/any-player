@@ -279,6 +279,8 @@ struct Shared {
     sample_rate: AtomicU64,
     /// The run ends before the first opened item with this number; `u64::MAX` when it is not cut.
     cut: AtomicU64,
+    /// Number of the last item the output reached.
+    started: AtomicU64,
 }
 impl Default for Shared {
     fn default() -> Self {
@@ -292,6 +294,7 @@ impl Default for Shared {
             duration: AtomicI64::new(0),
             sample_rate: AtomicU64::new(48_000),
             cut: AtomicU64::new(u64::MAX),
+            started: AtomicU64::new(0),
         }
     }
 }
@@ -483,9 +486,13 @@ fn render(
         for sample in output.iter_mut() {
             loop {
                 let message = pending.take().or_else(|| consumer.pop().ok());
+                if let Some(Message::Boundary { item, .. }) = &message {
+                    // Before reading the cut: see `Worker::cut_before`.
+                    shared.started.store(*item, Ordering::SeqCst);
+                }
                 let message = match message {
                     Some(Message::Boundary { item, .. } | Message::End { item, .. })
-                        if item >= shared.cut.load(Ordering::Acquire) =>
+                        if item >= shared.cut.load(Ordering::SeqCst) =>
                     {
                         Some(Message::End {
                             item,
@@ -890,11 +897,12 @@ impl Worker {
             .lock()
             .expect("audible item poisoned")
             .clone()?;
-        self.run.iter().position(|i| i.key() == key)
+        self.loaded_index(&key)
     }
     fn start_stream(&mut self) -> Result<(), LocalError> {
         self.shared.rendering.store(false, Ordering::Release);
-        self.shared.cut.store(u64::MAX, Ordering::Release);
+        self.shared.cut.store(u64::MAX, Ordering::SeqCst);
+        self.shared.started.store(self.opened, Ordering::SeqCst);
         self.format = self.sink.format(self.device.as_deref())?;
         self.shared
             .sample_rate
@@ -1035,34 +1043,74 @@ impl Worker {
     /// The current song is at `old` in the present run and at `new` in `items`. When the decoder
     /// is already past the first change, the run ends before that change and the engine loads what
     /// follows.
-    fn update_inside_block(&mut self, old: usize, items: Vec<RunItem>, new: usize) {
-        let old_tail = &self.run[old..];
-        let same = old_tail
-            .iter()
-            .zip(&items[new..])
-            .take_while(|(a, b)| a == b)
-            .count();
-        // The decoder's item, or one past the last item when the whole run is decoded.
-        let decoding = self.index.saturating_sub(old);
-        let last_opened = decoding.min(old_tail.len() - 1);
-        let decoded_past_change = same <= last_opened;
-        self.run = items;
-        self.index = new + decoding.min(same);
-        if decoded_past_change {
-            let dropped = u64::try_from(last_opened - same + 1).unwrap_or(1);
-            self.opened -= dropped;
-            self.shared.cut.store(self.opened + 1, Ordering::Release);
-            self.decoder = None;
-            self.ended = true;
-            self.messages.push_back(Message::End {
-                item: self.opened,
-                event: BackendEvent::RunEnded { load_id: self.load },
-            });
+    fn update_inside_block(&mut self, mut old: usize, mut items: Vec<RunItem>, mut new: usize) {
+        loop {
+            let same = self.run[old..]
+                .iter()
+                .zip(&items[new..])
+                .take_while(|(a, b)| a == b)
+                .count();
+            let change = old + same;
+            let last_opened = self.last_opened();
+            if change <= last_opened {
+                let cut = self.number_at(change);
+                if let Err(playing) = self.cut_before(cut) {
+                    // The output has already moved on to an item after the change, although the
+                    // engine did not know it yet. That item plays on, followed by what comes
+                    // after it in the new run. Without a place there it keeps the present run.
+                    let key = self.run[playing].key();
+                    let after = items[new + same..].iter().position(|i| i.key() == key);
+                    let Some(after) = after else { return };
+                    old = playing;
+                    new += same + after;
+                    continue;
+                }
+                self.opened = cut - 1;
+                self.decoder = None;
+                self.ended = true;
+                self.messages.push_back(Message::End {
+                    item: self.opened,
+                    event: BackendEvent::RunEnded { load_id: self.load },
+                });
+            }
+            self.index = new + (self.index - old).min(same);
+            if self.index == new + same {
+                // Fully decoded or cut: later updates must see that nothing after this is decoded.
+                items.truncate(self.index);
+            }
+            self.run = items;
+            return;
         }
-        if decoding >= same {
-            // Fully decoded or cut: later updates must see that nothing after this is decoded.
-            self.run.truncate(self.index);
+    }
+    /// The position in the run of the item opened last.
+    fn last_opened(&self) -> usize {
+        self.index.min(self.run.len() - 1)
+    }
+    /// The number of the opened item at `index` in the run.
+    fn number_at(&self, index: usize) -> u64 {
+        let ahead = u64::try_from(self.last_opened() - index).unwrap_or(0);
+        self.opened - ahead
+    }
+    /// Makes the output end the run before the item numbered `cut`. When it already plays that
+    /// item or a later one nothing changes, and the position of the playing item is returned.
+    ///
+    /// The output publishes an item before it reads the cut, and this stores the cut before it
+    /// reads the item. So at least one side sees the other: the item cannot start unnoticed.
+    fn cut_before(&self, cut: u64) -> Result<(), usize> {
+        let previous = self.shared.cut.swap(cut, Ordering::SeqCst);
+        let started = self.shared.started.load(Ordering::SeqCst);
+        if started < cut {
+            return Ok(());
         }
+        self.shared.cut.store(previous, Ordering::SeqCst);
+        let ahead = usize::try_from(self.opened.saturating_sub(started)).unwrap_or(0);
+        Err(self.last_opened() - ahead)
+    }
+    /// The position of the loaded item `key`. A run can hold a song twice: as history and, after a
+    /// change of the play order, again later. The one that plays is the last one opened.
+    fn loaded_index(&self, key: &ItemKey) -> Option<usize> {
+        let mut opened = self.run.iter().take(self.index + 1);
+        opened.rposition(|i| i.key() == *key)
     }
     fn handle(&mut self, command: Command) -> Result<(), LocalError> {
         match command {
@@ -1091,13 +1139,15 @@ impl Worker {
             Command::Upcoming(id, run, current) if id == self.load => {
                 // Already-decoded look-ahead can contain removed items. Rebuild from consumed
                 // position when the future changes; the usual sliding-only edit retains ring.
-                let old_index = self.run.iter().position(|i| i.key() == current);
                 let new_index = run.items.iter().position(|i| i.key() == current);
-                if let (Some(old), Some(new)) = (old_index, new_index) {
-                    if run.block_end_uid.is_some() {
+                if run.block_end_uid.is_some() {
+                    if let (Some(old), Some(new)) = (self.loaded_index(&current), new_index) {
                         self.update_inside_block(old, run.items, new);
-                        return Ok(());
                     }
+                    return Ok(());
+                }
+                let old_index = self.run.iter().position(|i| i.key() == current);
+                if let (Some(old), Some(new)) = (old_index, new_index) {
                     let old_tail = &self.run[old..];
                     let new_tail = &run.items[new..];
                     // Appending a sliding window must not restart the audible item or ring.

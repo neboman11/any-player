@@ -1169,3 +1169,44 @@ async fn song_added_after_finished_pair_clears_finished_state() {
     r.play().await;
     assert_eq!(r.current(), "b");
 }
+
+#[tokio::test(start_paused = true)]
+async fn song_added_as_a_pair_hands_over_is_not_skipped() {
+    let r = Rig::pair(RepeatMode::Off).await;
+    r.start_item(2).await;
+    r.add("x").await;
+    // The player had already moved on to c when the queue changed.
+    r.start_item(3).await;
+    assert_eq!(r.current(), "x");
+    assert_eq!(r.upcoming(), ["c"]);
+    assert_eq!(r.local.loaded_first(), ["a", "x"]);
+    assert!(r.play_requested());
+}
+#[tokio::test(start_paused = true)]
+async fn song_added_as_a_failing_song_follows_a_pair_is_not_skipped() {
+    let r = Rig::pair(RepeatMode::Off).await;
+    r.start_item(2).await;
+    r.add("x").await;
+    r.fail(&r.local, 3).await;
+    assert_eq!(r.current(), "x");
+    assert_eq!(r.local.loaded_first(), ["a", "x"]);
+    assert!(r.play_requested());
+}
+#[tokio::test(start_paused = true)]
+async fn repeat_one_switched_on_as_a_pair_hands_over_repeats_it() {
+    let r = Rig::pair(RepeatMode::Off).await;
+    r.start_item(2).await;
+    r.repeat(RepeatMode::One).await;
+    r.start_item(3).await;
+    assert_eq!(r.current(), "a");
+    assert_eq!(r.local.loaded_first(), ["a", "a"]);
+}
+#[tokio::test(start_paused = true)]
+async fn late_item_start_after_unpaired_song_moves_the_cursor() {
+    let r = Rig::linked(songs(["a", "b", "c"]), &[], RepeatMode::Off).await;
+    r.start_item(2).await;
+    r.add("x").await;
+    r.start_item(3).await;
+    assert_eq!(r.current(), "c");
+    assert_eq!(r.local.load_count(), 1);
+}

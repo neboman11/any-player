@@ -415,18 +415,36 @@ async fn paired_songs_have_no_silent_samples_between_them() {
     });
     engine.set_queue_linked(tracks.into(), [0].into(), 0, ChangeOrigin::User, true);
     // The first audible sample proves that the engine has loaded the pair.
+    wait_audible(&sink).await;
+    wait_buffered(&backend).await;
+    let samples = sink.pump(3199);
+    assert_samples(&samples[80..1599], 0.1);
+    assert_samples(&samples[1599..], 0.2);
+    backend.stop().await;
+}
+/// Consumes silence and the first audible sample.
+async fn wait_audible(sink: &CaptureSink) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while sink.pump(1)[0] == 0.0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("the pair must start");
-    wait_buffered(&backend).await;
-    let samples = sink.pump(3199);
-    assert_samples(&samples[80..1599], 0.1);
-    assert_samples(&samples[1599..], 0.2);
-    backend.stop().await;
+    .expect("playback must start");
+}
+/// Collects events until the run ends.
+async fn until_run_end(
+    events: &mut tokio::sync::broadcast::Receiver<BackendEvent>,
+) -> Vec<BackendEvent> {
+    let mut found = vec![];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(found.last(), Some(BackendEvent::RunEnded { .. })) {
+            found.push(events.recv().await.unwrap());
+        }
+    })
+    .await
+    .expect("the run must end");
+    found
 }
 fn assert_samples(samples: &[f32], expected: f32) {
     for (i, sample) in samples.iter().enumerate() {
@@ -554,6 +572,198 @@ async fn edit_after_decoding_past_a_pair_ends_the_run_at_its_end() {
         );
         backend.stop().await;
     }
+}
+/// Restores the shuffled queue c, d, a of the playlist a, c, d (uids 1, 2, 3), plays it on the
+/// real backend and turns shuffle off while a plays, so that c and d play again. Returns the
+/// samples from the first one of c on, and the events of the backend.
+async fn shuffle_off_before_replaying(linked: bool) -> (Vec<f32>, Vec<BackendEvent>) {
+    use ap_model::{QueueEntry, QueueState};
+    use ap_playback::{Engine, EngineDeps, PlayerSettings};
+    let servers = [9830, 3277, 6554].map(|value| Server::new(wav(16_000, 8000, value), true));
+    let (backend, sink, memory) = setup();
+    let backend = Arc::new(backend);
+    let entries = servers.iter().zip(1..).map(|(server, uid)| {
+        let mut track = track(&format!("song{uid}"), SourceType::Plex);
+        track.url = Some(server.url.clone());
+        QueueEntry {
+            uid,
+            track,
+            linked_to_next: linked && uid == 2,
+        }
+    });
+    *memory.queue.lock().unwrap() = QueueState {
+        entries: entries.collect(),
+        order: Arc::new([1, 2, 0]),
+        cursor: 0,
+        next_uid: 4,
+        ..QueueState::default()
+    };
+    *memory.settings.lock().unwrap() = PlayerSettings {
+        shuffle: true,
+        volume: 100,
+        ..PlayerSettings::default()
+    };
+    let mut events = backend.subscribe();
+    let engine = Engine::spawn(EngineDeps {
+        backends: vec![backend.clone()],
+        persistence: memory,
+        gate: support::Gate::new(),
+    });
+    engine.await_restored().await;
+    engine.play(ChangeOrigin::User);
+    wait_audible(&sink).await;
+    let mut samples = vec![0.0];
+    let mut found = vec![];
+    while !found
+        .iter()
+        .any(|e| matches!(e, BackendEvent::RunEnded { .. }))
+    {
+        assert!(samples.len() < 120_000, "playback must end: {found:?}");
+        wait_buffered(&backend).await;
+        samples.extend(sink.pump(400));
+        found.extend(std::iter::from_fn(|| events.try_recv().ok()));
+        if engine.queue().borrow().shuffle && started_songs(&found).last() == Some(&1) {
+            engine.set_shuffle(false, ChangeOrigin::User);
+            let mut queue = engine.queue();
+            queue.wait_for(|q| !q.shuffle).await.unwrap();
+        }
+    }
+    backend.stop().await;
+    (samples, found)
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pair_plays_in_full_again_after_shuffle_is_turned_off() {
+    let (samples, events) = shuffle_off_before_replaying(true).await;
+    assert_eq!(started_songs(&events), [2, 3, 1, 2, 3]);
+    assert!(events.iter().all(|e| e.load_id() == events[0].load_id()));
+    for (i, level) in [0.1, 0.2, 0.3, 0.1, 0.2].into_iter().enumerate() {
+        let start = i * 16_000;
+        assert_samples(&samples[start.max(80)..start + 16_000], level);
+    }
+    assert_samples(&samples[80_000..], 0.0);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpaired_song_restarts_in_place_after_shuffle_is_turned_off() {
+    let (_, events) = shuffle_off_before_replaying(false).await;
+    assert_eq!(started_songs(&events), [2, 3, 1, 2, 2, 3]);
+    assert!(events.iter().all(|e| e.load_id() == events[0].load_id()));
+}
+/// Plays songs 1, 2 and 3 (1 and 2 of 1200 samples, 3 of 16,000), consumes `heard` samples and
+/// then replaces the run by `uids`, still naming song 2 as the current one. Returns the samples
+/// after `heard` and the songs that started until the run ended.
+async fn update_naming_song_2(
+    heard: usize,
+    uids: &[u64],
+    block_end_uid: Option<u64>,
+) -> (Vec<f32>, Vec<u64>) {
+    let servers = [(1200, 3277), (1200, 6554), (16_000, 9830), (1600, 13107)]
+        .map(|(frames, value)| Server::new(wav(frames, 8000, value), true));
+    let urls: Vec<_> = servers.iter().map(|s| s.url.as_str()).collect();
+    let songs = run(&urls);
+    let with_end = |uids: &[u64]| BackendRun {
+        block_end_uid,
+        ..paired(&songs, uids)
+    };
+    let (backend, sink, _) = setup();
+    let mut events = backend.subscribe();
+    let loaded = with_end(&[1, 2, 3]);
+    backend
+        .load(1, loaded, 0, 0, true, ChangeOrigin::User)
+        .await;
+    wait_buffered(&backend).await;
+    sink.pump(heard);
+    backend
+        .update_upcoming(1, with_end(uids), ItemKey::Song(2))
+        .await;
+    let mut samples = vec![];
+    while samples.len() < 24_000 {
+        wait_buffered(&backend).await;
+        samples.extend(sink.pump(800));
+    }
+    let found = until_run_end(&mut events).await;
+    backend.stop().await;
+    (samples, started_songs(&found))
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_update_does_not_cut_the_song_after_a_pair() {
+    // Add song 4, switch repeat one on, and change only what comes later.
+    for (uids, plays_added) in [
+        (&[1, 2, 4, 3][..], false),
+        (&[1, 2], false),
+        (&[1, 2, 3, 4], true),
+        (&[1, 2, 4, 3, 4], true),
+    ] {
+        for into_song_3 in [1, 40] {
+            let (samples, started) = update_naming_song_2(2400 + into_song_3, uids, Some(2)).await;
+            let rest = 16_000 - into_song_3;
+            assert_samples(&samples[..rest], 0.3);
+            if plays_added {
+                assert_eq!(started, [1, 2, 3, 4]);
+                assert_samples(&samples[rest..rest + 1600], 0.4);
+            } else {
+                assert_eq!(started, [1, 2, 3]);
+                assert_samples(&samples[rest..], 0.0);
+            }
+        }
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_at_the_last_sample_of_a_pair_ends_the_run() {
+    let (samples, started) = update_naming_song_2(2400, &[1, 2, 4, 3], Some(2)).await;
+    assert_eq!(started, [1, 2]);
+    assert_samples(&samples, 0.0);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_update_restarts_the_named_song_when_unpaired() {
+    let (samples, _) = update_naming_song_2(2440, &[1, 2, 4, 3], None).await;
+    assert_samples(&samples[80..1160], 0.2);
+    assert_samples(&samples[1160..2760], 0.4);
+    assert_samples(&samples[2760..18_760], 0.3);
+    assert_samples(&samples[18_760..], 0.0);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_racing_with_the_end_of_a_pair_never_cuts_a_song() {
+    let servers = [(1200, 3277), (1200, 6554), (8000, 9830), (1600, 13107)]
+        .map(|(frames, value)| Server::new(wav(frames, 8000, value), true));
+    let urls: Vec<_> = servers.iter().map(|s| s.url.as_str()).collect();
+    let songs = run(&urls);
+    let (backend, sink, _) = setup();
+    for load_id in 1..=80 {
+        // The output reaches the end of the pair at a different moment of the update each time.
+        let before = usize::try_from(load_id).unwrap();
+        let mut events = backend.subscribe();
+        let loaded = paired(&songs, &[1, 2, 3]);
+        backend
+            .load(load_id, loaded, 0, 0, true, ChangeOrigin::User)
+            .await;
+        wait_buffered(&backend).await;
+        sink.pump(2400 - before);
+        let output = sink.clone();
+        let (rendering, wait_rendering) = tokio::sync::oneshot::channel();
+        let racing = tokio::task::spawn_blocking(move || {
+            rendering.send(()).unwrap();
+            let samples = (0..before + 400).flat_map(|_| output.pump(1));
+            samples.collect::<Vec<_>>()
+        });
+        wait_rendering.await.unwrap();
+        backend
+            .update_upcoming(load_id, paired(&songs, &[1, 2, 4, 3]), ItemKey::Song(2))
+            .await;
+        let mut samples = racing.await.unwrap();
+        while samples.len() < before + 9000 {
+            wait_buffered(&backend).await;
+            samples.extend(sink.pump(400));
+        }
+        let started = started_songs(&until_run_end(&mut events).await);
+        assert_samples(&samples[..before], 0.2);
+        if started == [1, 2] {
+            assert_samples(&samples[before..], 0.0);
+        } else {
+            assert_eq!(started, [1, 2, 3]);
+            assert_samples(&samples[before..before + 8000], 0.3);
+        }
+    }
+    backend.stop().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seek_pause_volume_and_normalization_ramp() {
