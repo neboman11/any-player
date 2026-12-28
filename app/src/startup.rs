@@ -145,7 +145,7 @@ mod tests {
             .read(|c| Ok(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?))
             .await
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, ap_store::migrations::SCHEMA_VERSION);
         services
             .engine
             .set_volume(37, ap_playback::state::ChangeOrigin::User);
@@ -155,7 +155,7 @@ mod tests {
         let (_, status) = boot(&paths, memory_secrets()).await.unwrap();
         assert!(
             !status.sync_migration_banner,
-            "a v2 restart is not an upgrade"
+            "a current-schema restart is not a legacy upgrade"
         );
     }
     fn memory_secrets() -> Arc<Secrets> {

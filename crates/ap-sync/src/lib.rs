@@ -16,10 +16,12 @@
 mod client;
 mod engine;
 mod network;
+mod plays;
 use ap_model::json::JsonElement;
 pub use client::{SyncClient, SyncResponse, SyncSocket, SyncTarget, SyncUpdate};
 pub use engine::{SyncDeps, SyncEngine, SyncUiState};
 pub use network::network_availability;
+pub use plays::upload_plays;
 
 /// Host hook for Android `SyncImports`: a sync import changed this provider's stored base URL,
 /// so the host re-validates it with the stored credential (returning `Ok` without connecting

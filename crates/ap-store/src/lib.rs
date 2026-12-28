@@ -27,6 +27,7 @@ mod error;
 pub mod legacy;
 pub mod migrations;
 pub mod paths;
+pub mod play_outbox;
 pub mod playlists;
 pub mod queue;
 mod sanitize;

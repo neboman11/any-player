@@ -1,6 +1,6 @@
 //! HTTP and WebSocket transport. JSON numbers retain their original wire literals.
 use crate::{Result, SyncError, field, object};
-use ap_model::{json::JsonElement, signatures};
+use ap_model::{json::JsonElement, signatures, wire::PlaysUpload};
 use futures_util::StreamExt;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -83,7 +83,62 @@ impl Default for SyncClient {
         }
     }
 }
+pub(crate) enum PlayUpload {
+    Accepted,
+    BadRequest,
+    Split,
+    Retry,
+}
+
 impl SyncClient {
+    /// Don't follow a redirect that can turn the upload into a GET returning unrelated data.
+    pub(crate) fn for_plays() -> Result<Self> {
+        Ok(Self::new(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()?,
+        ))
+    }
+
+    pub(crate) async fn post_plays(
+        &self,
+        target: &SyncTarget,
+        payload: PlaysUpload<'_>,
+    ) -> Result<PlayUpload> {
+        use reqwest::StatusCode;
+
+        let response = self
+            .request(reqwest::Method::POST, target, "/v1/plays")?
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&payload)?)
+            .send()
+            .await?;
+        match response.status() {
+            StatusCode::OK => {
+                let body: serde_json::Value = serde_json::from_slice(&response.bytes().await?)?;
+                if body["accepted"].as_u64().is_some() {
+                    Ok(PlayUpload::Accepted)
+                } else {
+                    Ok(PlayUpload::Retry)
+                }
+            }
+            StatusCode::BAD_REQUEST if payload.plays.len() == 1 => {
+                let body = response.bytes().await?;
+                if serde_json::from_slice::<serde_json::Value>(&body)
+                    .is_ok_and(|body| body["error"]["code"] == "bad_request")
+                {
+                    Ok(PlayUpload::BadRequest)
+                } else {
+                    Ok(PlayUpload::Split)
+                }
+            }
+            StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => Ok(PlayUpload::Split),
+            _ => Ok(PlayUpload::Retry),
+        }
+    }
+
     pub fn new(http: reqwest::Client) -> Self {
         Self { http }
     }

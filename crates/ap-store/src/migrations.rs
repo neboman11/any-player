@@ -10,12 +10,23 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::error::{Result, StoreError};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 type Step = fn(&Connection) -> Result<()>;
 
 /// `STEPS[n]` migrates version `n` to `n + 1`.
-const STEPS: [Step; 2] = [migrate_0_to_1, migrate_1_to_2];
+const STEPS: [Step; 3] = [migrate_0_to_1, migrate_1_to_2, migrate_2_to_3];
+
+fn migrate_2_to_3(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE play_outbox (
+             id TEXT PRIMARY KEY NOT NULL,
+             play_json TEXT NOT NULL,
+             finalized INTEGER NOT NULL
+         );",
+    )?;
+    Ok(())
+}
 
 /// Current `PRAGMA user_version`.
 pub fn user_version(conn: &Connection) -> Result<i64> {

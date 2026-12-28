@@ -6,12 +6,14 @@
 //! dedicated thread and renders through an injectable `AudioSink` (CPAL or capture).
 pub mod backend;
 pub mod engine;
+mod listening;
 pub mod local;
 pub mod ports;
 pub mod spotify;
 pub mod state;
 pub use backend::{Backend, BackendEvent, BackendRun, ItemKey, RunItem};
 pub use engine::{Engine, EngineDeps};
+pub use listening::ListeningEvent;
 pub use local::{AudioSink, CaptureSink, CpalSink, LocalBackend, NullSink};
 pub use ports::{
     ConnectionGate, PlaybackPersistence, PlayerSettings, StreamRequest, StreamResolver,

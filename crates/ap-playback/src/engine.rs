@@ -25,6 +25,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
 use crate::backend::{Backend, BackendEvent, BackendRun, ItemKey, RunItem};
+use crate::listening::{ListeningEvent, Recorder};
 use crate::ports::{ConnectionGate, PlaybackPersistence, PlayerSettings};
 use crate::state::{
     ActiveBreak, ChangeOrigin, EngineChange, EngineEvent, PlayerState, PositionAnchor,
@@ -81,6 +82,7 @@ enum Command {
     },
     SetPendingBreak(Option<PendingBreak>),
     Flush(oneshot::Sender<()>),
+    FinishListening,
 }
 
 /// Handle to the engine actor. Cheap to clone; every method may be called from any thread and
@@ -100,6 +102,16 @@ impl Engine {
     /// restoring the persisted queue (paused; no backend is loaded until the first Play).
     #[must_use]
     pub fn spawn(deps: EngineDeps) -> Self {
+        Self::spawn_inner(deps, None)
+    }
+
+    /// Starts the engine with a lossless stream of listening history checkpoints.
+    pub fn spawn_recording(deps: EngineDeps) -> (Self, mpsc::UnboundedReceiver<ListeningEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self::spawn_inner(deps, Some(Recorder::new(tx))), rx)
+    }
+
+    fn spawn_inner(deps: EngineDeps, recorder: Option<Recorder>) -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (queue_tx, queue) = watch::channel(QueueState::default());
         let (player_tx, player) = watch::channel(PlayerState::default());
@@ -164,6 +176,8 @@ impl Engine {
             warmed_uid: None,
             play_origin: ChangeOrigin::User,
             reconcile_pending: false,
+            recorder,
+            seek_pending: false,
         };
         tokio::spawn(run(core, command_rx, event_rx, gate_rx, restored_tx));
         Self {
@@ -285,6 +299,11 @@ impl Engine {
         self.send(Command::SetPendingBreak(pending));
     }
 
+    /// Finalizes the current play and closes the listening history stream.
+    pub fn finish_listening(&self) {
+        self.send(Command::FinishListening);
+    }
+
     /// Writes flags, position and any debounced queue content now (call on quit).
     pub async fn flush(&self) {
         let (tx, rx) = oneshot::channel();
@@ -351,6 +370,8 @@ struct Core {
     /// Origin of the latest play intent; only `User` may launch a local Spotify client.
     play_origin: ChangeOrigin,
     reconcile_pending: bool,
+    recorder: Option<Recorder>,
+    seek_pending: bool,
 }
 
 async fn run(
@@ -372,16 +393,21 @@ async fn run(
         core.publish();
         let periodic = core.periodic_at;
         let prewarm = core.prewarm.map(|(at, _)| at);
+        let checkpoint = core.recorder.as_ref().and_then(Recorder::deadline);
         tokio::select! {
             biased;
             () = async { in_flight.as_mut().expect("guarded").await }, if in_flight.is_some() => {
                 in_flight = None;
+                if core.active.as_ref().is_some_and(|a| a.seek == core.seek_serial) {
+                    core.seek_pending = false;
+                }
             }
             Some((index, event)) = events.recv() => core.on_backend_event(index, event),
             command = commands.recv() => {
                 if let Some(command) = command {
                     core.handle(command);
                 } else {
+                    core.finish_listening();
                     if let Some(operation) = in_flight.take() { operation.await; }
                     for backend in &core.backends { backend.stop().await; }
                     break;
@@ -400,6 +426,11 @@ async fn run(
                 core.periodic_at = Some(Instant::now() + POSITION_CHECKPOINT_INTERVAL);
             }
             () = sleep_until(prewarm.unwrap_or_else(Instant::now)), if prewarm.is_some() => core.fire_prewarm(),
+            () = sleep_until(checkpoint.unwrap_or_else(Instant::now)), if checkpoint.is_some() => {
+                if let Some(recorder) = &mut core.recorder {
+                    recorder.checkpoint(Instant::now());
+                }
+            }
         }
     }
 }
@@ -493,6 +524,14 @@ impl Core {
     // ------------------------------------------------------------------ plumbing
 
     fn publish(&mut self) {
+        if let Some(recorder) = &mut self.recorder {
+            let entry = self
+                .q
+                .current()
+                .filter(|_| self.break_item.is_none())
+                .map(|e| (e.uid, &e.track));
+            recorder.observe(entry, &self.p, self.seek_pending, Instant::now());
+        }
         let q = &self.q;
         self.queue_tx.send_if_modified(|v| {
             if v == q {
@@ -516,6 +555,12 @@ impl Core {
         }
         for event in self.pending_events.drain(..) {
             let _ = self.events_tx.send(event);
+        }
+    }
+
+    fn finish_listening(&mut self) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.finish(Instant::now());
         }
     }
 
@@ -737,16 +782,36 @@ impl Core {
                 origin,
                 autoplay,
             } => {
-                self.drop_break();
-                self.q = QueueOps::replace(
+                let next = QueueOps::replace(
                     &self.q,
                     tracks,
                     start,
                     &mut self.rng,
                     autoplay && origin == ChangeOrigin::User,
                 );
+                let preserve_listen = origin == ChangeOrigin::Sync
+                    && self.break_item.is_none()
+                    && self
+                        .q
+                        .current()
+                        .zip(next.current())
+                        .is_some_and(|(before, after)| before.track.same_track(&after.track));
+                let position = if preserve_listen {
+                    self.position_ms()
+                } else {
+                    0
+                };
+                if preserve_listen {
+                    if let (Some(recorder), Some(entry)) = (&mut self.recorder, next.current()) {
+                        recorder.rebind(entry.uid, &entry.track);
+                    }
+                } else {
+                    self.finish_listening();
+                }
+                self.drop_break();
+                self.q = next;
                 self.emit(EngineEvent::QueueReplaced);
-                self.select_current(0);
+                self.select_current(position);
                 self.invalidate_load();
                 self.transport(autoplay, origin);
                 self.changed(origin, true);
@@ -767,6 +832,7 @@ impl Core {
             }
             Command::JumpToUid(uid) => {
                 if let Some(pos) = self.order_position(uid) {
+                    self.finish_listening();
                     self.finish_break();
                     self.q =
                         QueueOps::move_cursor(&self.q, isize::try_from(pos).unwrap_or(isize::MAX));
@@ -824,6 +890,10 @@ impl Core {
                 self.save_flags();
                 let _ = self.persist.send(PersistMsg::Flush(done));
             }
+            Command::FinishListening => {
+                self.finish_listening();
+                self.recorder = None;
+            }
         }
     }
 
@@ -838,6 +908,7 @@ impl Core {
         match QueueOps::previous(&self.q, self.position_ms()) {
             Previous::SeekToStart => self.seek(0, ChangeOrigin::User),
             Previous::MoveTo(pos) => {
+                self.finish_listening();
                 self.q = QueueOps::move_cursor(&self.q, isize::try_from(pos).unwrap_or(isize::MAX));
                 self.validate_break();
                 self.select_current(0);
@@ -854,6 +925,7 @@ impl Core {
         }
         self.seek_position = position;
         self.anchor(position, self.p.duration_ms);
+        self.seek_pending = self.active.is_some();
         self.seek_serial += 1;
         self.request_reconcile();
         self.changed(origin, false);
@@ -874,7 +946,16 @@ impl Core {
         }
         self.p.play_requested = start;
         self.p.status = if start {
-            PlaybackStateType::Buffering
+            if self.p.status == PlaybackStateType::Playing
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.id == self.generation && a.playing)
+            {
+                PlaybackStateType::Playing
+            } else {
+                PlaybackStateType::Buffering
+            }
         } else if self.q.current().is_none() {
             PlaybackStateType::Idle
         } else {
@@ -900,6 +981,9 @@ impl Core {
                 Some(QueueOps::jump_to_uid(&next, uid))
             })
         };
+        if target.is_some() || !manual {
+            self.finish_listening();
+        }
         if self.break_item.is_some() {
             self.finish_break();
         } else if let Some(t) = &target
@@ -1383,6 +1467,9 @@ impl Core {
                 by_player,
                 ..
             } => {
+                if !by_player && !self.p.play_requested && (is_playing || buffering) {
+                    return;
+                }
                 self.anchor(backend.position_ms(), backend.duration_ms());
                 let intent = if by_player {
                     is_playing || buffering
@@ -1408,6 +1495,13 @@ impl Core {
                 }
                 self.enforce_gate();
                 self.request_reconcile();
+            }
+            BackendEvent::ItemRepeated { .. } => {
+                self.finish_listening();
+                self.anchor(backend.position_ms(), self.p.duration_ms);
+                if let (Some(uid), Some(order_pos)) = (self.p.current_uid, self.q.cursor_pos()) {
+                    self.emit(EngineEvent::ItemStarted { uid, order_pos });
+                }
             }
             BackendEvent::PositionDiscontinuity {
                 position_ms,

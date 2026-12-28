@@ -52,6 +52,10 @@ pub enum BackendEvent {
         load_id: u64,
         key: ItemKey,
     },
+    /// The same queue occurrence looped naturally, not a load, retry or seek.
+    ItemRepeated {
+        load_id: u64,
+    },
     /// `is_playing == false` with `by_player == true`: the pause originated outside the engine
     /// (device lost, external Spotify pause) and is adopted into intent.
     PlayingChanged {
@@ -82,6 +86,7 @@ impl BackendEvent {
     pub fn load_id(&self) -> u64 {
         match self {
             Self::ItemStarted { load_id, .. }
+            | Self::ItemRepeated { load_id }
             | Self::PlayingChanged { load_id, .. }
             | Self::PositionDiscontinuity { load_id, .. }
             | Self::RunEnded { load_id }
