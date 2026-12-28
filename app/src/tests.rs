@@ -1,4 +1,5 @@
 use crate::{fake::DemoServices, vm::*};
+use ap_model::SourceType;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -525,4 +526,200 @@ fn ordinary_play_from_duplicate_preserves_selected_occurrence() {
     assert_eq!(tracks.len(), 2);
     assert_eq!(start, 1);
     assert!(library::playback_selection(&rows, "missing", false).is_none());
+}
+
+/// A demo service whose playlist-0 links the songs demo-0 → demo-2 → demo-3, plus the file with
+/// those pairs.
+async fn paired_demo(directory: &std::path::Path) -> (DemoServices, TransferRequest) {
+    let service = DemoServices::new();
+    let request = TransferRequest {
+        kind: TransferKind::ExportState,
+        path: directory.join("paired.json"),
+        private: false,
+        passphrase: String::new(),
+        replace: true,
+        dry_run: false,
+    };
+    service.transfer(request.clone()).await.unwrap();
+    let text = tokio::fs::read_to_string(&request.path).await.unwrap();
+    let mut file = ap_model::wire::decode_and_verify(&text, None).unwrap();
+    file.data.playlist_links = [
+        (SourceType::Jellyfin, "demo-0", SourceType::Plex, "demo-2"),
+        (SourceType::Plex, "demo-2", SourceType::Jellyfin, "demo-3"),
+    ]
+    .map(
+        |(first_source, first, second_source, second)| ap_model::wire::PlaylistSongLink {
+            playlist_id: "playlist-0".into(),
+            first_source,
+            first_track_id: first.into(),
+            second_source,
+            second_track_id: second.into(),
+        },
+    )
+    .to_vec();
+    file.integrity.sha256 = file.compute_integrity();
+    tokio::fs::write(&request.path, file.to_json())
+        .await
+        .unwrap();
+    let import = TransferRequest {
+        kind: TransferKind::ImportState,
+        ..request
+    };
+    service.transfer(import.clone()).await.unwrap();
+    (service, import)
+}
+
+#[tokio::test]
+async fn transfer_round_trips_song_pairs() {
+    let directory = tempfile::tempdir().unwrap();
+    let (service, import) = paired_demo(directory.path()).await;
+    let export = |kind: TransferKind, name: &str| TransferRequest {
+        kind,
+        path: directory.path().join(name),
+        ..import.clone()
+    };
+
+    let config = export(TransferKind::ExportConfig, "config.json");
+    service.transfer(config.clone()).await.unwrap();
+    let text = tokio::fs::read_to_string(&config.path).await.unwrap();
+    let file: ap_model::wire::ConfigFile = serde_json::from_str(&text).unwrap();
+    let pairs: Vec<_> = file
+        .custom_playlists
+        .iter()
+        .flat_map(|p| p.pairs.iter().map(|pair| (p.playlist.id.as_str(), pair)))
+        .map(|(id, p)| {
+            (
+                id,
+                p.first_source.as_str(),
+                p.first_track_id.as_str(),
+                p.second_source.as_str(),
+                p.second_track_id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("playlist-0", "jellyfin", "demo-0", "plex", "demo-2"),
+            ("playlist-0", "plex", "demo-2", "jellyfin", "demo-3"),
+        ]
+    );
+
+    // Another device reads the config file and writes a state file with the same pairs.
+    let other = DemoServices::new();
+    other
+        .transfer(TransferRequest {
+            kind: TransferKind::ImportConfig,
+            ..config
+        })
+        .await
+        .unwrap();
+    let state = export(TransferKind::ExportState, "state.json");
+    other.transfer(state.clone()).await.unwrap();
+    let links = |text: &str| {
+        ap_model::wire::decode_and_verify(text, None)
+            .unwrap()
+            .data
+            .playlist_links
+    };
+    let before = links(&tokio::fs::read_to_string(&import.path).await.unwrap());
+    let after = links(&tokio::fs::read_to_string(&state.path).await.unwrap());
+    assert_eq!(before.len(), 2);
+    assert_eq!(after, before);
+
+    // A playlist imported without pairs loses its old ones.
+    let plain = export(TransferKind::ExportState, "plain.json");
+    DemoServices::new().transfer(plain.clone()).await.unwrap();
+    other
+        .transfer(TransferRequest {
+            kind: TransferKind::ImportState,
+            replace: false,
+            ..plain
+        })
+        .await
+        .unwrap();
+    other.transfer(state.clone()).await.unwrap();
+    assert_eq!(
+        links(&tokio::fs::read_to_string(&state.path).await.unwrap()),
+        []
+    );
+}
+
+#[tokio::test]
+async fn demo_playback_moves_by_block() {
+    let directory = tempfile::tempdir().unwrap();
+    let (service, _) = paired_demo(directory.path()).await;
+    let service = Arc::new(service);
+    let mut playback = PlaybackPort::subscribe(&*service);
+    let mut current = || {
+        let state = playback.borrow_and_update();
+        state.queue.current().unwrap().track.id.clone()
+    };
+    // Playing a later song of the block starts the block.
+    let key = LibraryPort::subscribe(&*service)
+        .borrow()
+        .materialize("playlist-0")[3]
+        .key
+        .clone();
+    service
+        .library(LibraryCommand::Play {
+            id: "playlist-0".into(),
+            key: Some(key),
+        })
+        .await
+        .unwrap();
+    assert_eq!(current(), "demo-0");
+    let uid = |id: &str| {
+        let state = PlaybackPort::subscribe(&*service).borrow().clone();
+        let mut entries = state.queue.entries.iter();
+        entries.find(|e| e.track.id == id).unwrap().uid
+    };
+    let send = |command| service.playback(command);
+
+    send(PlaybackCommand::Next).await.unwrap();
+    assert_eq!(current(), "demo-1");
+    send(PlaybackCommand::Previous).await.unwrap();
+    assert_eq!(current(), "demo-0");
+    send(PlaybackCommand::Next).await.unwrap();
+    send(PlaybackCommand::Jump(uid("demo-3"))).await.unwrap();
+    assert_eq!(current(), "demo-0");
+}
+
+#[tokio::test]
+async fn demo_song_end_continues_and_repeats_the_block() {
+    let directory = tempfile::tempdir().unwrap();
+    let (service, _) = paired_demo(directory.path()).await;
+    let service = Arc::new(service);
+    service
+        .library(LibraryCommand::Play {
+            id: "playlist-0".into(),
+            key: None,
+        })
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        service.playback(PlaybackCommand::Repeat).await.unwrap();
+    }
+    let mut playback = PlaybackPort::subscribe(&*service);
+    assert_eq!(playback.borrow().queue.repeat, ap_model::RepeatMode::One);
+    let mut played = Vec::new();
+    for _ in 0..4 {
+        service
+            .playback(PlaybackCommand::Seek(i64::MAX))
+            .await
+            .unwrap();
+        playback.borrow_and_update();
+        // Its first tick is immediate.
+        let progression = service.start_progression();
+        tokio::time::timeout(std::time::Duration::from_secs(5), playback.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        progression.abort();
+        let state = playback.borrow_and_update().clone();
+        assert!(state.playing);
+        assert_eq!(state.position_ms, 0);
+        played.push(state.queue.current().unwrap().track.id.clone());
+    }
+    assert_eq!(played, ["demo-2", "demo-3", "demo-0", "demo-2"]);
 }

@@ -1,6 +1,6 @@
 import { Button as NativeButton, CheckBox, LineEdit, Slider, ComboBox, ScrollView, ListView, AboutSlint, VerticalBox, HorizontalBox, GroupBox, TextEdit, Palette } from "std-widgets.slint";
 
-export struct TrackRow { key: string, title: string, artist: string, album: string, duration: string, source: string, quality: string, index: int, image-url: string }
+export struct TrackRow { key: string, title: string, artist: string, album: string, duration: string, source: string, quality: string, index: int, image-url: string, block: bool }
 export struct QueueArt { image: image, present: bool }
 export struct CardRow { id: string, name: string, detail: string }
 export struct ColumnRow { key: string, label: string, width: length }
@@ -454,7 +454,7 @@ export component MainWindow inherits Window {
                                     for row[index] in root.queue: Rectangle {
                                         height: 64px; border-radius: 8px;
                                         background: queue-hit.has-hover ? Theme.accent.with-alpha(0.12) : transparent;
-                                        queue-hit := TouchArea { accessible-role: button; accessible-label: "Jump to " + row.title; enabled: row.key != "dj"; clicked => {root.action("jump",row.key,0);} }
+                                        queue-hit := TouchArea { accessible-role: button; accessible-label: row.key == "then" ? row.title : "Jump to " + row.title; enabled: row.key != "dj" && row.key != "then"; clicked => {root.action("jump",row.key,0);} }
                                         HorizontalLayout {
                                             padding: 8px; spacing: 8px;
                                             Cover { width: 40px; height: 40px; border-radius: 6px; variant: row.index; art: root.queue-art[index].image; present: root.queue-art[index].present; }
@@ -464,9 +464,9 @@ export component MainWindow inherits Window {
                                                 Label { text: row.quality == "" ? row.artist : row.artist + " · " + row.quality; overflow: elide; color: Theme.muted; font-size: 11px; }
                                             }
                                             Label { text: row.duration; color: Theme.muted; font-size: 11px; vertical-alignment: center; width: 32px; }
-                                            IconButton { icon: @image-url("icons/next.svg"); label: "Play next " + row.title; reveal: queue-hit.has-hover; enabled: row.key != "dj"; clicked => {root.action("queue-next",row.key,0);} }
+                                            IconButton { icon: @image-url("icons/next.svg"); label: "Play next " + row.title; reveal: queue-hit.has-hover; enabled: row.key != "dj" && row.key != "then" && !row.block; clicked => {root.action("queue-next",row.key,0);} }
                                         }
-                                        ContextMenuArea { Menu { MenuItem {title: "Play next"; enabled: row.key != "dj"; activated => {root.action("queue-next",row.key,0);} } } }
+                                        ContextMenuArea { Menu { MenuItem {title: "Play next"; enabled: row.key != "dj" && row.key != "then" && !row.block; activated => {root.action("queue-next",row.key,0);} } } }
                                     }
                                 }
                             }

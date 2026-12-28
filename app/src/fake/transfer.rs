@@ -8,8 +8,14 @@ fn position(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
 
-pub fn state(library: &LibrarySnapshot) -> wire::AnyPlayerStateEnvelope {
-    let mut data = wire::AnyPlayerStateData::default();
+pub fn state(
+    library: &LibrarySnapshot,
+    pairs: &[wire::PlaylistSongLink],
+) -> wire::AnyPlayerStateEnvelope {
+    let mut data = wire::AnyPlayerStateData {
+        playlist_links: pairs.to_vec(),
+        ..wire::AnyPlayerStateData::default()
+    };
     for playlist in library
         .catalog
         .iter()
@@ -80,7 +86,10 @@ pub fn state(library: &LibrarySnapshot) -> wire::AnyPlayerStateEnvelope {
         data,
     )
 }
-pub fn library(mut data: wire::AnyPlayerStateData) -> LibrarySnapshot {
+/// The library and its song pairs.
+pub fn library(
+    mut data: wire::AnyPlayerStateData,
+) -> (LibrarySnapshot, Vec<wire::PlaylistSongLink>) {
     data.playlist_tracks.sort_by_key(|r| r.position);
     data.union_playlist_sources.sort_by_key(|r| r.position);
     let mut state = LibrarySnapshot::default();
@@ -122,10 +131,10 @@ pub fn library(mut data: wire::AnyPlayerStateData) -> LibrarySnapshot {
             .or_default()
             .push(row.source_playlist_id);
     }
-    state
+    (state, data.playlist_links)
 }
-pub fn config(library: &LibrarySnapshot) -> wire::ConfigFile {
-    let state = state(library).data;
+pub fn config(library: &LibrarySnapshot, pairs: &[wire::PlaylistSongLink]) -> wire::ConfigFile {
+    let state = state(library, pairs).data;
     let custom_playlists = state
         .custom_playlists
         .into_iter()
@@ -163,6 +172,17 @@ pub fn config(library: &LibrarySnapshot) -> wire::ConfigFile {
                     added_at: 1_767_225_600,
                 })
                 .collect();
+            let pairs = state
+                .playlist_links
+                .iter()
+                .filter(|link| link.playlist_id == p.id)
+                .map(|link| wire::ConfigSongPair {
+                    first_source: link.first_source.serial_name().into(),
+                    first_track_id: link.first_track_id.clone(),
+                    second_source: link.second_source.serial_name().into(),
+                    second_track_id: link.second_track_id.clone(),
+                })
+                .collect();
             wire::ConfigCustomPlaylist {
                 playlist: wire::ConfigPlaylistEntry {
                     id: p.id,
@@ -182,7 +202,7 @@ pub fn config(library: &LibrarySnapshot) -> wire::ConfigFile {
                 },
                 tracks,
                 union_sources,
-                pairs: Vec::new(),
+                pairs,
             }
         })
         .collect();
@@ -192,7 +212,9 @@ pub fn config(library: &LibrarySnapshot) -> wire::ConfigFile {
         custom_playlists,
     }
 }
-pub fn from_config(file: wire::ConfigFile) -> Result<LibrarySnapshot> {
+pub fn from_config(
+    file: wire::ConfigFile,
+) -> Result<(LibrarySnapshot, Vec<wire::PlaylistSongLink>)> {
     if file.export_version != wire::CONFIG_EXPORT_VERSION {
         return Err(ServiceError("Unsupported config version".into()));
     }
@@ -240,6 +262,17 @@ pub fn from_config(file: wire::ConfigFile) -> Result<LibrarySnapshot> {
                 added_at: DATE.into(),
             });
         }
+        // Like the real import, skip pairs with an unknown source.
+        data.playlist_links
+            .extend(item.pairs.into_iter().filter_map(|pair| {
+                Some(wire::PlaylistSongLink {
+                    playlist_id: p.id.clone(),
+                    first_source: wire::parse_config_source_type(&pair.first_source)?,
+                    first_track_id: pair.first_track_id,
+                    second_source: wire::parse_config_source_type(&pair.second_source)?,
+                    second_track_id: pair.second_track_id,
+                })
+            }));
     }
     Ok(library(data))
 }

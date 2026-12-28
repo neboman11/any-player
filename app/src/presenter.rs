@@ -1,12 +1,12 @@
 use crate::{
     CardRow, ColumnRow, MainWindow, TrackRow,
     vm::{
-        DjCommand, LibraryCommand, PlaybackCommand, PlaylistCard, ProviderForm, ProvidersCommand,
-        ProvidersSnapshot, Result, SearchRequest, Services, SettingsCommand, SyncChoice,
-        SyncCommand, TrackTable, TransferKind, TransferRequest,
+        DjCommand, DjSnapshot, LibraryCommand, PlaybackCommand, PlaylistCard, ProviderForm,
+        ProvidersCommand, ProvidersSnapshot, Result, SearchRequest, Services, SettingsCommand,
+        SyncChoice, SyncCommand, TrackTable, TransferKind, TransferRequest,
     },
 };
-use ap_model::{RepeatMode, SourceType, Track};
+use ap_model::{QueueState, RepeatMode, SourceType, Track};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -105,7 +105,94 @@ fn row(track: &Track, key: String, index: usize) -> TrackRow {
         quality: quality_label(track).unwrap_or_default().into(),
         image_url: track.image_url.clone().unwrap_or_default().into(),
         index: i32::try_from(index).unwrap_or(i32::MAX),
+        block: false,
     }
+}
+/// The row for the linked songs at play-order `positions`, which must not be empty.
+fn block_row(
+    queue: &QueueState,
+    positions: std::ops::Range<usize>,
+    key: String,
+    index: usize,
+) -> TrackRow {
+    let first = &queue.entry_at(positions.start).track;
+    let mut titles = Vec::with_capacity(positions.len());
+    let mut artists = Vec::new();
+    let mut total = None;
+    let mut same_source = true;
+    for track in positions.map(|pos| &queue.entry_at(pos).track) {
+        titles.push(track.title.as_str());
+        if !artists.contains(&track.artist.as_str()) {
+            artists.push(track.artist.as_str());
+        }
+        if let Some(ms) = track.duration_ms {
+            total = Some(total.unwrap_or(0) + ms.max(0));
+        }
+        same_source &= track.source == first.source;
+    }
+    let mut result = row(first, key, index);
+    result.title = titles.join(" → ").into();
+    result.artist = artists.join(", ").into();
+    result.duration = total.map_or_else(|| "--:--".into(), duration).into();
+    result.quality = "".into();
+    result.block = true;
+    if !same_source {
+        result.source = "".into();
+    }
+    result
+}
+/// Adds one row for each block in play-order `positions`, which must not cut a block.
+fn push_block_rows(
+    rows: &mut Vec<TrackRow>,
+    queue: &QueueState,
+    positions: std::ops::Range<usize>,
+) {
+    let mut start = positions.start;
+    while start < positions.end {
+        let end = queue.block_end(start) + 1;
+        let first = queue.entry_at(start);
+        let (key, index) = (first.uid.to_string(), rows.len());
+        rows.push(if end - start == 1 {
+            row(&first.track, key, index)
+        } else {
+            block_row(queue, start..end, key, index)
+        });
+        start = end;
+    }
+}
+/// Upcoming rows, history rows, and whether the first upcoming row is the rest of the current
+/// block. That row has the key `then`; every other key is the uid of the row's first song.
+fn queue_rows(queue: &QueueState) -> (Vec<TrackRow>, Vec<TrackRow>, bool) {
+    let (mut next, mut history) = (Vec::new(), Vec::new());
+    let Some(cursor) = queue.cursor_pos() else {
+        push_block_rows(&mut next, queue, 0..queue.order.len());
+        return (next, history, false);
+    };
+    push_block_rows(&mut history, queue, 0..queue.block_start(cursor));
+    let after_block = queue.block_end(cursor) + 1;
+    let rest = cursor + 1..after_block;
+    let has_rest = !rest.is_empty();
+    if has_rest {
+        let mut then = block_row(queue, rest, "then".into(), 0);
+        then.title = format!("then: {}", then.title).into();
+        next.push(then);
+    }
+    push_block_rows(&mut next, queue, after_block..queue.order.len());
+    (next, history, has_rest)
+}
+/// Adds the DJ row. The DJ counts blocks after the current one, so the rest of the current block
+/// moves the row down by one.
+fn insert_dj_row(rows: &mut Vec<TrackRow>, dj: DjSnapshot, has_rest: bool) {
+    let index = (dj.songs_away + usize::from(has_rest)).min(rows.len());
+    rows.insert(
+        index,
+        TrackRow {
+            key: "dj".into(),
+            title: "AnyPlayer DJ".into(),
+            artist: dj.status.into(),
+            ..TrackRow::default()
+        },
+    );
 }
 fn card(p: &PlaylistCard) -> CardRow {
     CardRow {
@@ -259,18 +346,7 @@ impl Bridge {
         let state = self.ports.playback.subscribe().borrow().clone();
         let dj = self.ports.dj.subscribe().borrow().clone();
         tokio::spawn(async move {
-            let next: Vec<_> = state
-                .queue
-                .upcoming()
-                .enumerate()
-                .map(|(i, e)| row(&e.track, e.uid.to_string(), i))
-                .collect();
-            let history: Vec<_> = state
-                .queue
-                .history()
-                .enumerate()
-                .map(|(i, e)| row(&e.track, e.uid.to_string(), i))
-                .collect();
+            let (next, history, has_rest) = queue_rows(&state.queue);
             let context = bridge.context.clone();
             let _ = bridge.ui.upgrade_in_event_loop(move |ui| {
                 if context.lock().expect("UI context").playback_render != generation {
@@ -335,16 +411,7 @@ impl Bridge {
                 ui.set_disabled_reason(state.disabled_reason.into());
                 let mut rows = if ui.get_history() { history } else { next };
                 if !ui.get_history() && dj.enabled && dj.show_queue {
-                    let index = dj.songs_away.min(rows.len());
-                    rows.insert(
-                        index,
-                        TrackRow {
-                            key: "dj".into(),
-                            title: "AnyPlayer DJ".into(),
-                            artist: dj.status.into(),
-                            ..TrackRow::default()
-                        },
-                    );
+                    insert_dj_row(&mut rows, dj, has_rest);
                 }
                 ui.set_queue_art(
                     Rc::new(VecModel::from(vec![
@@ -1190,5 +1257,233 @@ pub fn attach(ui: &MainWindow, services: Services) {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ap_model::{QueueOps, Start};
+    use std::collections::BTreeSet;
+
+    fn song(title: &str, artist: &str, seconds: Option<i64>) -> Track {
+        Track {
+            album: Some(format!("{title} album")),
+            duration_ms: seconds.map(|s| s * 1000),
+            url: Some(format!("https://music.test/{title}")),
+            image_url: Some(format!("art-{title}")),
+            bitrate_kbps: Some(980),
+            sample_rate_hz: Some(44_100),
+            ..Track::new(title, title, artist, SourceType::Jellyfin)
+        }
+    }
+    /// Songs with these titles, each by its own artist and one minute long.
+    fn songs(titles: &[&str]) -> Vec<Track> {
+        titles
+            .iter()
+            .map(|title| song(title, &format!("{title} artist"), Some(60)))
+            .collect()
+    }
+    /// A queue without shuffle that plays the song at `current`. Uids start at 1.
+    fn queue(tracks: Vec<Track>, links: &[usize], current: isize) -> QueueState {
+        let start = Start {
+            index: current,
+            random: false,
+            at_block_head: false,
+        };
+        QueueOps::replace_linked(
+            &QueueState::default(),
+            tracks,
+            &links.iter().copied().collect::<BTreeSet<_>>(),
+            start,
+            &mut rand::rng(),
+        )
+    }
+    fn dj(songs_away: usize) -> DjSnapshot {
+        DjSnapshot {
+            enabled: true,
+            show_queue: true,
+            level: 1.0,
+            voices: vec![],
+            voice: String::new(),
+            status: "Ready".into(),
+            songs_away,
+            debug: false,
+            logs: vec![],
+        }
+    }
+    fn summary(rows: &[TrackRow]) -> Vec<(&str, &str, bool)> {
+        rows.iter()
+            .map(|r| (r.key.as_str(), r.title.as_str(), r.block))
+            .collect()
+    }
+
+    #[test]
+    fn block_is_one_row() {
+        let tracks = vec![
+            song("X", "Solo", Some(60)),
+            song("A", "Mira", Some(190)),
+            song("B", "Nils", Some(130)),
+            song("C", "Mira", Some(65)),
+            song("Y", "Solo", Some(60)),
+        ];
+        let (next, history, has_rest) = queue_rows(&queue(tracks.clone(), &[1, 2], 0));
+        assert!(!has_rest);
+        assert_eq!(history, []);
+        assert_eq!(
+            summary(&next),
+            [("2", "A → B → C", true), ("5", "Y", false)]
+        );
+        assert_eq!(next[0].artist, "Mira, Nils");
+        assert_eq!(next[0].duration, "6:25");
+        assert_eq!(next[0].image_url, "art-A");
+        assert_eq!(next[0].source, "Jellyfin");
+        assert_eq!(next[0].quality, "");
+        assert_eq!((next[0].index, next[1].index), (0, 1));
+
+        // The same row once it has played.
+        let (_, history, _) = queue_rows(&queue(tracks, &[1, 2], 4));
+        assert_eq!(
+            summary(&history),
+            [("1", "X", false), ("2", "A → B → C", true)]
+        );
+        assert_eq!((history[0].index, history[1].index), (0, 1));
+    }
+
+    #[test]
+    fn block_row_with_mixed_sources_and_unknown_durations() {
+        let mut tracks = songs(&["X", "A", "B", "C", "D"]);
+        tracks[2].source = SourceType::Plex;
+        tracks[2].duration_ms = None;
+        tracks[3].duration_ms = None;
+        tracks[4].duration_ms = None;
+        let (next, _, _) = queue_rows(&queue(tracks, &[1, 3], 0));
+        assert_eq!(summary(&next), [("2", "A → B", true), ("4", "C → D", true)]);
+        assert_eq!(
+            (next[0].source.as_str(), next[0].duration.as_str()),
+            ("", "1:00")
+        );
+        assert_eq!(
+            (next[1].source.as_str(), next[1].duration.as_str()),
+            ("Jellyfin", "--:--")
+        );
+    }
+
+    #[test]
+    fn rest_of_block_is_first_row() {
+        let tracks = songs(&["A", "B", "C", "X"]);
+        let (next, _, has_rest) = queue_rows(&queue(tracks.clone(), &[0, 1], 0));
+        assert!(has_rest);
+        assert_eq!(
+            summary(&next),
+            [("then", "then: B → C", true), ("4", "X", false)]
+        );
+        assert_eq!(next[0].artist, "B artist, C artist");
+        assert_eq!(next[0].duration, "2:00");
+        assert_eq!(next[0].image_url, "art-B");
+        assert_eq!((next[0].index, next[1].index), (0, 1));
+
+        let (next, _, has_rest) = queue_rows(&queue(tracks.clone(), &[0, 1], 1));
+        assert!(has_rest);
+        assert_eq!(
+            summary(&next),
+            [("then", "then: C", true), ("4", "X", false)]
+        );
+        assert_eq!(next[0].quality, "");
+
+        let (next, _, has_rest) = queue_rows(&queue(tracks, &[0, 1], 2));
+        assert!(!has_rest);
+        assert_eq!(summary(&next), [("4", "X", false)]);
+    }
+
+    #[test]
+    fn played_part_of_block_is_not_history() {
+        let tracks = songs(&["X", "A", "B", "C"]);
+        for current in 1..=3 {
+            let (_, history, _) = queue_rows(&queue(tracks.clone(), &[1, 2], current));
+            assert_eq!(summary(&history), [("1", "X", false)], "at {current}");
+        }
+    }
+
+    #[test]
+    fn dj_row_follows_then_row() {
+        let tracks = songs(&["A", "B", "C", "D", "X"]);
+        let keys = |current, songs_away| {
+            let (mut next, _, has_rest) = queue_rows(&queue(tracks.clone(), &[0, 2], current));
+            insert_dj_row(&mut next, dj(songs_away), has_rest);
+            next.iter().map(|r| r.key.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(0, 0), ["then", "dj", "3", "5"]);
+        assert_eq!(keys(0, 1), ["then", "3", "dj", "5"]);
+        assert_eq!(keys(0, 9), ["then", "3", "5", "dj"]);
+        assert_eq!(keys(1, 0), ["dj", "3", "5"]);
+        assert_eq!(keys(1, 1), ["3", "dj", "5"]);
+    }
+
+    #[test]
+    fn unpaired_rows_are_unchanged() {
+        let today =
+            |entry: &ap_model::QueueEntry, index| row(&entry.track, entry.uid.to_string(), index);
+        let mut tracks = songs(&["A", "B", "A", "C", "D"]);
+        tracks[1].duration_ms = None;
+        let ordered = queue(tracks, &[], 2);
+        let mut shuffled = QueueOps::set_shuffle(&ordered, true, &mut rand::rng());
+        shuffled = QueueOps::skip(&shuffled, false).unwrap();
+        for state in [QueueState::default(), ordered, shuffled] {
+            let (next, history, has_rest) = queue_rows(&state);
+            let expect = |entries: Vec<&ap_model::QueueEntry>| {
+                (0..)
+                    .zip(entries)
+                    .map(|(i, e)| today(e, i))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(next, expect(state.upcoming().collect()));
+            assert_eq!(history, expect(state.history().collect()));
+            assert!(!has_rest);
+        }
+        let row = today(&queue(songs(&["A"]), &[], 0).entries[0], 3);
+        assert_eq!(
+            row,
+            TrackRow {
+                key: "1".into(),
+                title: "A".into(),
+                artist: "A artist".into(),
+                album: "A album".into(),
+                duration: "1:00".into(),
+                source: "Jellyfin".into(),
+                quality: "980 kbps • 44.1 kHz".into(),
+                index: 3,
+                image_url: "art-A".into(),
+                block: false,
+            }
+        );
+    }
+
+    #[test]
+    fn copies_of_a_song_keep_their_own_rows() {
+        // The first copy of A is paired, the second plays alone.
+        let state = queue(songs(&["X", "A", "B", "A", "Y"]), &[1], 0);
+        let (next, _, _) = queue_rows(&state);
+        assert_eq!(
+            summary(&next),
+            [("2", "A → B", true), ("4", "A", false), ("5", "Y", false)]
+        );
+        let state = QueueOps::start_at_uid(&state, 4);
+        let (next, history, has_rest) = queue_rows(&state);
+        assert!(!has_rest);
+        assert_eq!(summary(&next), [("5", "Y", false)]);
+        assert_eq!(summary(&history), [("1", "X", false), ("2", "A → B", true)]);
+    }
+
+    #[test]
+    fn row_keys_start_the_block_and_then_rows_start_nothing() {
+        let state = queue(songs(&["A", "B", "X", "C", "D"]), &[0, 3], 2);
+        let (next, history, _) = queue_rows(&state);
+        for (row, title) in [(&next[0], "C"), (&history[0], "A")] {
+            let started = QueueOps::start_at_uid(&state, row.key.parse().unwrap());
+            assert_eq!(started.current().unwrap().track.title, title);
+        }
+        let (next, _, _) = queue_rows(&queue(songs(&["A", "B"]), &[0], 0));
+        assert!(next[0].key.parse::<u64>().is_err());
     }
 }
