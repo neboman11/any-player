@@ -16,8 +16,8 @@ use crate::voice_processor;
 const TAG: &str = "DjRemote";
 const VOICE_TAG: &str = "DjVoiceSynthesizer";
 const CATALOG_TAG: &str = "DjArtifacts";
-const BREAK_READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const BREAK_CALL_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+const BREAK_READ_TIMEOUT: Duration = Duration::from_mins(5);
+const BREAK_CALL_TIMEOUT: Duration = Duration::from_mins(6);
 /// OkHttp's default connect/read timeouts, which Android's catalog client keeps.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 
