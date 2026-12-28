@@ -664,7 +664,7 @@ impl TransferService {
 fn sort_links(links: &mut Vec<PlaylistSongLink>) {
     let mut split: Vec<_> = std::mem::take(links).into_iter().map(split_link).collect();
     split.sort_unstable_by(|(a_id, a), (b_id, b)| {
-        link_store::cmp_links(a, b).then_with(|| cmp_utf16(a_id, b_id))
+        song_links::cmp_links(a, b).then_with(|| cmp_utf16(a_id, b_id))
     });
     links.extend(split.into_iter().map(|(id, link)| join_link(id, link)));
 }
@@ -1081,16 +1081,28 @@ pub fn import_json_conn(
 }
 
 /// Copies song pairs from a sync `playlists` payload into the local playlists with the same id
-/// that have none. Changes nothing else, `updated_at` included. Runs in the caller's transaction.
+/// that have none. An own playlist only gets pairs whose songs it still contains; a combined
+/// playlist gets all of them, since its songs can return. Changes nothing else, `updated_at`
+/// included. Runs in the caller's transaction.
 pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Result<()> {
     let entries: Vec<ConfigCustomPlaylist> = serde_json::from_str(&playlists.to_string())?;
     Ok(in_tx(c, |c| {
         for entry in entries.into_iter().filter(|e| !e.pairs.is_empty()) {
             let id = entry.playlist.id;
-            if store::get_playlist(c, &id)?.is_none() || !link_store::list(c, &id)?.is_empty() {
+            let Some(playlist) = store::get_playlist(c, &id)? else {
+                continue;
+            };
+            if !link_store::list(c, &id)?.is_empty() {
                 continue;
             }
-            let links: Vec<_> = entry.pairs.into_iter().filter_map(parse_pair).collect();
+            let mut links: Vec<_> = entry.pairs.into_iter().filter_map(parse_pair).collect();
+            if playlist.playlist_type == PlaylistType::Standard {
+                let tracks: Vec<_> = store::list_tracks(c, &id)?
+                    .iter()
+                    .map(store::PlaylistTrackRecord::to_track)
+                    .collect();
+                links = song_links::active(&links, &tracks);
+            }
             link_store::replace(c, &id, &song_links::check(&links).kept)?;
         }
         Ok(())

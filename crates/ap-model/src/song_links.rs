@@ -12,7 +12,7 @@ use crate::ids::normalize_spotify_track_id;
 use crate::models::Track;
 use crate::text::cmp_utf16;
 
-/// Identity of a song across playlists. [`SongKey::of`] normalizes Spotify ids.
+/// Identity of a song across playlists. [`SongKey::new`] and [`SongKey::of`] normalize Spotify ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SongKey {
     pub source: SourceType,
@@ -21,8 +21,13 @@ pub struct SongKey {
 
 impl SongKey {
     #[must_use]
+    pub fn new(source: SourceType, id: &str) -> Self {
+        KeyRef::new(source, id).to_key()
+    }
+
+    #[must_use]
     pub fn of(track: &Track) -> Self {
-        KeyRef::of(track).to_key()
+        Self::new(track.source, &track.id)
     }
 }
 
@@ -98,12 +103,25 @@ impl<'a> LinkRef<'a> {
         }
     }
 
+    fn cmp_wire(&self, other: &Self) -> Ordering {
+        self.first
+            .cmp_wire(&other.first)
+            .then_with(|| self.second.cmp_wire(&other.second))
+    }
+
     fn to_link(self) -> SongLink {
         SongLink {
             first: self.first.to_key(),
             second: self.second.to_key(),
         }
     }
+}
+
+/// Link order: first source, first id, second source, second id. Sources compare by wire name
+/// and ids by UTF-16 code unit.
+#[must_use]
+pub fn cmp_links(a: &SongLink, b: &SongLink) -> Ordering {
+    LinkRef::of(a).cmp_wire(&LinkRef::of(b))
 }
 
 /// Accepts links one by one while every song keeps at most one link out and one link in and no
@@ -137,11 +155,7 @@ impl<'a> Validator<'a> {
 
 /// Sorts `links`, drops exact duplicates and splits the rest into kept and rejected.
 fn check_refs(mut links: Vec<LinkRef<'_>>) -> (Vec<LinkRef<'_>>, Vec<LinkRef<'_>>) {
-    links.sort_unstable_by(|a, b| {
-        a.first
-            .cmp_wire(&b.first)
-            .then_with(|| a.second.cmp_wire(&b.second))
-    });
+    links.sort_unstable_by(LinkRef::cmp_wire);
     links.dedup();
     let mut validator = Validator::default();
     links.into_iter().partition(|&link| validator.accept(link))

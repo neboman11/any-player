@@ -1,27 +1,12 @@
 //! Links between songs of a custom playlist (`playlist_song_links`). Song ids are stored
-//! normalized, as in [`SongKey::of`]. Callers validate links with [`ap_model::song_links::check`].
+//! normalized, as in [`SongKey::new`]. Callers validate links with [`ap_model::song_links::check`].
 
-use std::cmp::Ordering;
-
-use ap_model::text::cmp_utf16;
+use ap_model::song_links::cmp_links;
 use ap_model::{SongKey, SongLink, SourceType};
 use rusqlite::{Connection, params};
 
 use crate::db::in_tx;
 use crate::error::Result;
-
-/// Link order: first source, first id, second source, second id. Sources compare by wire name
-/// and strings by UTF-16 code unit, as on Android.
-#[must_use]
-pub fn cmp_links(a: &SongLink, b: &SongLink) -> Ordering {
-    let cmp_songs = |a: &SongKey, b: &SongKey| {
-        a.source
-            .serial_name()
-            .cmp(b.source.serial_name())
-            .then_with(|| cmp_utf16(&a.id, &b.id))
-    };
-    cmp_songs(&a.first, &b.first).then_with(|| cmp_songs(&a.second, &b.second))
-}
 
 /// The playlist's links in link order, including links whose songs are missing from it. Rows
 /// with an unknown source are skipped.

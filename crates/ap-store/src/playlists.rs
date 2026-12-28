@@ -616,8 +616,7 @@ fn contains_song(conn: &Connection, playlist_id: &str, song: &SongKey) -> Result
 fn song_from_row(r: &Row<'_>) -> rusqlite::Result<Option<SongKey>> {
     let source: String = r.get(0)?;
     let id: String = r.get(1)?;
-    Ok(SourceType::parse_lenient(&source)
-        .map(|source| SongKey::of(&Track::new(id, "", "", source))))
+    Ok(SourceType::parse_lenient(&source).map(|source| SongKey::new(source, &id)))
 }
 
 /// Removes one entry by row id, and the song's links with its last copy. `false` when the entry

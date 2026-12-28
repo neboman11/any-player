@@ -1116,3 +1116,70 @@ async fn missing_pairs_are_copied_only_into_unpaired_local_playlists() {
     }
     assert_eq!(actual, expected);
 }
+
+/// Runs the pair restore on a local playlist `p` with the songs A and B but without C.
+async fn restore_without_c(
+    kind: PlaylistType,
+    pairs: Vec<PlaylistSongLink>,
+) -> (tempfile::TempDir, ap_store::Db, TransferService) {
+    let (_dir, _db, server) = service_with(songs(pairs)).await;
+    let payload = server.export_playlists_json().await.unwrap();
+    let mut local = songs(vec![]);
+    local.custom_playlists[0].playlist_type = kind;
+    local.playlist_tracks.truncate(2);
+    if kind == PlaylistType::Union {
+        local.playlist_tracks.clear();
+    }
+    let (dir, db, service) = service_with(local).await;
+    db.call(move |c| {
+        if kind == PlaylistType::Union {
+            let cached = [track(A.1, A.0), track(B.1, B.0)];
+            ap_store::catalog::replace_tracks(
+                c,
+                &ap_store::catalog::union_owner_key("p"),
+                &cached,
+                1,
+            )?;
+        }
+        import_missing_pairs_conn(c, &payload)
+            .map_err(|e| ap_store::StoreError::Invalid(e.to_string()))
+    })
+    .await
+    .unwrap();
+    (dir, db, service)
+}
+
+#[tokio::test]
+async fn restore_skips_pairs_of_a_song_removed_from_an_own_playlist() {
+    let (_dir, db, service) =
+        restore_without_c(PlaylistType::Standard, vec![pair("p", A, C)]).await;
+    let none = [] as [PlaylistSongLink; 0];
+    assert_eq!(service.snapshot().await.unwrap().playlist_links, none);
+
+    db.call(|c| ap_store::playlists::add_tracks(c, "p", &[track(C.1, C.0)]))
+        .await
+        .unwrap();
+    assert_eq!(service.snapshot().await.unwrap().playlist_links, none);
+}
+
+#[tokio::test]
+async fn restore_keeps_the_part_of_a_chain_that_is_still_in_an_own_playlist() {
+    let (_dir, _db, service) = restore_without_c(
+        PlaylistType::Standard,
+        vec![pair("p", A, B), pair("p", B, C)],
+    )
+    .await;
+    assert_eq!(
+        service.snapshot().await.unwrap().playlist_links,
+        [pair("p", A, B)]
+    );
+}
+
+#[tokio::test]
+async fn restore_keeps_hidden_pairs_of_a_combined_playlist() {
+    let (_dir, _db, service) = restore_without_c(PlaylistType::Union, vec![pair("p", A, C)]).await;
+    assert_eq!(
+        service.snapshot().await.unwrap().playlist_links,
+        [pair("p", A, C)]
+    );
+}
