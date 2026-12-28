@@ -703,3 +703,416 @@ async fn sync_export_import_and_base_record_share_one_writer_transaction() {
         .unwrap();
     assert_eq!(base, "1");
 }
+
+fn song(row: &str, parent: &str, (source, id): (SourceType, &str), position: i32) -> PlaylistTrack {
+    PlaylistTrack {
+        track_source: source,
+        track_id: id.into(),
+        position,
+        title: id.into(),
+        ..t(row, parent)
+    }
+}
+fn pair(
+    parent: &str,
+    (first_source, first): (SourceType, &str),
+    (second_source, second): (SourceType, &str),
+) -> PlaylistSongLink {
+    PlaylistSongLink {
+        playlist_id: parent.into(),
+        first_source,
+        first_track_id: first.into(),
+        second_source,
+        second_track_id: second.into(),
+    }
+}
+const A: (SourceType, &str) = (SourceType::Plex, "a");
+const B: (SourceType, &str) = (SourceType::Spotify, "b");
+const C: (SourceType, &str) = (SourceType::Plex, "c");
+/// Playlist `p` with the songs A, B and C.
+fn songs(links: Vec<PlaylistSongLink>) -> AnyPlayerStateData {
+    let mut playlist = p("p", "local", PlaylistType::Standard);
+    playlist.track_count = 3;
+    AnyPlayerStateData {
+        custom_playlists: vec![playlist],
+        playlist_tracks: vec![
+            song("row-a", "p", A, 0),
+            song("row-b", "p", B, 1),
+            song("row-c", "p", C, 2),
+        ],
+        playlist_links: links,
+        ..Default::default()
+    }
+}
+async fn service_with(
+    data: AnyPlayerStateData,
+) -> (tempfile::TempDir, ap_store::Db, TransferService) {
+    let (dir, db) = database().await;
+    let service = TransferService::new(db.clone(), Arc::new(Connections::default()));
+    service
+        .import_data(data, MergePolicy::ReplaceAll, false, "import", true)
+        .await
+        .unwrap();
+    (dir, db, service)
+}
+fn config(entries: &str) -> String {
+    format!(r#"{{"export_version":1,"provider_configs":{{}},"custom_playlists":{entries}}}"#)
+}
+
+#[tokio::test]
+async fn pairs_round_trip_through_config_and_state_file() {
+    // Not in link order: plex sorts before spotify.
+    let data = songs(vec![pair("p", B, C), pair("p", A, B)]);
+    let ordered = [pair("p", A, B), pair("p", B, C)];
+    let (_dir, _db, source) = service_with(data).await;
+
+    let entries = source.export_playlists_json().await.unwrap().to_string();
+    assert!(entries.contains(
+        r#""pairs":[{"first_source":"plex","first_track_id":"a","second_source":"spotify","second_track_id":"b"},{"first_source":"spotify","first_track_id":"b","second_source":"plex","second_track_id":"c"}]"#
+    ));
+    let (_dir, _db, target) = service_with(AnyPlayerStateData::default()).await;
+    target
+        .import_config(&config(&entries), MergePolicy::ReplaceAll, false)
+        .await
+        .unwrap();
+    assert_eq!(target.snapshot().await.unwrap().playlist_links, ordered);
+
+    let state = source
+        .export_state(ExportMode::Portable, None, None, "test")
+        .await
+        .unwrap();
+    let (_dir, _db, target) = service_with(AnyPlayerStateData::default()).await;
+    let summary = target
+        .import_state(&state, MergePolicy::ReplaceAll, None, false)
+        .await
+        .unwrap();
+    assert_eq!(summary.warnings, [] as [String; 0]);
+    assert_eq!(target.snapshot().await.unwrap().playlist_links, ordered);
+}
+
+#[tokio::test]
+async fn state_export_sorts_all_pairs_by_link_order_then_playlist() {
+    let tied = [pair("y", B, C), pair("z", B, C)];
+    let (_dir, _db, service) = service_with(AnyPlayerStateData {
+        custom_playlists: ["y", "z"]
+            .map(|id| p(id, id, PlaylistType::Standard))
+            .into(),
+        playlist_links: vec![tied[1].clone(), tied[0].clone(), pair("z", A, B)],
+        ..Default::default()
+    })
+    .await;
+    let state = service
+        .export_state(ExportMode::Portable, None, None, "test")
+        .await
+        .unwrap();
+    let links = decode_and_verify(&state, None).unwrap().data.playlist_links;
+    let [y, z] = tied;
+    assert_eq!(links, [pair("z", A, B), y, z]);
+}
+
+#[test]
+fn renamed_copy_keeps_pairs() {
+    let existing = songs(vec![]);
+    let mut incoming = songs(vec![pair("p", A, B)]);
+    incoming.custom_playlists[0].name = "incoming".into();
+    let plan = plan_playlist_import(
+        incoming,
+        &existing,
+        MergePolicy::MergeKeepLocal,
+        "import",
+        true,
+    )
+    .unwrap();
+    let id = &plan.data.custom_playlists[0].id;
+    assert_ne!(id, "p");
+    assert_eq!(plan.data.playlist_links, [pair(id, A, B)]);
+}
+
+#[tokio::test]
+async fn keep_local_treats_different_pairs_as_a_conflict() {
+    let (none, a_b, a_c) = (vec![], vec![pair("p", A, B)], vec![pair("p", A, C)]);
+    for (local, incoming) in [(a_b.clone(), none.clone()), (none, a_b.clone()), (a_b, a_c)] {
+        let (_dir, _db, service) = service_with(songs(local.clone())).await;
+        let before = service.snapshot().await.unwrap();
+        let summary = service
+            .import_data(
+                songs(incoming.clone()),
+                MergePolicy::MergeKeepLocal,
+                false,
+                "import",
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.playlists_added, 1);
+        let after = service.snapshot().await.unwrap();
+        let copy = after.custom_playlists.iter().find(|p| p.id != "p").unwrap();
+        let of = |id: &str| {
+            let tracks = after.playlist_tracks.iter().filter(|t| t.playlist_id == id);
+            let links = after.playlist_links.iter().filter(|l| l.playlist_id == id);
+            (
+                tracks.cloned().collect::<Vec<_>>(),
+                links.cloned().collect::<Vec<_>>(),
+            )
+        };
+        assert!(after.custom_playlists.contains(&before.custom_playlists[0]));
+        assert_eq!(of("p"), (before.playlist_tracks, local));
+        let (tracks, links) = of(&copy.id);
+        assert_eq!(tracks.len(), 3);
+        let expected: Vec<_> = incoming
+            .into_iter()
+            .map(|link| PlaylistSongLink {
+                playlist_id: copy.id.clone(),
+                ..link
+            })
+            .collect();
+        assert_eq!(links, expected);
+    }
+}
+
+#[tokio::test]
+async fn keep_local_keeps_identity_when_validated_pairs_match() {
+    let (_dir, _db, service) = service_with(songs(vec![pair("p", A, B), pair("p", B, C)])).await;
+    let before = service.snapshot().await.unwrap();
+    let uri_b = (SourceType::Spotify, "spotify:track:b");
+    let summary = service
+        .import_data(
+            songs(vec![pair("p", B, C), pair("p", A, uri_b), pair("p", C, C)]),
+            MergePolicy::MergeKeepLocal,
+            false,
+            "import",
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.playlists_added, 0);
+    assert_eq!(service.snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn invalid_pairs_warn() {
+    let (_dir, _db, service) = service_with(AnyPlayerStateData::default()).await;
+    let raw = config(
+        r#"[{"playlist":{"id":"p","name":"Incoming","created_at":1,"updated_at":2,"track_count":3,"playlist_type":"standard"},
+        "tracks":[{"id":1,"playlist_id":"p","track_source":"plex","track_id":"a","position":0,"added_at":1,"title":"A","artist":"X"},
+                  {"id":2,"playlist_id":"p","track_source":"spotify","track_id":"spotify:track:b","position":1,"added_at":1,"title":"B","artist":"X"},
+                  {"id":3,"playlist_id":"p","track_source":"spotify","track_id":"c","position":2,"added_at":1,"title":"C","artist":"X"}],
+        "pairs":[{"first_source":"plex","first_track_id":"a","second_source":"spotify","second_track_id":"c"},
+                 {"first_source":"plex","first_track_id":"a","second_source":"spotify","second_track_id":"spotify:track:b"},
+                 {"first_source":"plex","first_track_id":"a","second_source":"spotify","second_track_id":"b"},
+                 {"first_source":"spotify","first_track_id":"b","second_source":"plex","second_track_id":"a"},
+                 {"first_source":"spotify","first_track_id":"c","second_source":"spotify","second_track_id":"c"},
+                 {"first_source":"tidal","first_track_id":"a","second_source":"plex","second_track_id":"b"}]}]"#,
+    );
+    let summary = service
+        .import_config(&raw, MergePolicy::ReplaceAll, false)
+        .await
+        .unwrap();
+    let invalid = "Skipped invalid song pair in playlist 'Incoming'";
+    assert_eq!(
+        summary.warnings,
+        [
+            invalid,
+            invalid,
+            invalid,
+            "Unknown source in song pair; skipped"
+        ]
+    );
+    let data = service.snapshot().await.unwrap();
+    assert_eq!(data.playlist_links, [pair("p", A, B)]);
+    assert_eq!(data.playlist_tracks[1].track_id, "spotify:track:b");
+}
+
+#[tokio::test]
+async fn state_file_with_unknown_sources_imports_the_other_pairs() {
+    let custom = (SourceType::Custom, "x");
+    let mut data = songs(vec![
+        pair("p", A, B),
+        pair("p", C, C),
+        pair("p", custom, A),
+        pair("p", C, custom),
+    ]);
+    data.connections.insert(
+        SourceType::Spotify,
+        ExportedConnection {
+            source: SourceType::Spotify,
+            server_url: None,
+            username: None,
+            token: Some("raw".into()),
+            api_key: None,
+            spotify_connected: None,
+            spotify_premium: None,
+        },
+    );
+    let signed = AnyPlayerStateEnvelope::new(
+        "2026-01-01T00:00:00Z".into(),
+        SourceAppInfo {
+            platform: "android".into(),
+            app_version: "test".into(),
+        },
+        data,
+    );
+    // A newer version signed its file with a source this version does not know.
+    let hash = &signed.integrity.sha256;
+    let unsigned = signed
+        .to_json()
+        .replace(hash, "")
+        .replace(r#"Source":"custom""#, r#"Source":"tidal""#);
+    let hash = ap_model::text::sha256_hex(&unsigned);
+    let raw = unsigned.replace(r#""sha256":"""#, &format!(r#""sha256":"{hash}""#));
+
+    let (_dir, _db, service) = service_with(AnyPlayerStateData::default()).await;
+    let summary = service
+        .import_state(&raw, MergePolicy::ReplaceAll, Some("pass"), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.warnings,
+        [
+            "Skipped invalid song pair in playlist 'local'",
+            "Unknown source in song pair; skipped",
+            "Unknown source in song pair; skipped",
+            "Spotify raw access token ignored by policy",
+        ]
+    );
+    let links = service.snapshot().await.unwrap().playlist_links;
+    assert_eq!(links, [pair("p", A, B)]);
+}
+
+#[test]
+fn pair_of_a_playlist_outside_the_file_fails_the_import() {
+    let existing = songs(vec![]);
+    let incoming = AnyPlayerStateData {
+        playlist_links: vec![pair("p", A, B)],
+        ..Default::default()
+    };
+    let error = plan_playlist_import(
+        incoming,
+        &existing,
+        MergePolicy::MergePreferImport,
+        "import",
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Malformed reference: song pair points to missing playlist p"
+    );
+}
+
+#[tokio::test]
+async fn empty_pairs_are_not_written() {
+    let (_dir, _db, service) = service_with(songs(vec![])).await;
+    let entries = service.export_playlists_json().await.unwrap().to_string();
+    assert!(!entries.contains("pairs"));
+    let state = service
+        .export_state(ExportMode::Portable, None, None, "test")
+        .await
+        .unwrap();
+    assert!(!state.contains("playlistLinks"));
+}
+
+#[tokio::test]
+async fn replace_all_import_replaces_pairs() {
+    let (_dir, _db, service) = service_with(songs(vec![pair("p", A, B)])).await;
+    for links in [vec![pair("p", B, C)], vec![]] {
+        service
+            .import_state(
+                &envelope(songs(links.clone())),
+                MergePolicy::ReplaceAll,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.snapshot().await.unwrap().playlist_links, links);
+    }
+}
+
+#[tokio::test]
+async fn import_without_pairs_does_not_leave_a_hidden_pair() {
+    let (_dir, db, service) = service_with(songs(vec![pair("p", A, B)])).await;
+    let mut only_a = songs(vec![]);
+    only_a.playlist_tracks.truncate(1);
+    service
+        .import_data(
+            only_a,
+            MergePolicy::MergePreferImport,
+            false,
+            "import",
+            true,
+        )
+        .await
+        .unwrap();
+    let catalog = ap_library::CatalogRepository::new(db.clone(), vec![])
+        .await
+        .unwrap();
+    let playlists = ap_library::PlaylistRepository::new(db, catalog)
+        .await
+        .unwrap();
+    playlists
+        .add_tracks("p", vec![track(B.1, B.0)])
+        .await
+        .unwrap();
+    let selection = playlists.playback_selection("p", None).await.unwrap();
+    assert_eq!(selection.tracks.len(), 2);
+    assert!(selection.links.is_empty());
+}
+
+#[tokio::test]
+async fn imported_spotify_uri_matches_its_normalized_pair() {
+    let uri_b = (SourceType::Spotify, "spotify:track:b");
+    let mut data = songs(vec![pair("p", uri_b, A)]);
+    data.playlist_tracks[1].track_id = uri_b.1.into();
+    let (_dir, db, service) = service_with(data).await;
+    let stored = service.snapshot().await.unwrap();
+    assert_eq!(stored.playlist_links, [pair("p", B, A)]);
+    assert_eq!(stored.playlist_tracks[1].track_id, uri_b.1);
+    let catalog = ap_library::CatalogRepository::new(db.clone(), vec![])
+        .await
+        .unwrap();
+    let playlists = ap_library::PlaylistRepository::new(db, catalog)
+        .await
+        .unwrap();
+    let selection = playlists.playback_selection("p", None).await.unwrap();
+    let ids: Vec<_> = selection.tracks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, [uri_b.1, "a", "c"]);
+    assert_eq!(selection.links, [0].into());
+}
+
+#[tokio::test]
+async fn missing_pairs_are_copied_only_into_unpaired_local_playlists() {
+    let (mut remote, mut local) = (songs(vec![pair("p", A, B)]), songs(vec![]));
+    for (id, remote_link, local_link) in [
+        ("kept", pair("kept", A, B), Some(pair("kept", B, C))),
+        ("remote-only", pair("remote-only", A, B), None),
+    ] {
+        let playlist = p(id, id, PlaylistType::Standard);
+        remote.custom_playlists.push(playlist.clone());
+        remote.playlist_links.push(remote_link);
+        if let Some(link) = local_link {
+            local.custom_playlists.push(playlist);
+            local.playlist_links.push(link);
+        }
+    }
+    local.custom_playlists[0].name = "edited".into();
+    local.custom_playlists[0].updated_at = "2024-01-01T00:00:00.5Z".into();
+    let (_dir, _db, server) = service_with(remote).await;
+    let payload = server.export_playlists_json().await.unwrap();
+
+    let (_dir, db, service) = service_with(local).await;
+    let mut expected = service.snapshot().await.unwrap();
+    expected.playlist_links.push(pair("p", A, B));
+    db.call(move |c| {
+        import_missing_pairs_conn(c, &payload)
+            .map_err(|e| ap_store::StoreError::Invalid(e.to_string()))
+    })
+    .await
+    .unwrap();
+    let mut actual = service.snapshot().await.unwrap();
+    for data in [&mut actual, &mut expected] {
+        data.playlist_links
+            .sort_by(|a, b| a.playlist_id.cmp(&b.playlist_id));
+    }
+    assert_eq!(actual, expected);
+}

@@ -1,8 +1,9 @@
 mod common;
 
-use ap_model::{Playlist, PlaylistType, QueueState, SourceType};
+use ap_model::{Playlist, PlaylistType, QueueState, SongKey, SongLink, SourceType};
 use ap_store::{
-    StoreError, catalog, dj_state, in_tx, playlists::*, queue, settings, sync_state, track_gain,
+    StoreError, catalog, dj_state, in_tx, playlists::*, queue, settings, song_links, sync_state,
+    track_gain,
 };
 use common::{TestEnv, track};
 use serde_json::json;
@@ -465,6 +466,196 @@ async fn nested_transactions_rollback_only_failed_scope_and_panics() {
             assert!(c.is_autocommit());
             assert_eq!(settings::get::<i32>(c, "outer")?, Some(1));
             assert_eq!(settings::get::<i32>(c, "panic")?, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn key(source: SourceType, id: &str) -> SongKey {
+    SongKey {
+        source,
+        id: id.into(),
+    }
+}
+
+fn link(first: SongKey, second: SongKey) -> SongLink {
+    SongLink { first, second }
+}
+
+#[tokio::test]
+async fn queue_links_round_trip() {
+    let env = TestEnv::new();
+    env.db()
+        .await
+        .call(|c| {
+            let mut q = sample_queue();
+            q.order = std::sync::Arc::from([0, 1]);
+            std::sync::Arc::make_mut(&mut q.entries)[0].linked_to_next = true;
+            queue::write_content(c, &q)?;
+            let restored = queue::load(c)?;
+            assert_eq!(restored.entries, q.entries);
+            assert_eq!(
+                restored
+                    .entries
+                    .iter()
+                    .map(|e| e.linked_to_next)
+                    .collect::<Vec<_>>(),
+                [true, false]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn links_are_listed_in_link_order_and_deleted_with_their_playlist() {
+    use SourceType::{Jellyfin, Plex, Spotify};
+    let env = TestEnv::new();
+    env.db()
+        .await
+        .call(|c| {
+            let p = create_playlist(c, &NewPlaylist::new("p", PlaylistType::Standard))?;
+            // In UTF-16, unlike UTF-8, an emoji sorts before U+FF5E.
+            let ordered = [
+                link(key(Jellyfin, "z"), key(Plex, "a")),
+                link(key(Plex, "\u{1f3b6}"), key(Spotify, "s")),
+                link(key(Plex, "\u{ff5e}"), key(Plex, "b")),
+                link(key(Spotify, "a"), key(Jellyfin, "a")),
+            ];
+            let mut shuffled = ordered.clone();
+            shuffled.reverse();
+            song_links::replace(c, &p.id, &shuffled)?;
+            assert_eq!(song_links::list(c, &p.id)?, ordered);
+            song_links::replace(c, &p.id, &ordered[..1])?;
+            assert_eq!(song_links::list(c, &p.id)?, ordered[..1]);
+            assert!(song_links::replace(c, "missing", &ordered).is_err());
+
+            delete_playlist(c, &p.id)?;
+            let left: i64 =
+                c.query_row("SELECT COUNT(*) FROM playlist_song_links", [], |r| r.get(0))?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn removing_last_copy_deletes_links() {
+    use SourceType::{Jellyfin, Plex, Spotify};
+    let env = TestEnv::new();
+    env.db()
+        .await
+        .call(|c| {
+            let p = create_playlist(c, &NewPlaylist::new("p", PlaylistType::Standard))?;
+            let other = create_playlist(c, &NewPlaylist::new("other", PlaylistType::Standard))?;
+            let rows = add_tracks(
+                c,
+                &p.id,
+                &[
+                    track("a", Plex),
+                    track("b", Plex),
+                    track("spotify:track:s", Spotify),
+                    track("a", Jellyfin),
+                    track("d", Plex),
+                ],
+            )?;
+            let a_b = link(key(Plex, "a"), key(Plex, "b"));
+            let b_s = link(key(Plex, "b"), key(Spotify, "s"));
+            // Shares the id of plex:a in one song and its source in the other.
+            let unrelated = link(key(Jellyfin, "a"), key(Plex, "d"));
+            let links = [unrelated.clone(), a_b.clone(), b_s];
+            song_links::replace(c, &p.id, &links)?;
+            song_links::replace(c, &other.id, std::slice::from_ref(&a_b))?;
+
+            // The stored id is a URI, the link has the bare id.
+            assert!(remove_track(c, &p.id, rows[2].id)?);
+            assert_eq!(
+                song_links::list(c, &p.id)?,
+                [unrelated.clone(), a_b.clone()]
+            );
+            assert!(remove_track(c, &p.id, rows[0].id)?);
+            assert_eq!(song_links::list(c, &p.id)?, [unrelated]);
+            assert_eq!(song_links::list(c, &other.id)?, [a_b]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn removing_middle_of_chain_does_not_join_neighbours() {
+    use SourceType::Plex;
+    let env = TestEnv::new();
+    env.db()
+        .await
+        .call(|c| {
+            let p = create_playlist(c, &NewPlaylist::new("p", PlaylistType::Standard))?;
+            let rows = add_tracks(
+                c,
+                &p.id,
+                &[track("a", Plex), track("b", Plex), track("c", Plex)],
+            )?;
+            song_links::replace(
+                c,
+                &p.id,
+                &[
+                    link(key(Plex, "a"), key(Plex, "b")),
+                    link(key(Plex, "b"), key(Plex, "c")),
+                ],
+            )?;
+            assert!(remove_track(c, &p.id, rows[1].id)?);
+            assert_eq!(song_links::list(c, &p.id)?, [] as [SongLink; 0]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn removing_one_of_two_copies_keeps_links() {
+    use SourceType::{Plex, Spotify};
+    let env = TestEnv::new();
+    env.db()
+        .await
+        .call(|c| {
+            let p = create_playlist(c, &NewPlaylist::new("p", PlaylistType::Standard))?;
+            // The same song, once by URI and once by bare id.
+            let rows = add_tracks(
+                c,
+                &p.id,
+                &[
+                    track("spotify:track:s", Spotify),
+                    track("b", Plex),
+                    track("s", Spotify),
+                ],
+            )?;
+            let links = [link(key(Spotify, "s"), key(Plex, "b"))];
+            song_links::replace(c, &p.id, &links)?;
+            assert!(remove_track(c, &p.id, rows[0].id)?);
+            assert_eq!(song_links::list(c, &p.id)?, links);
+            assert!(remove_track(c, &p.id, rows[2].id)?);
+            assert_eq!(song_links::list(c, &p.id)?, [] as [SongLink; 0]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pairs_restored_is_remembered_per_server() {
+    let env = TestEnv::new();
+    env.db()
+        .await
+        .call(|c| {
+            assert!(!sync_state::pairs_restored(c, "http://one#user")?);
+            sync_state::mark_pairs_restored(c, "http://one#user")?;
+            sync_state::mark_pairs_restored(c, "http://one#user")?;
+            assert!(sync_state::pairs_restored(c, "http://one#other")?);
+            assert!(sync_state::pairs_restored(c, "http://one")?);
+            assert!(!sync_state::pairs_restored(c, "http://two#user")?);
             Ok(())
         })
         .await

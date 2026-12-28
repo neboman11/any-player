@@ -8,13 +8,14 @@
 
 use std::collections::BTreeMap;
 
-use ap_model::{PlaylistType, SourceType, Track};
+use ap_model::{PlaylistType, SongKey, SourceType, Track};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::db::in_tx;
 use crate::error::{Result, StoreError};
 use crate::sanitize::strip_opt;
+use crate::song_links;
 use crate::util::{now_secs, to_i64};
 
 /// A `custom_playlists` row.
@@ -318,8 +319,8 @@ pub fn update_playlist(
     })
 }
 
-/// Deletes a playlist. Its tracks and union sources go with it (foreign-key cascade), as does
-/// its union catalog cache (`u:<id>`). Returns whether a row was deleted.
+/// Deletes a playlist. Its tracks, union sources and song links go with it (foreign-key
+/// cascade), as does its union catalog cache (`u:<id>`). Returns whether a row was deleted.
 pub fn delete_playlist(conn: &Connection, id: &str) -> Result<bool> {
     in_tx(conn, |conn| {
         let deleted = conn.execute("DELETE FROM custom_playlists WHERE id = ?1", [id])? > 0;
@@ -587,11 +588,50 @@ pub fn replace_tracks(
     })
 }
 
-/// Removes one entry by row id. `false` when it is not in this playlist.
+/// The identity of the song in `row_id`. `None` when the row is not in this playlist or its
+/// source is unknown.
+fn song_of_row(conn: &Connection, playlist_id: &str, row_id: i64) -> Result<Option<SongKey>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT track_source, track_id FROM playlist_tracks WHERE id = ?1 AND playlist_id = ?2",
+    )?;
+    let song = stmt
+        .query_row(params![row_id, playlist_id], song_from_row)
+        .optional()?;
+    Ok(song.flatten())
+}
+
+fn contains_song(conn: &Connection, playlist_id: &str, song: &SongKey) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT track_source, track_id FROM playlist_tracks WHERE playlist_id = ?1",
+    )?;
+    for other in stmt.query_map([playlist_id], song_from_row)? {
+        if other?.as_ref() == Some(song) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reads (`track_source`, `track_id`).
+fn song_from_row(r: &Row<'_>) -> rusqlite::Result<Option<SongKey>> {
+    let source: String = r.get(0)?;
+    let id: String = r.get(1)?;
+    Ok(SourceType::parse_lenient(&source)
+        .map(|source| SongKey::of(&Track::new(id, "", "", source))))
+}
+
+/// Removes one entry by row id, and the song's links with its last copy. `false` when the entry
+/// is not in this playlist.
 pub fn remove_track(conn: &Connection, playlist_id: &str, row_id: i64) -> Result<bool> {
     in_tx(conn, |conn| {
+        let song = song_of_row(conn, playlist_id, row_id)?;
         if !TRACKS.remove(conn, playlist_id, row_id)? {
             return Ok(false);
+        }
+        if let Some(song) = song
+            && !contains_song(conn, playlist_id, &song)?
+        {
+            song_links::remove_song(conn, playlist_id, &song)?;
         }
         recount(conn, playlist_id)?;
         touch(conn, playlist_id)?;

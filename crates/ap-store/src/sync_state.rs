@@ -1,6 +1,6 @@
-//! Sync merge bases (`sync_base`) and last-seen server versions (`sync_version`), a port of
-//! Android `SyncBaseStore`. One agreed target per domain: a base recorded for another target
-//! reads as absent.
+//! Sync merge bases (`sync_base`), last-seen server versions (`sync_version`) and the servers
+//! whose song pairs were restored (`sync_pairs_restored`), a port of Android `SyncBaseStore`.
+//! One agreed target per domain: a base recorded for another target reads as absent.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -88,6 +88,25 @@ pub fn record_version(conn: &Connection, target: &str, version: i64) -> Result<(
          ON CONFLICT(target) DO UPDATE SET version = excluded.version",
     )?
     .execute(params![target, version])?;
+    Ok(())
+}
+
+/// The server part of a target (`<server>#<account>`).
+fn server(target: &str) -> &str {
+    target.split_once('#').map_or(target, |(server, _)| server)
+}
+
+/// Whether the song pairs dropped by older app versions were already copied back from the
+/// server of `target`.
+pub fn pairs_restored(conn: &Connection, target: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_pairs_restored WHERE target = ?1)")?
+        .query_row([server(target)], |r| r.get(0))?)
+}
+
+pub fn mark_pairs_restored(conn: &Connection, target: &str) -> Result<()> {
+    conn.prepare_cached("INSERT OR IGNORE INTO sync_pairs_restored (target) VALUES (?1)")?
+        .execute([server(target)])?;
     Ok(())
 }
 

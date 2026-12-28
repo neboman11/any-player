@@ -4,32 +4,37 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
+    fmt, iter,
     sync::Arc,
 };
 
 use ap_model::json::JsonElement;
 use ap_model::{
     ColumnPreferences, CustomPlaylist, PlaybackStatus, PlaylistTrack, PlaylistType, RepeatMode,
-    SourceType, UnionPlaylistSource,
+    SongKey, SongLink, SourceType, UnionPlaylistSource,
     ids::name_uuid_from_bytes,
+    song_links,
+    text::cmp_utf16,
     wire::{
         AnyPlayerStateData, AnyPlayerStateEnvelope, CONFIG_EXPORT_VERSION, ConfigCustomPlaylist,
-        ConfigFile, ConfigPlaylistEntry, ConfigProviderConfigs, ConfigServer, ConfigTrack,
-        ConfigUnionSource, ExportedConnection, SourceAppInfo, config_track_row_id,
-        config_union_source_row_id, decode_and_verify, parse_config_playlist_type,
-        parse_config_source_type,
+        ConfigFile, ConfigPlaylistEntry, ConfigProviderConfigs, ConfigServer, ConfigSongPair,
+        ConfigTrack, ConfigUnionSource, ExportedConnection, PlaylistSongLink, SourceAppInfo,
+        config_track_row_id, config_union_source_row_id, decode_state_file,
+        parse_config_playlist_type, parse_config_source_type,
     },
 };
 use ap_store::{
     Db, StoreError, catalog, in_tx, playlists as store,
     rusqlite::{Connection, OptionalExtension, params},
+    song_links as link_store,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use indexmap::IndexMap;
 
 use crate::{LibraryError, Result};
+
+const UNKNOWN_PAIR_SOURCE: &str = "Unknown source in song pair; skipped";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportMode {
@@ -133,6 +138,74 @@ pub struct PlaylistImportPlan {
     pub summary: ImportSummary,
 }
 
+/// Splits a wire link into its playlist id and the link.
+fn split_link(link: PlaylistSongLink) -> (String, SongLink) {
+    let song = |source, id| SongKey { source, id };
+    (
+        link.playlist_id,
+        SongLink {
+            first: song(link.first_source, link.first_track_id),
+            second: song(link.second_source, link.second_track_id),
+        },
+    )
+}
+
+fn join_link(playlist_id: String, link: SongLink) -> PlaylistSongLink {
+    PlaylistSongLink {
+        playlist_id,
+        first_source: link.first.source,
+        first_track_id: link.first.id,
+        second_source: link.second.source,
+        second_track_id: link.second.id,
+    }
+}
+
+/// `None` when a source is unknown.
+fn parse_pair(pair: ConfigSongPair) -> Option<SongLink> {
+    Some(SongLink {
+        first: SongKey {
+            source: parse_config_source_type(&pair.first_source)?,
+            id: pair.first_track_id,
+        },
+        second: SongKey {
+            source: parse_config_source_type(&pair.second_source)?,
+            id: pair.second_track_id,
+        },
+    })
+}
+
+/// Links by playlist, in first-playlist encounter order.
+fn group_links(
+    links: impl IntoIterator<Item = PlaylistSongLink>,
+) -> IndexMap<String, Vec<SongLink>> {
+    let mut groups = IndexMap::<_, Vec<_>>::new();
+    for (id, link) in links.into_iter().map(split_link) {
+        groups.entry(id).or_default().push(link);
+    }
+    groups
+}
+
+/// Validates the incoming links of each playlist and adds a warning for each rejected one.
+fn check_incoming_links(
+    links: Vec<PlaylistSongLink>,
+    playlists: &[CustomPlaylist],
+    warnings: &mut Vec<String>,
+) -> Result<IndexMap<String, Vec<SongLink>>> {
+    let mut groups = group_links(links);
+    for (id, links) in &mut groups {
+        let playlist = playlists.iter().find(|p| &p.id == id).ok_or_else(|| {
+            LibraryError::Invalid(format!(
+                "Malformed reference: song pair points to missing playlist {id}"
+            ))
+        })?;
+        let checked = song_links::check(links);
+        let warning = format!("Skipped invalid song pair in playlist '{}'", playlist.name);
+        warnings.extend(iter::repeat_n(warning, checked.rejected.len()));
+        *links = checked.kept;
+    }
+    Ok(groups)
+}
+
 /// Pure Android `planPlaylistImport`, including deterministic collision remapping and stable
 /// normalization of gapped/colliding positions. Child references must belong to this payload.
 pub fn plan_playlist_import(
@@ -150,12 +223,29 @@ pub fn plan_playlist_import(
     let mut remap = HashMap::new();
     let mut summary = ImportSummary::default();
     let mut data = incoming;
+    let links = check_incoming_links(
+        std::mem::take(&mut data.playlist_links),
+        &data.custom_playlists,
+        &mut summary.warnings,
+    )?;
+    let local_links = if policy == MergePolicy::MergeKeepLocal {
+        group_links(existing.playlist_links.iter().cloned())
+    } else {
+        IndexMap::new()
+    };
+    let same_links = |id: &str| {
+        let local = local_links.get(id).map(|links| song_links::check(links));
+        let local = local.as_ref().map_or(&[][..], |checked| &checked.kept);
+        local == links.get(id).map_or(&[][..], Vec::as_slice)
+    };
     let remapped = |id: &str| format!("{id}_{suffix}_{}", name_uuid_from_bytes(id.as_bytes()));
     for p in &mut data.custom_playlists {
         match local.get(p.id.as_str()) {
             None => summary.playlists_added += 1,
             Some(_) if policy != MergePolicy::MergeKeepLocal => summary.playlists_updated += 1,
-            Some(old) if old.name != p.name || old.updated_at != p.updated_at => {
+            Some(old)
+                if old.name != p.name || old.updated_at != p.updated_at || !same_links(&p.id) =>
+            {
                 let id = remapped(&p.id);
                 remap.insert(p.id.clone(), id.clone());
                 p.id = id;
@@ -213,6 +303,15 @@ pub fn plan_playlist_import(
             summary.union_sources_added += 1;
         }
     }
+    data.playlist_links = links
+        .into_iter()
+        .flat_map(|(id, links)| {
+            let id = remap.get(&id).cloned().unwrap_or(id);
+            links
+                .into_iter()
+                .map(move |link| join_link(id.clone(), link))
+        })
+        .collect();
     let ids: HashSet<_> = data
         .custom_playlists
         .iter()
@@ -363,6 +462,7 @@ impl TransferService {
             );
         }
         data.playback_state = playback;
+        sort_links(&mut data.playlist_links);
         let plain = AnyPlayerStateEnvelope::new(
             created_at,
             SourceAppInfo {
@@ -401,13 +501,17 @@ impl TransferService {
     ) -> Result<ImportSummary> {
         let raw = raw.to_owned();
         let pass = passphrase.map(str::to_owned);
-        let envelope =
-            tokio::task::spawn_blocking(move || decode_and_verify(&raw, pass.as_deref()))
+        let (envelope, skipped_pairs) =
+            tokio::task::spawn_blocking(move || decode_state_file(&raw, pass.as_deref()))
                 .await
                 .map_err(|e| LibraryError::Invalid(e.to_string()))??;
         let mut summary = self
             .import_data(envelope.data.clone(), policy, dry_run, "import", true)
             .await?;
+        summary.warnings.extend(iter::repeat_n(
+            UNKNOWN_PAIR_SOURCE.to_owned(),
+            skipped_pairs,
+        ));
         let mut stored = self.connections.snapshot().await?;
         for c in envelope.data.connections.values() {
             let token = if passphrase.is_some() {
@@ -556,6 +660,15 @@ impl TransferService {
     }
 }
 
+/// Link order over the whole list; the playlist id only breaks ties.
+fn sort_links(links: &mut Vec<PlaylistSongLink>) {
+    let mut split: Vec<_> = std::mem::take(links).into_iter().map(split_link).collect();
+    split.sort_unstable_by(|(a_id, a), (b_id, b)| {
+        link_store::cmp_links(a, b).then_with(|| cmp_utf16(a_id, b_id))
+    });
+    links.extend(split.into_iter().map(|(id, link)| join_link(id, link)));
+}
+
 fn iso(seconds: i64) -> Result<String> {
     DateTime::<Utc>::from_timestamp(seconds, 0)
         .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
@@ -667,6 +780,11 @@ fn snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStat
                 added_at,
             });
         }
+        data.playlist_links.extend(
+            link_store::list(c, &p.id)?
+                .into_iter()
+                .map(|link| join_link(p.id.clone(), link)),
+        );
         data.custom_playlists.push(CustomPlaylist {
             id: p.id,
             name: p.name,
@@ -726,6 +844,7 @@ fn apply(c: &Connection, data: &AnyPlayerStateData, replace_all: bool) -> ap_sto
             }
         }
     }
+    let links = group_links(data.playlist_links.iter().cloned());
     for p in &data.custom_playlists {
         let sources: Vec<_> = data
             .union_playlist_sources
@@ -765,6 +884,7 @@ fn apply(c: &Connection, data: &AnyPlayerStateData, replace_all: bool) -> ap_sto
             "DELETE FROM union_playlist_sources WHERE union_playlist_id=?1",
             [&p.id],
         )?;
+        link_store::replace(c, &p.id, links.get(&p.id).map_or(&[], Vec::as_slice))?;
         if !keep_cache {
             catalog::remove_owner(c, &catalog::union_owner_key(&p.id))?;
         }
@@ -838,6 +958,17 @@ fn config_entries(data: AnyPlayerStateData) -> Result<Vec<ConfigCustomPlaylist>>
                 added_at: epoch(&s.added_at)?,
             });
         }
+        let pairs = data
+            .playlist_links
+            .iter()
+            .filter(|link| link.playlist_id == p.id)
+            .map(|link| ConfigSongPair {
+                first_source: link.first_source.serial_name().into(),
+                first_track_id: link.first_track_id.clone(),
+                second_source: link.second_source.serial_name().into(),
+                second_track_id: link.second_track_id.clone(),
+            })
+            .collect();
         entries.push(ConfigCustomPlaylist {
             playlist: ConfigPlaylistEntry {
                 id: p.id,
@@ -852,7 +983,7 @@ fn config_entries(data: AnyPlayerStateData) -> Result<Vec<ConfigCustomPlaylist>>
             },
             tracks,
             union_sources,
-            pairs: Vec::new(),
+            pairs,
         });
     }
     Ok(entries)
@@ -949,6 +1080,23 @@ pub fn import_json_conn(
     })?)
 }
 
+/// Copies song pairs from a sync `playlists` payload into the local playlists with the same id
+/// that have none. Changes nothing else, `updated_at` included. Runs in the caller's transaction.
+pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Result<()> {
+    let entries: Vec<ConfigCustomPlaylist> = serde_json::from_str(&playlists.to_string())?;
+    Ok(in_tx(c, |c| {
+        for entry in entries.into_iter().filter(|e| !e.pairs.is_empty()) {
+            let id = entry.playlist.id;
+            if store::get_playlist(c, &id)?.is_none() || !link_store::list(c, &id)?.is_empty() {
+                continue;
+            }
+            let links: Vec<_> = entry.pairs.into_iter().filter_map(parse_pair).collect();
+            link_store::replace(c, &id, &song_links::check(&links).kept)?;
+        }
+        Ok(())
+    })?)
+}
+
 fn import_config_conn(
     c: &Connection,
     config: ConfigFile,
@@ -967,6 +1115,13 @@ fn import_config_conn(
     let mut sources = HashMap::<(String, SourceType, String), usize>::new();
     for entry in config.custom_playlists {
         let p = entry.playlist;
+        for pair in entry.pairs {
+            if let Some(link) = parse_pair(pair) {
+                data.playlist_links.push(join_link(p.id.clone(), link));
+            } else {
+                warnings.push(UNKNOWN_PAIR_SOURCE.into());
+            }
+        }
         let kind = parse_config_playlist_type(&p.playlist_type).unwrap_or_else(|| {
             warnings.push(format!(
                 "Unknown playlist_type '{}' for playlist '{}'; defaulted to 'standard'",
@@ -1071,6 +1226,6 @@ fn import_config_conn(
             }
         }
     }
-    summary.warnings = warnings;
+    summary.warnings.extend(warnings);
     Ok(summary)
 }
