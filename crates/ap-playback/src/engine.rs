@@ -1093,9 +1093,12 @@ impl Core {
         self.load_target(target, intent);
     }
 
-    /// Where playback has to continue when the player moves from a block of two or more songs to
-    /// the entry at `pos`, although the queue changed at that moment and something else comes
-    /// next. `None` when `pos` is right.
+    /// Where playback has to continue when the player leaves a block of two or more songs for the
+    /// entry at `pos`, but the queue has another song next. `None` when `pos` is the next song,
+    /// and also when nothing comes next.
+    ///
+    /// Only for the local player, which leaves for another song only when the queue changed as it
+    /// moved on. On Spotify the user can pick any song on the device, and that song is followed.
     fn overtaken(&self, pos: usize) -> Option<QueueState> {
         let cursor = self.q.cursor_pos().filter(|_| self.break_item.is_none())?;
         let (start, end) = (self.q.block_start(cursor), self.q.block_end(cursor));
@@ -1486,7 +1489,9 @@ impl Core {
                 let Some(pos) = self.order_position(uid) else {
                     return;
                 };
-                if let Some(next) = self.overtaken(pos) {
+                if self.kinds[index] == BackendKind::Local
+                    && let Some(next) = self.overtaken(pos)
+                {
                     self.load_target(next, self.p.play_requested);
                     return;
                 }

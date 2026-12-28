@@ -517,6 +517,15 @@ impl Simulated {
         (self.played_ms + elapsed).min(song_start(self.uris.len()))
     }
 }
+impl SimulatedDevice {
+    /// The user picks another song of the list on the device.
+    fn jump_to(&self, index: usize) {
+        let mut playback = self.playback.lock().unwrap();
+        let playback = playback.as_mut().unwrap();
+        playback.played_ms = song_start(index);
+        playback.since = Some(tokio::time::Instant::now());
+    }
+}
 #[async_trait]
 impl SpotifyPlayerApi for SimulatedDevice {
     async fn devices(&self) -> Result<Vec<SpotifyDevice>, SpotifyError> {
@@ -704,6 +713,18 @@ async fn sliding_window_never_restarts_spotify_pairs() {
     play_for(59_000).await;
     assert_eq!(r.current(), spotify_id("s5x"));
     assert_eq!(r.starts(), 1);
+}
+#[tokio::test(start_paused = true)]
+async fn song_picked_on_the_spotify_device_is_followed() {
+    for links in [&[0][..], &[]] {
+        let r = EngineRig::playing(spotify_songs(["a", "b", "c", "d", "e"]), links).await;
+        play_for(5_000).await;
+        assert_eq!(r.current(), spotify_id("a"));
+        r.device.jump_to(3);
+        play_for(5_000).await;
+        assert_eq!(r.current(), spotify_id("d"), "links {links:?}");
+        assert_eq!(r.starts(), 1, "links {links:?}");
+    }
 }
 #[tokio::test(start_paused = true)]
 async fn edit_during_unpaired_spotify_song_still_reloads() {
