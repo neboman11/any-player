@@ -1,13 +1,15 @@
 //! Serialized sync operations. User revisions are observed independently of network requests.
 use crate::{
     ProviderRevalidation, Result, SyncClient, SyncError, SyncSocket, SyncTarget, SyncUpdate,
-    boolean, field, object, text,
+    boolean, field, object, pair_restore::restore_pairs, queue_links, text,
 };
 use ap_library::{
     CatalogRepository, PlaylistRepository,
     transfer::{ImportSummary, MergePolicy, TransferService},
 };
-use ap_model::{PlaybackStateType, RepeatMode, SourceType, Track, json::JsonElement, signatures};
+use ap_model::{
+    PlaybackStateType, RepeatMode, SongKey, SourceType, Track, json::JsonElement, signatures,
+};
 use ap_playback::{Engine, state::ChangeOrigin};
 use ap_store::{
     Db,
@@ -16,6 +18,7 @@ use ap_store::{
     sync_state::{self, SyncDomain, SyncSignatures},
 };
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -242,6 +245,15 @@ impl DomainPush {
         if self.due.is_none() {
             self.due = Some(Instant::now() + MIN_PUSH);
         }
+    }
+    fn retry_later(&mut self) {
+        self.due = Some(Instant::now() + self.retry);
+        self.retry = (self.retry * 2).min(Duration::from_secs(60));
+    }
+    fn failed(&mut self) {
+        // Provider configuration has no merge; its retry simply re-pushes the latest export.
+        self.reconcile = self.domain != SyncDomain::ProviderConfiguration;
+        self.retry_later();
     }
 }
 struct Actor {
@@ -694,7 +706,6 @@ impl Actor {
         }
         let selected = apply.domains.unwrap_or_else(|| self.selected());
         let empty_object = object([]);
-        let empty_array = JsonElement::Array(vec![]);
         if selected.settings {
             let remote = if field(snapshot, "settings").as_object().is_some() {
                 field(snapshot, "settings")
@@ -767,10 +778,7 @@ impl Actor {
         }
         let mut applied = true;
         if selected.playlists || selected.provider_configuration {
-            let remote = field(snapshot, "playlists").as_array().map_or_else(
-                || empty_array.clone(),
-                |_| field(snapshot, "playlists").clone(),
-            );
+            let remote = remote_playlists(snapshot);
             let providers = field(snapshot, "provider_configuration")
                 .as_object()
                 .map_or_else(
@@ -789,6 +797,9 @@ impl Actor {
                         let library_error = |error: ap_library::LibraryError| {
                             ap_store::StoreError::Invalid(error.to_string())
                         };
+                        if selected.playlists {
+                            restore_pairs(conn, &remote, &key)?;
+                        }
                         let local = export_playlists_json_conn(conn).map_err(library_error)?;
                         let local_sig = signatures::playlists(Some(&local));
                         let remote_sig = signatures::playlists(Some(&remote));
@@ -929,6 +940,7 @@ impl Actor {
     }
     fn local_signature(&self) -> String {
         let q = self.deps.engine.queue().borrow().clone();
+        let links: Vec<usize> = q.links().into_iter().collect();
         signatures::app_state(
             q.current().map(|e| &e.track),
             &q.entries
@@ -937,12 +949,13 @@ impl Actor {
                 .collect::<Vec<_>>(),
             Some(q.shuffle),
             repeat_name(q.repeat),
-            &[],
+            &links,
         )
     }
     async fn apply_app(&mut self, data: &JsonElement, preserve_empty: bool) -> bool {
         let current = decode_track(field(data, "current_track"));
         let mut tracks = decode_queue(data);
+        let mut links = queue_links::decode(data, &tracks);
         if preserve_empty && current.is_none() && tracks.is_empty() {
             return false;
         }
@@ -950,6 +963,7 @@ impl Actor {
             && !tracks.iter().any(|t| t.same_track(current))
         {
             tracks.insert(0, current.clone());
+            links = links.map(|links| links.into_iter().map(|i| i + 1).collect());
         }
         self.suppress_until = Instant::now() + ECHO;
         let engine = &self.deps.engine;
@@ -968,12 +982,19 @@ impl Actor {
         engine.set_repeat(remote_repeat(data), ChangeOrigin::Sync);
         let local = engine.queue().borrow().clone();
         if let Some(current) = &current {
-            if tracks
-                != local
-                    .entries
-                    .iter()
-                    .map(|e| e.track.clone())
-                    .collect::<Vec<_>>()
+            let same_tracks = tracks.iter().eq(local.entries.iter().map(|e| &e.track));
+            let local_links = local.links();
+            // A sender that does not know song pairs must not remove them from the same songs.
+            let links = links.unwrap_or_else(|| {
+                let local_songs = local.entries.iter().map(|e| SongKey::of(&e.track));
+                if tracks.iter().map(SongKey::of).eq(local_songs) {
+                    local_links.clone()
+                } else {
+                    BTreeSet::new()
+                }
+            });
+            if !same_tracks
+                || links != local_links
                 || local.current().map(|e| &e.track) != Some(current)
             {
                 let start = tracks
@@ -981,7 +1002,7 @@ impl Actor {
                     .position(|t| t.same_track(current))
                     .and_then(|i| isize::try_from(i).ok())
                     .unwrap_or(0);
-                engine.set_queue(tracks, start, ChangeOrigin::Sync, false);
+                engine.set_queue_linked(tracks, links, start, ChangeOrigin::Sync, false);
             }
         } else if tracks.is_empty() && !local.entries.is_empty() {
             engine.set_queue(vec![], 0, ChangeOrigin::Sync, false);
@@ -1052,6 +1073,7 @@ impl Actor {
                         &q.entries.iter().map(|e| &e.track).collect::<Vec<_>>(),
                     )?)?,
                 );
+                map.insert("queue_links".into(), queue_links::encode(&q));
             }
         }
         let signature = remote_signature(&payload);
@@ -1089,6 +1111,24 @@ impl Actor {
             SyncDomain::AppState => unreachable!("app state has a separate push path"),
         }
     }
+    /// Brings back the server's song pairs before an upload can erase them. `false` when that
+    /// failed and nothing may be uploaded.
+    async fn restore_from_server(&self, target: &SyncTarget) -> bool {
+        let Ok(Some(response)) = self.client.snapshot(target, None).await else {
+            return false;
+        };
+        let playlists = remote_playlists(&response.data);
+        let key = target.key();
+        let restored = self
+            .deps
+            .db
+            .call(move |c| restore_pairs(c, &playlists, &key))
+            .await;
+        if let Err(error) = &restored {
+            self.import_status(format!("Sync import failed: {error}"));
+        }
+        restored.is_ok()
+    }
     /// `Ok(false)` is a failed upload, scheduled for reconcile + retry; `Err` only for local failures.
     async fn push_domain(
         &mut self,
@@ -1100,12 +1140,29 @@ impl Actor {
             tokio::time::sleep_until(last + MIN_PUSH).await;
         }
         let domain = self.domains[index].domain;
+        self.domains[index].pending_target = Some(target.key());
+        let mut payload = payload;
+        if domain == SyncDomain::Playlists {
+            let key = target.key();
+            let marked = self
+                .deps
+                .db
+                .call(move |c| sync_state::pairs_restored(c, &key))
+                .await?;
+            if !marked {
+                if !self.restore_from_server(target).await {
+                    self.domains[index].failed();
+                    return Ok(false);
+                }
+                // It was exported before the pairs came back.
+                payload = None;
+            }
+        }
         let payload = match payload {
             Some(payload) => payload,
             None => self.export(domain).await?,
         };
         let signature = domain_signature(domain, &payload);
-        self.domains[index].pending_target = Some(target.key());
         let namespace = match domain {
             SyncDomain::Playlists => "playlists",
             SyncDomain::Settings => "settings",
@@ -1131,11 +1188,7 @@ impl Actor {
             push.pending_target = None;
             push.due = None;
         } else {
-            let push = &mut self.domains[index];
-            // Provider configuration has no merge; its retry simply re-pushes the latest export.
-            push.reconcile = domain != SyncDomain::ProviderConfiguration;
-            push.due = Some(Instant::now() + push.retry);
-            push.retry = (push.retry * 2).min(Duration::from_secs(60));
+            self.domains[index].failed();
         }
         Ok(result.is_ok())
     }
@@ -1253,9 +1306,7 @@ impl Actor {
                 {
                     response.data
                 } else {
-                    let push = &mut self.domains[index];
-                    push.due = Some(Instant::now() + push.retry);
-                    push.retry = (push.retry * 2).min(Duration::from_secs(60));
+                    self.domains[index].retry_later();
                     continue;
                 };
                 self.domains[index].reconcile = false;
@@ -1411,6 +1462,15 @@ fn jitter(base: Duration) -> Duration {
     let millis = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
     Duration::from_millis(rand::random_range((millis * 3 / 4).max(1)..=millis))
 }
+/// The playlists of a snapshot; a server without any has an empty list.
+fn remote_playlists(snapshot: &JsonElement) -> JsonElement {
+    let playlists = field(snapshot, "playlists");
+    if playlists.as_array().is_some() {
+        playlists.clone()
+    } else {
+        JsonElement::Array(vec![])
+    }
+}
 fn decode_track(value: &JsonElement) -> Option<Track> {
     serde_json::from_str(&value.to_string()).ok()
 }
@@ -1437,12 +1497,17 @@ fn repeat_name(repeat: RepeatMode) -> &'static str {
     }
 }
 fn remote_signature(data: &JsonElement) -> String {
+    let queue = decode_queue(data);
+    let links: Vec<usize> = queue_links::decode(data, &queue)
+        .into_iter()
+        .flatten()
+        .collect();
     signatures::app_state(
         decode_track(field(data, "current_track")).as_ref(),
-        &decode_queue(data),
+        &queue,
         boolean(field(data, "shuffle")),
         repeat_name(remote_repeat(data)),
-        &[],
+        &links,
     )
 }
 fn domain_signature(domain: SyncDomain, data: &JsonElement) -> String {

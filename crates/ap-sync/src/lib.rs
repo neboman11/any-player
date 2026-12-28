@@ -11,12 +11,15 @@
 //! since restore, with a 3.5-second remote-apply echo guard and two-second minimum interval.
 //! Domain exports compare against credential-keyed SQLite bases; playlist comparison, import
 //! and base recording share one writer transaction. Provider URL side effects occur only after
-//! its commit. Transport parses response text directly into [`ap_model::json::JsonElement`],
-//! preserving numeric literals needed for Android-compatible canonical signatures.
+//! its commit. Before the first playlist merge or upload with a server, song pairs that older
+//! versions dropped are copied back from it. Transport parses response text directly into
+//! [`ap_model::json::JsonElement`], preserving numeric literals needed for Android-compatible canonical signatures.
 mod client;
 mod engine;
 mod network;
+mod pair_restore;
 mod plays;
+mod queue_links;
 use ap_model::json::JsonElement;
 pub use client::{SyncClient, SyncResponse, SyncSocket, SyncTarget, SyncUpdate};
 pub use engine::{SyncDeps, SyncEngine, SyncUiState};
