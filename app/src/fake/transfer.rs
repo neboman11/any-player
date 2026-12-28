@@ -182,6 +182,7 @@ pub fn config(library: &LibrarySnapshot) -> wire::ConfigFile {
                 },
                 tracks,
                 union_sources,
+                pairs: Vec::new(),
             }
         })
         .collect();

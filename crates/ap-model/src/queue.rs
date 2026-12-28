@@ -1,5 +1,7 @@
 //! The app-owned queue (Android `Queue.kt`).
 
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use rand::Rng;
@@ -14,12 +16,16 @@ use crate::planning::{BackendKind, backend_for};
 pub struct QueueEntry {
     pub uid: u64,
     pub track: Track,
+    /// The next entry always plays right after this one.
+    pub linked_to_next: bool,
 }
 
 /// The queue for every source mix.
 ///
 /// `entries` is insertion order, `order` holds indices into `entries` in play order and `cursor`
 /// is a position in `order` (`-1` = none). With shuffle off `order` is the identity permutation.
+/// A block is a maximal run of entries joined by `linked_to_next`; its entries are adjacent and in
+/// the same sequence in `entries` and in `order`.
 /// `content_version` bumps only when `entries` or `order` change; cursor moves never bump it.
 /// Lists are shared (`Arc`) so cursor-only transitions are cheap to clone and publish.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +75,43 @@ impl QueueState {
         &self.entries[self.order[order_pos]]
     }
 
+    /// First play-order position of the block at `pos`; `pos` itself when out of range.
+    #[must_use]
+    pub fn block_start(&self, pos: usize) -> usize {
+        self.order.get(pos).map_or(pos, |&index| {
+            pos - (index - first_of_block(&self.entries, index))
+        })
+    }
+
+    /// Last play-order position (inclusive) of the block at `pos`; `pos` itself when out of
+    /// range.
+    #[must_use]
+    pub fn block_end(&self, pos: usize) -> usize {
+        self.order.get(pos).map_or(pos, |&index| {
+            pos + (last_of_block(&self.entries, index) - index)
+        })
+    }
+
+    #[must_use]
+    pub fn is_block_start(&self, pos: usize) -> bool {
+        pos < self.order.len() && (pos == 0 || !self.entry_at(pos - 1).linked_to_next)
+    }
+
+    /// Indices into `entries` that are linked to the next entry.
+    #[must_use]
+    pub fn links(&self) -> BTreeSet<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| entry.linked_to_next.then_some(i))
+            .collect()
+    }
+
+    /// The play-order position after the current block; 0 without a cursor.
+    fn after_current_block(&self) -> usize {
+        self.cursor_pos().map_or(0, |c| self.block_end(c) + 1)
+    }
+
     /// Entries after the cursor in play order (everything when there is no cursor).
     pub fn upcoming(&self) -> impl Iterator<Item = &QueueEntry> {
         let skip = usize::try_from(self.cursor).map_or(0, |c| c + 1);
@@ -92,6 +135,18 @@ impl QueueState {
     }
 }
 
+/// Where [`QueueOps::replace_linked`] starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    /// Track index, clamped to the list.
+    pub index: isize,
+    /// With shuffle on and `index == 0`, starts at the first song of a random block instead,
+    /// whatever `at_block_head` says.
+    pub random: bool,
+    /// Starts at the first song of the block that contains `index` instead of at `index` itself.
+    pub at_block_head: bool,
+}
+
 /// Engine reaction to "previous" (Android `DefaultPlaybackEngine.previous`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Previous {
@@ -108,19 +163,36 @@ fn to_isize(v: usize) -> isize {
     isize::try_from(v).expect("queue length fits isize")
 }
 
-fn shuffled<R: Rng + ?Sized>(mut items: Vec<usize>, rng: &mut R) -> Vec<usize> {
-    items.shuffle(rng);
-    items
+/// Index of the first entry of the block that contains `index`.
+fn first_of_block(entries: &[QueueEntry], index: usize) -> usize {
+    let linked = entries[..index].iter().rev();
+    index - linked.take_while(|entry| entry.linked_to_next).count()
+}
+
+/// Index of the last entry of the block that contains `index`.
+fn last_of_block(entries: &[QueueEntry], index: usize) -> usize {
+    let linked = entries[index..].iter();
+    index + linked.take_while(|entry| entry.linked_to_next).count()
+}
+
+/// Appends the whole block of each entry index in `heads` to `order`.
+fn push_blocks(order: &mut Vec<usize>, entries: &[QueueEntry], heads: &[usize]) {
+    for &head in heads {
+        order.extend(head..=last_of_block(entries, head));
+    }
+}
+
+/// The first position in `positions` whose track can be played.
+fn first_playable(s: &QueueState, mut positions: Range<usize>) -> Option<usize> {
+    positions.find(|&pos| backend_for(&s.entry_at(pos).track) != BackendKind::Unplayable)
 }
 
 /// Pure queue transitions. Every function returns a new state; `None` means "no move".
 pub struct QueueOps;
 
 impl QueueOps {
-    /// Replaces the queue with `tracks`, current = `tracks[start_index]` (clamped). With shuffle
-    /// on the current entry is placed first and the rest shuffled. `random_start` (user-initiated
-    /// play with `start_index == 0`) picks a random start when shuffle is on and there is more
-    /// than one track; restore/sync paths keep the given start.
+    /// [`Self::replace_linked`] for tracks without links. `random_start` is for user-initiated
+    /// play; restore/sync paths keep the given start.
     #[must_use]
     pub fn replace<R: Rng + ?Sized>(
         s: &QueueState,
@@ -129,12 +201,36 @@ impl QueueOps {
         rng: &mut R,
         random_start: bool,
     ) -> QueueState {
+        let start = Start {
+            index: start_index,
+            random: random_start,
+            at_block_head: true,
+        };
+        Self::replace_linked(s, tracks, &BTreeSet::new(), start, rng)
+    }
+
+    /// Replaces the queue with `tracks`, where each index in `links` is linked to the next track
+    /// (a link on the last track is ignored). With shuffle on the block of the start track comes
+    /// first and the other blocks are shuffled after it.
+    #[must_use]
+    pub fn replace_linked<R: Rng + ?Sized>(
+        s: &QueueState,
+        tracks: Vec<Track>,
+        links: &BTreeSet<usize>,
+        start: Start,
+        rng: &mut R,
+    ) -> QueueState {
         let len = tracks.len();
         let next_uid = s.next_uid;
         let entries: Arc<[QueueEntry]> = tracks
             .into_iter()
             .zip(next_uid..)
-            .map(|(track, uid)| QueueEntry { uid, track })
+            .enumerate()
+            .map(|(i, (track, uid))| QueueEntry {
+                uid,
+                track,
+                linked_to_next: i + 1 < len && links.contains(&i),
+            })
             .collect();
         let base = QueueState {
             entries,
@@ -150,36 +246,49 @@ impl QueueOps {
                 ..base
             };
         }
-        let start = if random_start && s.shuffle && start_index == 0 && len > 1 {
-            rng.random_range(0..len)
-        } else {
-            usize::try_from(start_index.clamp(0, to_isize(len - 1))).unwrap_or(0)
-        };
-        if s.shuffle {
-            let rest = shuffled((0..len).filter(|&i| i != start).collect(), rng);
-            let order: Arc<[usize]> = std::iter::once(start).chain(rest).collect();
-            QueueState {
-                order,
-                cursor: 0,
-                ..base
-            }
-        } else {
-            QueueState {
+        let exact = usize::try_from(start.index.clamp(0, to_isize(len - 1))).unwrap_or(0);
+        let head = first_of_block(&base.entries, exact);
+        if !s.shuffle {
+            return QueueState {
                 order: (0..len).collect(),
-                cursor: to_isize(start),
+                cursor: to_isize(if start.at_block_head { head } else { exact }),
                 ..base
-            }
+            };
+        }
+        let mut heads: Vec<usize> = (0..len)
+            .filter(|&i| i == 0 || !base.entries[i - 1].linked_to_next)
+            .collect();
+        let pick_random = start.random && start.index == 0;
+        let first = if pick_random && heads.len() > 1 {
+            heads[rng.random_range(0..heads.len())]
+        } else {
+            head
+        };
+        heads.retain(|&i| i != first);
+        heads.shuffle(rng);
+        let mut order = Vec::with_capacity(len);
+        push_blocks(&mut order, &base.entries, &[first]);
+        push_blocks(&mut order, &base.entries, &heads);
+        QueueState {
+            order: order.into(),
+            cursor: if start.at_block_head || pick_random {
+                0
+            } else {
+                to_isize(exact - head)
+            },
+            ..base
         }
     }
 
-    /// Inserts `track` after the current entry + `play_next_offset` in insertion order and after
-    /// the cursor + offset in play order, so consecutive calls stack in call order. An empty
-    /// queue becomes a single current entry.
+    /// Inserts `track` after the current block + `play_next_offset` in insertion and in play
+    /// order, so consecutive calls stack in call order. An empty queue becomes a single current
+    /// entry.
     #[must_use]
     pub fn play_next(s: &QueueState, track: Track) -> QueueState {
         let entry = QueueEntry {
             uid: s.next_uid,
             track,
+            linked_to_next: false,
         };
         if s.entries.is_empty() {
             return QueueState {
@@ -192,13 +301,11 @@ impl QueueOps {
                 ..s.clone()
             };
         }
-        let offset = to_isize(s.play_next_offset);
-        let order_insert =
-            usize::try_from((s.cursor + 1 + offset).clamp(0, to_isize(s.order.len()))).unwrap_or(0);
-        let current_entry_index = s.cursor_pos().map_or(-1, |c| to_isize(s.order[c]));
-        let entry_insert =
-            usize::try_from((current_entry_index + 1 + offset).clamp(0, to_isize(s.entries.len())))
-                .unwrap_or(0);
+        let after_block = s.after_current_block();
+        let order_insert = (after_block + s.play_next_offset).min(s.order.len());
+        let entry_insert = (after_block.checked_sub(1).map_or(0, |end| s.order[end] + 1)
+            + s.play_next_offset)
+            .min(s.entries.len());
         let mut entries = s.entries.to_vec();
         entries.insert(entry_insert, entry);
         let mut order: Vec<usize> = s
@@ -220,17 +327,50 @@ impl QueueOps {
     /// Moves to the next play-order position; repeat ALL wraps when `wrap`. `None` at the end.
     #[must_use]
     pub fn advance(s: &QueueState, wrap: bool) -> Option<QueueState> {
-        if s.order.is_empty() {
-            return None;
-        }
-        let next = if s.cursor + 1 < to_isize(s.order.len()) {
-            s.cursor + 1
-        } else if wrap && s.repeat == RepeatMode::All {
-            0
+        Self::move_forward(s, s.cursor + 1, wrap)
+    }
+
+    /// Moves to the first song of the next block; repeat ALL wraps when `wrap`. `None` at the
+    /// end.
+    #[must_use]
+    pub fn skip(s: &QueueState, wrap: bool) -> Option<QueueState> {
+        Self::move_forward(s, to_isize(s.after_current_block()), wrap)
+    }
+
+    fn move_forward(s: &QueueState, next: isize, wrap: bool) -> Option<QueueState> {
+        if next < to_isize(s.order.len()) {
+            Some(Self::move_cursor(s, next))
+        } else if wrap && s.repeat == RepeatMode::All && !s.order.is_empty() {
+            Some(Self::move_cursor(s, 0))
         } else {
-            return None;
-        };
-        Some(Self::move_cursor(s, next))
+            None
+        }
+    }
+
+    /// The natural end of the current song. With repeat ONE the last playable song of a block of
+    /// two or more goes back to the first playable one; everything else is
+    /// [`advance`](Self::advance) with wrapping. A single song on repeat ONE is not special here:
+    /// see [`loops_current_song`](Self::loops_current_song).
+    #[must_use]
+    pub fn ended(s: &QueueState) -> Option<QueueState> {
+        if let Some(cursor) = s.cursor_pos().filter(|_| s.repeat == RepeatMode::One) {
+            let (start, end) = (s.block_start(cursor), s.block_end(cursor));
+            if start < end
+                && first_playable(s, cursor + 1..end + 1).is_none()
+                && let Some(first) = first_playable(s, start..end + 1)
+            {
+                return Some(Self::move_cursor(s, to_isize(first)));
+            }
+        }
+        Self::advance(s, true)
+    }
+
+    /// True when repeat ONE repeats just the current song, because it is a block of its own.
+    #[must_use]
+    pub fn loops_current_song(s: &QueueState) -> bool {
+        s.repeat == RepeatMode::One
+            && s.cursor_pos()
+                .is_some_and(|c| s.is_block_start(c) && !s.entry_at(c).linked_to_next)
     }
 
     /// Moves to the previous play-order position; `None` at the start.
@@ -248,34 +388,42 @@ impl QueueOps {
         }
     }
 
-    /// On: the current entry stays current and keeps its play-order position; history before the
-    /// cursor is kept and every other entry is shuffled after it.
+    /// Starts the block that contains the entry with `uid` at its first song; an unknown uid
+    /// leaves the state unchanged.
+    #[must_use]
+    pub fn start_at_uid(s: &QueueState, uid: u64) -> QueueState {
+        match s.order_pos_of_uid(uid) {
+            Some(pos) => Self::move_cursor(s, to_isize(s.block_start(pos))),
+            None => s.clone(),
+        }
+    }
+
+    /// On: history and the whole current block keep their play-order positions and the other
+    /// blocks are shuffled after them.
     /// Off: order becomes the identity and the cursor follows the current entry.
     #[must_use]
     pub fn set_shuffle<R: Rng + ?Sized>(s: &QueueState, on: bool, rng: &mut R) -> QueueState {
         if on == s.shuffle {
             return s.clone();
         }
-        let current_entry = s.cursor_pos().map(|c| s.order[c]);
-        let order: Vec<usize> = if on {
-            match (current_entry, s.cursor_pos()) {
-                (Some(current), Some(c)) => {
-                    let mut order = s.order[..c].to_vec();
-                    order.push(current);
-                    order.extend(shuffled(s.order[c + 1..].to_vec(), rng));
-                    order
-                }
-                _ => shuffled((0..s.entries.len()).collect(), rng),
-            }
+        let (order, cursor): (Arc<[usize]>, isize) = if on {
+            let keep = s.after_current_block();
+            let mut heads: Vec<usize> = (keep..s.order.len())
+                .filter(|&pos| s.is_block_start(pos))
+                .map(|pos| s.order[pos])
+                .collect();
+            heads.shuffle(rng);
+            let mut order = Vec::with_capacity(s.order.len());
+            order.extend_from_slice(&s.order[..keep]);
+            push_blocks(&mut order, &s.entries, &heads);
+            (order.into(), s.cursor)
         } else {
-            (0..s.entries.len()).collect()
+            let current = s.cursor_pos().map_or(-1, |c| to_isize(s.order[c]));
+            ((0..s.entries.len()).collect(), current)
         };
-        let cursor = current_entry
-            .and_then(|e| order.iter().position(|&i| i == e))
-            .map_or(-1, to_isize);
         QueueState {
             shuffle: on,
-            order: order.into(),
+            order,
             cursor,
             play_next_offset: 0,
             content_version: s.content_version + 1,
@@ -291,28 +439,47 @@ impl QueueOps {
         }
     }
 
-    /// Android engine `previous()` for the queue: restart past 3 s, otherwise move to the closest
-    /// earlier playable entry, or restart when there is none.
+    /// Android engine `previous()` for the queue. In a later song of a block: its first playable
+    /// song. Otherwise restart past 3 s, else move to the first playable song of the closest
+    /// earlier block that has one, or restart when there is none.
     #[must_use]
     pub fn previous(s: &QueueState, position_ms: i64) -> Previous {
-        if position_ms > PREVIOUS_RESTART_THRESHOLD_MS {
-            return Previous::SeekToStart;
-        }
         let Some(cursor) = s.cursor_pos() else {
             return Previous::SeekToStart;
         };
-        (0..cursor)
-            .rev()
-            .find(|&pos| backend_for(&s.entry_at(pos).track) != BackendKind::Unplayable)
-            .map_or(Previous::SeekToStart, Previous::MoveTo)
+        let mut head = s.block_start(cursor);
+        if let Some(first) = first_playable(s, head..cursor) {
+            return Previous::MoveTo(first);
+        }
+        if position_ms > PREVIOUS_RESTART_THRESHOLD_MS {
+            return Previous::SeekToStart;
+        }
+        while head > 0 {
+            let end = head;
+            head = s.block_start(end - 1);
+            if let Some(first) = first_playable(s, head..end) {
+                return Previous::MoveTo(first);
+            }
+        }
+        Previous::SeekToStart
     }
 
-    /// Cursor moves reset the "play next" stacking and never bump `content_version`.
+    /// Makes play-order position `pos` current and never bumps `content_version`. "Play next"
+    /// stacking resets unless the move stays inside a block of two or more songs.
     #[must_use]
     pub fn move_cursor(s: &QueueState, pos: isize) -> QueueState {
+        let stays_in_block = s.play_next_offset > 0
+            && s.cursor_pos().is_some_and(|c| {
+                let (start, end) = (s.block_start(c), s.block_end(c));
+                start < end && (to_isize(start)..=to_isize(end)).contains(&pos)
+            });
         QueueState {
             cursor: pos,
-            play_next_offset: 0,
+            play_next_offset: if stays_in_block {
+                s.play_next_offset
+            } else {
+                0
+            },
             ..s.clone()
         }
     }

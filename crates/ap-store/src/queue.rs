@@ -133,7 +133,11 @@ pub fn load(conn: &Connection) -> Result<QueueState> {
         let uid = u64::try_from(uid)
             .map_err(|_| StoreError::Corrupt(format!("negative queue uid {uid}")))?;
         let track: Track = serde_json::from_str(&json)?;
-        entries.push(QueueEntry { uid, track });
+        entries.push(QueueEntry {
+            uid,
+            track,
+            linked_to_next: false,
+        });
     }
 
     let index_of: HashMap<u64, usize> = entries

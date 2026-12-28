@@ -937,6 +937,7 @@ impl Actor {
                 .collect::<Vec<_>>(),
             Some(q.shuffle),
             repeat_name(q.repeat),
+            &[],
         )
     }
     async fn apply_app(&mut self, data: &JsonElement, preserve_empty: bool) -> bool {
@@ -1441,6 +1442,7 @@ fn remote_signature(data: &JsonElement) -> String {
         &decode_queue(data),
         boolean(field(data, "shuffle")),
         repeat_name(remote_repeat(data)),
+        &[],
     )
 }
 fn domain_signature(domain: SyncDomain, data: &JsonElement) -> String {

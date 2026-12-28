@@ -1,6 +1,6 @@
 //! Run planning (Android `RunPlanning.kt`). Android's `EXO` backend is the desktop `Local` one.
 
-use crate::enums::SourceType;
+use crate::enums::{RepeatMode, SourceType};
 use crate::ids::is_valid_spotify_track_id;
 use crate::models::Track;
 use crate::queue::QueueState;
@@ -79,7 +79,9 @@ pub fn break_run(pending: &PendingBreak) -> Run {
     }
 }
 
-/// Plans the run starting at `from_order_pos`, without wrapping, at most `max_items` items.
+/// Plans the run starting at `from_order_pos`, without wrapping. It stops at the first block
+/// boundary at or after `max_items` items. With repeat ONE, a run that starts in a block of two or
+/// more songs ends with that block.
 ///
 /// Unplayable entries are skipped (also before the first item) and never end a run; the run's
 /// kind is that of its first playable entry and it ends at the first playable entry of another
@@ -102,7 +104,13 @@ pub fn plan_run(
     let mut kind: Option<BackendKind> = None;
     let mut items = Vec::new();
     let mut pos = from_order_pos;
-    while pos < state.order.len() && items.len() < max_items {
+    let block_end = state.block_end(from_order_pos);
+    let end = if state.repeat == RepeatMode::One && state.block_start(from_order_pos) < block_end {
+        block_end + 1
+    } else {
+        state.order.len()
+    };
+    while pos < end && (items.len() < max_items || !state.is_block_start(pos)) {
         let entry = state.entry_at(pos);
         let entry_kind = backend_for(&entry.track);
         if entry_kind == BackendKind::Unplayable {

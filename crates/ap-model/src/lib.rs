@@ -12,6 +12,7 @@ pub mod models;
 pub mod planning;
 pub mod queue;
 pub mod signatures;
+pub mod song_links;
 pub mod text;
 pub mod transfer_crypto;
 pub mod volume_normalization;
@@ -29,4 +30,5 @@ pub use models::{
     ProviderConnectionProfile, Track, UnionPlaylistSource,
 };
 pub use planning::{BackendKind, PendingBreak, PlanItem, Run, backend_for, break_run, plan_run};
-pub use queue::{Previous, QueueEntry, QueueOps, QueueState};
+pub use queue::{Previous, QueueEntry, QueueOps, QueueState, Start};
+pub use song_links::{ArrangedTracks, CheckedLinks, SongKey, SongLink};

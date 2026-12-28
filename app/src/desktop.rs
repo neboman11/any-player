@@ -683,7 +683,12 @@ mod tests {
         track.image_url = Some("https://music.test/cover.png".into());
         track.duration_ms = Some(12_345);
         let queue = QueueState {
-            entries: vec![ap_model::QueueEntry { uid: 7, track }].into(),
+            entries: vec![ap_model::QueueEntry {
+                uid: 7,
+                track,
+                linked_to_next: false,
+            }]
+            .into(),
             order: vec![0].into(),
             cursor: 0,
             ..QueueState::default()

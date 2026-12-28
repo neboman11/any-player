@@ -2,7 +2,9 @@
 
 mod common;
 
-use ap_model::{QueueOps, QueueState, RepeatMode, Track};
+use std::collections::BTreeSet;
+
+use ap_model::{QueueOps, QueueState, RepeatMode, Start, Track};
 use common::{jf, rng};
 use proptest::prelude::*;
 
@@ -12,30 +14,49 @@ enum Op {
         len: usize,
         start: isize,
         random_start: bool,
+        link_bits: u16,
+        at_block_head: bool,
     },
     PlayNext,
     Advance {
         wrap: bool,
     },
     Back,
+    Skip(bool),
+    Ended,
     Jump(usize),
+    StartAt(usize),
+    Move(isize),
     Shuffle(bool),
     Repeat(u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        (0usize..12, -2isize..14, any::<bool>()).prop_map(|(len, start, random_start)| {
-            Op::Replace {
-                len,
-                start,
-                random_start,
-            }
-        }),
+        (
+            0usize..12,
+            -2isize..14,
+            any::<bool>(),
+            any::<u16>(),
+            any::<bool>()
+        )
+            .prop_map(
+                |(len, start, random_start, link_bits, at_block_head)| Op::Replace {
+                    len,
+                    start,
+                    random_start,
+                    link_bits,
+                    at_block_head,
+                }
+            ),
         Just(Op::PlayNext),
         any::<bool>().prop_map(|wrap| Op::Advance { wrap }),
         Just(Op::Back),
+        any::<bool>().prop_map(Op::Skip),
+        Just(Op::Ended),
         (0usize..40).prop_map(Op::Jump),
+        (0usize..40).prop_map(Op::StartAt),
+        (0isize..12).prop_map(Op::Move),
         any::<bool>().prop_map(Op::Shuffle),
         (0u8..3).prop_map(Op::Repeat),
     ]
@@ -77,6 +98,19 @@ fn assert_invariants(s: &QueueState) {
     );
 }
 
+fn requested_links(len: usize, bits: u16) -> BTreeSet<usize> {
+    (0..len.saturating_sub(1))
+        .filter(|&i| bits & (1 << i) != 0)
+        .collect()
+}
+
+fn linked_uids(s: &QueueState) -> BTreeSet<(u64, u64)> {
+    s.links()
+        .into_iter()
+        .map(|i| (s.entries[i].uid, s.entries[i + 1].uid))
+        .collect()
+}
+
 fn apply(s: &QueueState, op: &Op, seed: u64) -> QueueState {
     let mut r = rng(seed);
     match *op {
@@ -84,16 +118,38 @@ fn apply(s: &QueueState, op: &Op, seed: u64) -> QueueState {
             len,
             start,
             random_start,
-        } => QueueOps::replace(s, tracks(len, seed), start, &mut r, random_start),
+            link_bits,
+            at_block_head,
+        } => QueueOps::replace_linked(
+            s,
+            tracks(len, seed),
+            &requested_links(len, link_bits),
+            Start {
+                index: start,
+                random: random_start,
+                at_block_head,
+            },
+            &mut r,
+        ),
         Op::PlayNext => QueueOps::play_next(s, jf(&format!("n{seed}"))),
         Op::Advance { wrap } => QueueOps::advance(s, wrap).unwrap_or_else(|| s.clone()),
         Op::Back => QueueOps::back(s).unwrap_or_else(|| s.clone()),
-        Op::Jump(i) => {
+        Op::Skip(wrap) => QueueOps::skip(s, wrap).unwrap_or_else(|| s.clone()),
+        Op::Ended => QueueOps::ended(s).unwrap_or_else(|| s.clone()),
+        Op::Move(pos) if usize::try_from(pos).unwrap() < s.order.len() => {
+            QueueOps::move_cursor(s, pos)
+        }
+        Op::Move(_) => s.clone(),
+        Op::Jump(i) | Op::StartAt(i) => {
             let uid = s
                 .entries
                 .get(i % s.entries.len().max(1))
                 .map_or(999_999, |e| e.uid);
-            QueueOps::jump_to_uid(s, uid)
+            if matches!(op, Op::Jump(_)) {
+                QueueOps::jump_to_uid(s, uid)
+            } else {
+                QueueOps::start_at_uid(s, uid)
+            }
         }
         Op::Shuffle(on) => QueueOps::set_shuffle(s, on, &mut r),
         Op::Repeat(m) => QueueOps::set_repeat(
@@ -104,14 +160,24 @@ fn apply(s: &QueueState, op: &Op, seed: u64) -> QueueState {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::with_cases(500))]
 
     #[test]
-    fn ops_preserve_queue_invariants(ops in proptest::collection::vec(op(), 1..40), seed in any::<u64>()) {
+    fn random_operations_keep_blocks_intact(ops in proptest::collection::vec(op(), 40), seed in any::<u64>()) {
         let mut s = QueueState::default();
         for (i, op) in ops.iter().enumerate() {
             let next = apply(&s, op, seed.wrapping_add(i as u64));
             assert_invariants(&next);
+            if let Op::Replace { len, link_bits, .. } = *op {
+                prop_assert_eq!(next.links(), requested_links(len, link_bits));
+            } else {
+                prop_assert_eq!(linked_uids(&next), linked_uids(&s));
+            }
+            let play_links = next.order.windows(2).filter_map(|pair| {
+                let left = &next.entries[pair[0]];
+                left.linked_to_next.then(|| (left.uid, next.entries[pair[1]].uid))
+            }).collect::<BTreeSet<_>>();
+            prop_assert_eq!(play_links, linked_uids(&next));
             let content_changed = next.entries != s.entries || next.order != s.order;
             let bumped = next.content_version != s.content_version;
             match op {

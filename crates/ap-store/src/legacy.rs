@@ -76,6 +76,7 @@ impl LegacyPlaybackState {
             .map(|(track, uid)| QueueEntry {
                 uid,
                 track: track.clone(),
+                linked_to_next: false,
             })
             .collect();
         let (order, cursor) = if self.shuffle && !self.shuffle_order.is_empty() {

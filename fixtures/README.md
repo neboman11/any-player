@@ -15,6 +15,11 @@ documents, hashes) are stored as JSON strings.
 | `dedup_spec.json` | copied verbatim from `core/model/src/test/resources/dedup_spec.json` | dedupe spec vectors. |
 | `legacy-state.json` | copied verbatim from `core/data/src/test/resources/legacy-state.json` | legacy (Tauri-era) state file that must import. |
 
+Paired-song fixtures use `linked: true` on a queue entry linked to the next entry
+(omitted for unlinked entries), `links` for linked positions in the signature queue,
+`pairs` for config playlist pairs, and `playlistLinks` for state transfer pairs.
+Empty pair lists are omitted from exported files.
+
 Notes on observed Android behaviour encoded in the vectors:
 - AppJson / sync `Json` use `encodeDefaults = false`, so fields equal to their default (incl. `null`
   defaults, `format`, `version`, `encrypted`, `algorithm`, `kdf`, `isDistinct=false`) are omitted.
@@ -33,7 +38,7 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk ANYPLAYER_FIXTURE_OUT=/tmp/ap-fixtures ./
   :core:data:testDebugUnitTest --tests '*DesktopFixtureGenerator*' \
   :app:testDebugUnitTest --tests '*DesktopFixtureGenerator*'
 cp /tmp/ap-fixtures/*.json core/model/src/test/resources/dedup_spec.json \
-  core/data/src/test/resources/legacy-state.json ../any-player-desktop-v2/fixtures/
+  core/data/src/test/resources/legacy-state.json ../any-player-desktop/fixtures/
 ```
 
 `ANYPLAYER_FIXTURE_OUT` is read from the environment (Gradle test workers inherit it) or a system

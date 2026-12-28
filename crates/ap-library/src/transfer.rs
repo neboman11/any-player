@@ -852,6 +852,7 @@ fn config_entries(data: AnyPlayerStateData) -> Result<Vec<ConfigCustomPlaylist>>
             },
             tracks,
             union_sources,
+            pairs: Vec::new(),
         });
     }
     Ok(entries)

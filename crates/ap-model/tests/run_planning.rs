@@ -9,6 +9,75 @@ use ap_model::{
 };
 use common::{dead, jf, label, play_order_ids, rng, sp};
 
+fn linked(tracks: Vec<Track>, links: &[usize], cursor: isize, repeat: RepeatMode) -> QueueState {
+    QueueOps::replace_linked(
+        &QueueState {
+            repeat,
+            ..QueueState::default()
+        },
+        tracks,
+        &links.iter().copied().collect(),
+        ap_model::Start {
+            index: cursor,
+            random: false,
+            at_block_head: false,
+        },
+        &mut rng(1),
+    )
+}
+
+#[test]
+fn window_never_ends_inside_block() {
+    let tracks: Vec<_> = (0..60).map(|i| jf(&format!("t{i}"))).collect();
+    let paired = linked(tracks.clone(), &[49, 50], 0, RepeatMode::Off);
+    assert_eq!(plan(&paired, 0, None).len(), 52);
+    assert_eq!(plan(&q(tracks, 0), 0, None).len(), 50);
+}
+
+#[test]
+fn mixed_block_splits_by_backend() {
+    let s = linked(vec![jf("a"), sp("b")], &[0], 0, RepeatMode::Off);
+    assert_eq!(
+        plan_run(&s, 0, None, DEFAULT_MAX_RUN_ITEMS).unwrap().kind,
+        BackendKind::Local
+    );
+    assert_eq!(plan(&s, 0, None), ["a@0"]);
+}
+
+#[test]
+fn repeat_one_run_stops_at_block_end() {
+    let tracks = || ["x", "a", "b", "y"].map(jf).to_vec();
+    let s = linked(tracks(), &[1], 1, RepeatMode::One);
+    assert_eq!(plan(&s, 1, None), ["a@1", "b@2"]);
+    let unpaired = linked(tracks(), &[], 0, RepeatMode::One);
+    assert_eq!(plan(&unpaired, 0, None), ["x@0", "a@1", "b@2", "y@3"]);
+}
+
+#[test]
+fn run_starting_mid_block_keeps_only_its_remaining_songs() {
+    let s = linked(
+        ["x", "a", "b", "c", "y"].map(jf).to_vec(),
+        &[1, 2],
+        2,
+        RepeatMode::One,
+    );
+    assert_eq!(describe(&s, plan_run(&s, 2, None, 1)), ["b@2", "c@3"]);
+}
+
+#[test]
+fn unplayable_songs_at_window_boundary_do_not_cut_the_block() {
+    let s = linked(
+        vec![jf("x"), jf("a"), dead("u"), jf("b"), dead("v"), jf("y")],
+        &[1, 2, 3],
+        0,
+        RepeatMode::Off,
+    );
+    assert_eq!(
+        describe(&s, plan_run(&s, 0, None, 2)),
+        ["x@0", "a@1", "b@3"]
+    );
+}
+
 fn q(tracks: Vec<Track>, cursor: isize) -> QueueState {
     QueueOps::replace(&QueueState::default(), tracks, cursor, &mut rng(1), false)
 }

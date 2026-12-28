@@ -244,7 +244,11 @@ fn set_shuffle_without_current_shuffles_everything() {
     let entries: Arc<[QueueEntry]> = tracks()
         .into_iter()
         .zip(1..)
-        .map(|(track, uid)| QueueEntry { uid, track })
+        .map(|(track, uid)| QueueEntry {
+            uid,
+            track,
+            linked_to_next: false,
+        })
         .collect();
     let s = QueueState {
         entries,
