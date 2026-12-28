@@ -320,7 +320,7 @@ pub fn attach_cache(ui: &crate::MainWindow, cache: Arc<dyn ImageCache>) {
                 let decoded = ImageLoader::decode_sized(cache, url.to_string(), 96).await;
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     let success = decoded.is_ok();
-                    let image = decoded.map(Image::from_rgba8).unwrap_or_default();
+                    let image = decoded.map_or_else(|_| Image::default(), Image::from_rgba8);
                     ui.invoke_thumbnail_ready(url, image, success);
                 });
             });
