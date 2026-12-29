@@ -556,7 +556,16 @@ impl LibraryPort for DemoServices {
             }
             LibraryCommand::Remove { id, key } => {
                 if let Some(rows) = state.tracks.get_mut(&id) {
-                    rows.retain(|r| r.key != key);
+                    let removed = rows.extract_if(.., |r| r.key == key).next();
+                    if let Some(song) = removed.map(|r| SongKey::of(&r.track))
+                        && !rows.iter().any(|r| SongKey::of(&r.track) == song)
+                    {
+                        self.pairs.lock().expect("pairs lock").retain(|p| {
+                            p.playlist_id != id
+                                || (SongKey::new(p.first_source, &p.first_track_id) != song
+                                    && SongKey::new(p.second_source, &p.second_track_id) != song)
+                        });
+                    }
                 }
             }
             LibraryCommand::Move { id, key, position } => {

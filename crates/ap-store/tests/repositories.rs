@@ -125,6 +125,32 @@ async fn playlist_mutations_rollback_all_rows_counters_and_timestamps() {
 }
 
 #[tokio::test]
+async fn replaced_tracks_keep_only_the_links_between_songs_that_are_left() {
+    let env = TestEnv::new();
+    env.db()
+        .await
+        .call(|c| {
+            let p = create_playlist(c, &NewPlaylist::new("p", PlaylistType::Standard))?;
+            let song = |id: &str| ap_model::SongKey::new(SourceType::Plex, id);
+            let link = |first, second| ap_model::SongLink {
+                first: song(first),
+                second: song(second),
+            };
+            let row = |id| NewPlaylistTrack {
+                track: track(id, SourceType::Plex),
+                added_at: 1,
+            };
+            replace_tracks(c, &p.id, &["a", "b", "c"].map(row))?;
+            ap_store::song_links::replace(c, &p.id, &[link("a", "b"), link("b", "c")])?;
+            replace_tracks(c, &p.id, &["b", "a"].map(row))?;
+            assert_eq!(ap_store::song_links::list(c, &p.id)?, [link("a", "b")]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn union_sources_clamp_reorder_remove_and_replace_atomically() {
     let env = TestEnv::new();
     env.db()

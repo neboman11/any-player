@@ -646,6 +646,51 @@ async fn transfer_round_trips_song_pairs() {
 }
 
 #[tokio::test]
+async fn demo_pairs_go_with_the_last_copy_of_their_song() {
+    let directory = tempfile::tempdir().unwrap();
+    let (service, import) = paired_demo(directory.path()).await;
+    let state = TransferRequest {
+        kind: TransferKind::ExportState,
+        path: directory.path().join("after.json"),
+        ..import
+    };
+    let pairs = async || {
+        service.transfer(state.clone()).await.unwrap();
+        let text = tokio::fs::read_to_string(&state.path).await.unwrap();
+        let data = ap_model::wire::decode_and_verify(&text, None).unwrap().data;
+        let links = data.playlist_links.into_iter();
+        links.map(|l| l.first_track_id).collect::<Vec<_>>()
+    };
+    let key = |id: &str| {
+        let library = LibraryPort::subscribe(&service);
+        let rows = library.borrow().tracks["playlist-0"].clone();
+        rows.into_iter().find(|r| r.track.id == id).map(|r| r.key)
+    };
+    let remove = async |key| {
+        let id = "playlist-0".into();
+        let command = LibraryCommand::Remove { id, key };
+        service.library(command).await.unwrap();
+    };
+    let copy = LibraryPort::subscribe(&service).borrow().tracks["playlist-0"]
+        .iter()
+        .find(|r| r.track.id == "demo-3")
+        .unwrap()
+        .track
+        .clone();
+    let id = "playlist-0".into();
+    let track = copy;
+    service
+        .library(LibraryCommand::Add { id, track })
+        .await
+        .unwrap();
+    remove(key("demo-3").unwrap()).await;
+    assert_eq!(pairs().await, ["demo-0", "demo-2"], "a copy is left");
+    remove(key("demo-3").unwrap()).await;
+    assert_eq!(key("demo-3"), None);
+    assert_eq!(pairs().await, ["demo-0"]);
+}
+
+#[tokio::test]
 async fn demo_playback_moves_by_block() {
     let directory = tempfile::tempdir().unwrap();
     let (service, _) = paired_demo(directory.path()).await;

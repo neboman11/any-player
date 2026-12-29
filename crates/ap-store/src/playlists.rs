@@ -6,7 +6,7 @@
 //! `COALESCE(MAX(position) + 1, 0)` and keep `track_count`/`updated_at` in the same
 //! transaction; removes and moves shift positions densely and clamp targets to `0..len-1`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use ap_model::{PlaylistType, SongKey, SourceType, Track};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -568,7 +568,8 @@ pub fn add_tracks(
     })
 }
 
-/// Replaces every entry of a STANDARD playlist (imports/sync) and recomputes `track_count`.
+/// Replaces every entry of a STANDARD playlist (imports/sync), drops the links of songs that are
+/// gone and recomputes `track_count`.
 /// `updated_at` is left alone so an imported timestamp survives.
 pub fn replace_tracks(
     conn: &Connection,
@@ -583,6 +584,14 @@ pub fn replace_tracks(
         )?;
         for (i, t) in tracks.iter().enumerate() {
             insert_track(conn, playlist_id, &t.track, to_i64(i), t.added_at)?;
+        }
+        let songs: HashSet<SongKey> = tracks.iter().map(|t| SongKey::of(&t.track)).collect();
+        for link in song_links::list(conn, playlist_id)? {
+            for song in [link.first, link.second] {
+                if !songs.contains(&song) {
+                    song_links::remove_song(conn, playlist_id, &song)?;
+                }
+            }
         }
         recount(conn, playlist_id)
     })
