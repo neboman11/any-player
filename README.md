@@ -25,6 +25,7 @@ Pairs and longer chains play in order as blocks. Starting at either song starts 
 block from the beginning. Shuffle moves whole blocks, skip moves to the next block,
 previous from a later song returns to the block start, and repeat one repeats the
 block. Add to Queue inserts after the current block; AI DJ breaks do not interrupt it.
+A song added while a DJ break plays comes after the song or block that the DJ announces.
 A pair mixing Spotify with Jellyfin or Plex may have a short gap between players.
 Songs of a server that is not connected are left out while the rest of the pair plays.
 
