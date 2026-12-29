@@ -1421,6 +1421,26 @@ mod tests {
     }
 
     #[test]
+    fn dj_row_stands_before_the_song_the_break_announces() {
+        use ap_model::break_schedule::{BreakSchedule, ScheduleEvent, reduce_with};
+        let tracks = songs(&["A", "B", "C", "D", "X", "E", "F", "Y"]);
+        for current in 0..5 {
+            for interval in 0..3 {
+                let queue = queue(tracks.clone(), &[0, 2, 5], current);
+                let on = ScheduleEvent::Enabled(true);
+                let schedule = reduce_with(&BreakSchedule::default(), on, &queue, || interval);
+                let away = usize::try_from(schedule.songs_away(&queue).unwrap()).unwrap();
+                let (mut next, _, has_rest) = queue_rows(&queue);
+                insert_dj_row(&mut next, dj(away), has_rest);
+                let index = next.iter().position(|r| r.key == "dj").unwrap();
+                let announced = next.get(index + 1).map(|r| r.key.to_string());
+                let target = schedule.target_uid.map(|uid| uid.to_string());
+                assert_eq!(announced, target, "at {current} with interval {interval}");
+            }
+        }
+    }
+
+    #[test]
     fn unpaired_rows_are_unchanged() {
         let today =
             |entry: &ap_model::QueueEntry, index| row(&entry.track, entry.uid.to_string(), index);

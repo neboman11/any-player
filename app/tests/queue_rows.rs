@@ -117,3 +117,20 @@ fn long_block_titles_use_two_lines_inside_the_row() {
         assert!(artist_bottom <= row_top + 64.0);
     }
 }
+
+#[test]
+fn chosen_output_stays_selected_when_the_device_list_arrives_late() {
+    let (ui, actions) = window(vec![]);
+    ui.set_page(3);
+    ui.set_output_device("Headphones".into());
+    let selected = || {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        let mut list = ElementHandle::find_by_accessible_label(&ui, "Output device");
+        list.next().map(|e| e.accessible_value().unwrap())
+    };
+    selected();
+    let devices = ["Speakers", "Headphones"].map(slint::SharedString::from);
+    ui.set_outputs(Rc::new(VecModel::from(devices.to_vec())).into());
+    assert_eq!(selected().unwrap(), "Headphones");
+    assert_eq!(actions.take(), []);
+}

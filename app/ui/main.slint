@@ -462,7 +462,10 @@ export component MainWindow inherits Window {
                                                 alignment: center; spacing: row.block ? 0px : 4px;
                                                 if !row.block: Label { text: row.title; overflow: elide; font-weight: 600; }
                                                 // Two lines and the artist fit the row only without spacing.
-                                                if row.block: Label { text: row.title; wrap: word-wrap; max-lines: 2; overflow: elide; font-weight: 600; }
+                                                // Not elided: with a second font in the title, for example for the arrow, Slint then
+                                                // hides a line that is a little too high, or puts dots between the words. Without the
+                                                // minimum width a long word would widen the row.
+                                                if row.block: Label { text: row.title; wrap: word-wrap; max-lines: 2; overflow: clip; min-width: 0px; font-weight: 600; }
                                                 Label { text: row.quality == "" ? row.artist : row.artist + " · " + row.quality; overflow: elide; color: Theme.muted; font-size: 11px; }
                                             }
                                             Label { text: row.duration; color: Theme.muted; font-size: 11px; vertical-alignment: center; width: 32px; }
@@ -602,7 +605,9 @@ export component MainWindow inherits Window {
                                 }}
                                 GroupBox {title:"Playback";VerticalBox {
                                     CheckBox {text:"Normalize Audio Across Providers";checked:root.normalize;toggled=>{root.action("normalize","",self.checked?1:0);}}
-                                    ComboBox {model:root.outputs;current-value:root.output-device;accessible-label:"Output device";selected(value)=>{root.action("output",value,0);}}
+                                    // Created with the list: a list that arrives later would select its first device.
+                                    if root.outputs.length == 0: Label {text:"No output devices found yet";color:Theme.muted;vertical-alignment:center;}
+                                    if root.outputs.length > 0: ComboBox {model:root.outputs;current-value:root.output-device;accessible-label:"Output device";selected(value)=>{root.action("output",value,0);}}
                                 }}
                                 GroupBox {title:"Transfer";VerticalBox {
                                     CheckBox {text:"PRIVATE (include encrypted secrets)";checked <=> root.transfer-private;}
