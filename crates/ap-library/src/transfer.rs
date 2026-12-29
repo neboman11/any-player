@@ -18,7 +18,7 @@ use ap_model::{
         strip_server_credentials,
     },
     ids::name_uuid_from_bytes,
-    song_links,
+    signatures, song_links,
     text::cmp_utf16,
     wire::{
         AnyPlayerStateData, AnyPlayerStateEnvelope, CONFIG_EXPORT_VERSION, ConfigCustomPlaylist,
@@ -735,6 +735,13 @@ fn sql_iso(seconds: i64) -> ap_store::Result<String> {
 }
 
 fn snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStateData> {
+    let mut data = stored_snapshot(c, persist_ids)?;
+    strip_addresses(&mut data);
+    Ok(data)
+}
+
+/// With addresses as stored, which can hold credentials.
+fn stored_snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStateData> {
     let mut data = AnyPlayerStateData::default();
     let mut track_ids = c
         .prepare("SELECT wire_id FROM playlist_tracks WHERE wire_id IS NOT NULL")?
@@ -876,7 +883,6 @@ fn snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStat
     {
         data.column_preferences = serde_json::from_str(&raw)?;
     }
-    strip_addresses(&mut data);
     Ok(data)
 }
 
@@ -1155,6 +1161,14 @@ pub fn export_playlists_json_conn(c: &Connection) -> Result<JsonElement> {
     let mut data = in_tx(c, |c| snapshot(c, true))?;
     share_addresses(&mut data);
     exact_json(&config_entries(data)?)
+}
+
+/// The signature of the playlists as older versions exported them, with addresses as stored. Only
+/// for comparing with a signature that such a version recorded: what is signed can hold credentials
+/// and stays in here.
+pub fn old_playlists_signature_conn(c: &Connection) -> Result<String> {
+    let entries = config_entries(stored_snapshot(c, false)?)?;
+    Ok(signatures::playlists(Some(&exact_json(&entries)?)))
 }
 
 /// Provider URLs live in the application's keyring, not SQLite. Snapshot connections before

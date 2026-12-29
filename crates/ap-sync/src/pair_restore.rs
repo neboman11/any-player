@@ -3,7 +3,9 @@
 //! merge would never fetch them and the next upload would erase them.
 use ap_library::{
     LibraryError,
-    transfer::{export_playlists_json_conn, import_missing_pairs_conn},
+    transfer::{
+        export_playlists_json_conn, import_missing_pairs_conn, old_playlists_signature_conn,
+    },
 };
 use ap_model::{json::JsonElement, signatures};
 use ap_store::{
@@ -26,23 +28,22 @@ pub(crate) fn restore_pairs(
             return Ok(vec![]);
         }
         let library_error = |error: LibraryError| StoreError::Invalid(error.to_string());
+        // In the format of the base.
+        let old = sync_state::playlists_base_is_old(conn, target)?;
         let local_signature = || {
-            export_playlists_json_conn(conn)
-                .map(|local| signatures::playlists(Some(&local)))
-                .map_err(library_error)
+            if old {
+                old_playlists_signature_conn(conn)
+            } else {
+                export_playlists_json_conn(conn).map(|local| signatures::playlists(Some(&local)))
+            }
+            .map_err(library_error)
         };
         let before = local_signature()?;
         let warnings = import_missing_pairs_conn(conn, playlists).map_err(library_error)?;
         if let Some(base) = sync_state::base(conn, SyncDomain::Playlists, target)?
             && base.local == before
         {
-            sync_state::set_base(
-                conn,
-                SyncDomain::Playlists,
-                target,
-                &base.remote,
-                &local_signature()?,
-            )?;
+            sync_state::set_playlists_base_local(conn, target, &local_signature()?)?;
         }
         sync_state::mark_pairs_restored(conn, target)?;
         Ok(warnings)

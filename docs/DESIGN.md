@@ -748,6 +748,9 @@ seek when |Δ| > 2500 ms → play/pause.
 - Base target = `normalized_url + "#" + sha256_hex(normalized_token)`.
 - Store: `sync_base(domain)` keeps one agreed `(target, remote_sig, local_sig)` per domain (Android keeps one per
   domain too), plus `sync_version(target)` and `sync_pairs_restored(target)` (§5, Paired songs).
+- The playlists base is about addresses as they are sent (§9.5). Its stored `remote_sig` then begins with `2:`. Without
+  that an older version recorded it, about addresses with their credentials. Each side is then compared in the old form
+  too, and if neither matches and the forms differ, the user is asked (`playlist_merge`).
 - All four signature functions must reproduce `fixtures/sync_signatures.json` (§13.2) byte-for-byte. Android's float
   and string encodings are the reference.
 

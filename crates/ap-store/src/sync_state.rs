@@ -43,6 +43,10 @@ pub struct SyncSignatures {
     pub local: String,
 }
 
+/// Begins the stored `remote_sig` of playlists whose signatures are about addresses as they may
+/// leave this device. Older versions signed them as stored and as received, and recorded no format.
+const SHAREABLE: &str = "2:";
+
 /// The base of `domain` if it was recorded for `target`.
 pub fn base(conn: &Connection, domain: SyncDomain, target: &str) -> Result<Option<SyncSignatures>> {
     Ok(conn
@@ -50,8 +54,12 @@ pub fn base(conn: &Connection, domain: SyncDomain, target: &str) -> Result<Optio
             "SELECT remote_sig, local_sig FROM sync_base WHERE domain = ?1 AND target = ?2",
         )?
         .query_row(params![domain.as_str(), target], |r| {
+            let mut remote: String = r.get(0)?;
+            if remote.starts_with(SHAREABLE) {
+                remote.drain(..SHAREABLE.len());
+            }
             Ok(SyncSignatures {
-                remote: r.get(0)?,
+                remote,
                 local: r.get(1)?,
             })
         })
@@ -87,12 +95,34 @@ pub fn set_playlists_base(
         conn,
         SyncDomain::Playlists,
         target,
-        &base.remote,
+        &format!("{SHAREABLE}{}", base.remote),
         &base.local,
     )?;
     conn.prepare_cached("UPDATE sync_base SET had_pairs = ?1 WHERE domain = ?2")?
         .execute(params![had_pairs, SyncDomain::Playlists.as_str()])?;
     Ok(())
+}
+
+/// Replaces what this device had in the base of the playlists. The rest of the base stays, also its
+/// format, which `local` must have.
+pub fn set_playlists_base_local(conn: &Connection, target: &str, local: &str) -> Result<()> {
+    conn.prepare_cached("UPDATE sync_base SET local_sig = ?1 WHERE domain = ?2 AND target = ?3")?
+        .execute(params![local, SyncDomain::Playlists.as_str(), target])?;
+    Ok(())
+}
+
+/// Whether an older version recorded the base of the playlists, whose signatures can be about
+/// addresses with credentials.
+pub fn playlists_base_is_old(conn: &Connection, target: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sync_base
+             WHERE domain = ?1 AND target = ?2 AND substr(remote_sig, 1, length(?3)) != ?3)",
+        )?
+        .query_row(
+            params![SyncDomain::Playlists.as_str(), target, SHAREABLE],
+            |r| r.get(0),
+        )?)
 }
 
 /// Whether the playlists agreed with `target` had song pairs.

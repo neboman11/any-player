@@ -146,6 +146,17 @@ fn playlist_id(entry: &IndexMap<String, JsonElement>) -> Option<&JsonElement> {
 /// sorted. A missing or non-array namespace is the empty list.
 #[must_use]
 pub fn playlists(playlists: Option<&JsonElement>) -> String {
+    sign_playlists(playlists, true)
+}
+
+/// [`playlists`] as versions computed it that did not know song pairs: `pairs` are signed as they
+/// were received.
+#[must_use]
+pub fn playlists_with_unknown_pairs(playlists: Option<&JsonElement>) -> String {
+    sign_playlists(playlists, false)
+}
+
+fn sign_playlists(playlists: Option<&JsonElement>, pairs_known: bool) -> String {
     let mut entries: Vec<&IndexMap<String, JsonElement>> = playlists
         .and_then(JsonElement::as_array)
         .unwrap_or_default()
@@ -161,10 +172,12 @@ pub fn playlists(playlists: Option<&JsonElement>) -> String {
             let sources = rows(entry.get("union_sources"));
             e.insert("tracks".to_owned(), tracks);
             e.insert("union_sources".to_owned(), sources);
-            // The entry's own position does not matter: `canonical` sorts the keys.
-            e.shift_remove("pairs");
-            if let Some(pairs) = pairs(entry.get("pairs")) {
-                e.insert("pairs".to_owned(), pairs);
+            if pairs_known {
+                // The entry's own position does not matter: `canonical` sorts the keys.
+                e.shift_remove("pairs");
+                if let Some(pairs) = pairs(entry.get("pairs")) {
+                    e.insert("pairs".to_owned(), pairs);
+                }
             }
             JsonElement::Object(e)
         })

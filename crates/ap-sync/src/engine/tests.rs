@@ -3556,3 +3556,566 @@ async fn no_request_contains_a_password_in_an_unusual_spelling() {
         assert!(sent.contains("//home"), "{namespace}: {sent}");
     }
 }
+
+/// An agreement as an older version left it. The signatures were recorded by running the import of
+/// that version with [`old_playlists`].
+#[derive(Clone, Copy, Debug)]
+struct OldVersion {
+    commit: &'static str,
+    paired: bool,
+    /// Whether it knew song pairs: it kept and restored them.
+    pairs_known: bool,
+    remote: &'static str,
+    local: &'static str,
+}
+const OLD_VERSIONS: [OldVersion; 4] = [
+    OldVersion {
+        commit: "bc5ec48",
+        paired: false,
+        pairs_known: false,
+        remote: "38a626c0d422a845cb05bb32789c6e1e6a7e7501333e974a3ada03ec16d33d30",
+        local: "1e319646adc85fca0c17d7db1375f230a3d5b10a64f67d42641d22448ccbb9a3",
+    },
+    OldVersion {
+        commit: "bc5ec48",
+        paired: true,
+        pairs_known: false,
+        remote: "c67c671fa78b4da81df34fb9f0fff786435b84307acf6115d323fcf12b20b267",
+        local: "1e319646adc85fca0c17d7db1375f230a3d5b10a64f67d42641d22448ccbb9a3",
+    },
+    OldVersion {
+        commit: "3feda31",
+        paired: false,
+        pairs_known: true,
+        remote: "38a626c0d422a845cb05bb32789c6e1e6a7e7501333e974a3ada03ec16d33d30",
+        local: "1e319646adc85fca0c17d7db1375f230a3d5b10a64f67d42641d22448ccbb9a3",
+    },
+    OldVersion {
+        commit: "3feda31",
+        paired: true,
+        pairs_known: true,
+        remote: "8d264630f1674bcac6300b141523cfa30765ff2fecd3c0883c796346b946d0fe",
+        local: "291affe49ac2d873d44d8afad3ac44dbd8c955ccfae283c76184913421c23648",
+    },
+];
+/// What reads the server first after the upgrade.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum First {
+    Start,
+    Reconnect,
+    Notice,
+    Upload,
+    /// Playlist sync was off at the start and is turned on now.
+    TurnedOn,
+}
+const FIRSTS: [First; 5] = [
+    First::Start,
+    First::Reconnect,
+    First::Notice,
+    First::Upload,
+    First::TurnedOn,
+];
+/// In the order in which the phone sent them, which is not the one of an export.
+const SENT_PAIRS: [(&str, &str); 2] = [("b", "c"), ("a", "b")];
+
+/// Playlist `p` as it is on the server, with addresses as older versions sent them.
+fn old_playlists(name: &str, paired: bool) -> JsonElement {
+    let plain = playlists_payload(name, if paired { &SENT_PAIRS } else { &[] }).to_string();
+    let mut parts = plain.split(r#""artist":"Artist""#);
+    let mut text = parts.next().unwrap().replace(
+        &format!(r#""name":"{name}""#),
+        &format!(r#""name":"{name}","image_url":"{}""#, old_address("p")),
+    );
+    for (id, rest) in ["a", "b", "c"].into_iter().zip(parts) {
+        text += r#""artist":"Artist","image_url":""#;
+        text += &old_address(id);
+        text += "\"";
+        text += rest;
+    }
+    json(&text)
+}
+fn old_address(id: &str) -> String {
+    format!("http://home/Items/{id}/Images/Primary?tag=1&api_key={TOKEN}")
+}
+/// As a version sends them that keeps credentials to itself.
+fn without_tokens(playlists: &JsonElement) -> JsonElement {
+    json(
+        &playlists
+            .to_string()
+            .replace(&format!("&api_key={TOKEN}"), ""),
+    )
+}
+
+impl Rig {
+    /// This version, started for the first time on the data of `old`.
+    async fn upgraded(old: OldVersion, addresses: bool) -> Self {
+        let mut rig = Self::playlists().await;
+        let agreed = if addresses {
+            old_playlists("Base", old.paired)
+        } else {
+            playlists_payload("Base", if old.paired { &SENT_PAIRS } else { &[] })
+        };
+        rig.server
+            .0
+            .conditional_playlists
+            .store(true, Ordering::SeqCst);
+        rig.snapshot(playlists_snapshot(1, agreed.clone()));
+        rig.sql_import(agreed.clone()).await;
+        if addresses {
+            rig.sql(
+                "UPDATE custom_playlists SET image_url =
+                     'http://home/Items/' || id || '/Images/Primary?tag=1&api_key=FAKE-TOKEN';
+                 UPDATE playlist_tracks SET image_url =
+                     'http://home/Items/' || track_id || '/Images/Primary?tag=1&api_key=FAKE-TOKEN';",
+            )
+            .await;
+        }
+        let has_links = old.paired && old.pairs_known;
+        if !has_links {
+            rig.set_pairs(&[]).await;
+        }
+        let local = signatures::playlists(Some(&rig.local_playlists().await));
+        let base = if addresses {
+            SyncSignatures {
+                remote: old.remote.into(),
+                local: old.local.into(),
+            }
+        } else {
+            SyncSignatures {
+                remote: signatures::playlists(Some(&agreed)),
+                local,
+            }
+        };
+        let key = rig.target.key();
+        rig.actor
+            .deps
+            .db
+            .call(move |c| {
+                sync_state::set_base(c, SyncDomain::Playlists, &key, &base.remote, &base.local)?;
+                c.execute("UPDATE sync_base SET had_pairs = ?1", [has_links])?;
+                sync_state::record_version(c, &key, 1)?;
+                if old.pairs_known {
+                    sync_state::mark_pairs_restored(c, &key)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        rig.restart();
+        rig
+    }
+    async fn turn_playlists(&mut self, on: bool) {
+        let settings = self.actor.deps.settings.clone();
+        settings
+            .update(|s| s.sync.domains.playlists = on)
+            .await
+            .unwrap();
+        self.actor.command(Command::Domains).await.unwrap();
+    }
+    /// Starts the app; the phone and the user change `remote` and the local name meanwhile.
+    async fn first(&mut self, first: First, remote: &JsonElement, edit: Option<&str>) {
+        if first == First::TurnedOn {
+            self.turn_playlists(false).await;
+            self.start().await;
+            self.actor.socket_due = None;
+        } else {
+            self.actor.set_confirmed(Some(self.target.clone()));
+        }
+        let version = field(remote, "version").as_long_lenient().unwrap();
+        self.snapshot(remote);
+        if let Some(name) = edit {
+            self.rename(name).await;
+        }
+        match first {
+            First::Start => {
+                self.start().await;
+                self.actor.socket_due = None;
+            }
+            First::Reconnect => self.merge(remote).await,
+            First::Notice => self.receive_playlists(version).await,
+            First::Upload => self.upload_playlists().await,
+            First::TurnedOn => {
+                self.receive_playlists(version).await;
+                self.turn_playlists(true).await;
+                assert!(self.actor.domains[0].due.is_some());
+                self.upload_playlists().await;
+            }
+        }
+    }
+    /// Whatever else reads the server, again and after a restart.
+    async fn go_on(&mut self) {
+        for _ in 0..2 {
+            let version = field(&json(&self.server.0.snapshot.lock().unwrap()), "version")
+                .as_long_lenient()
+                .unwrap();
+            self.upload_playlists().await;
+            self.receive_playlists(version + 1).await;
+            self.upload_playlists().await;
+            self.restart();
+            self.start().await;
+            self.actor.socket_due = None;
+        }
+    }
+    async fn agreement(&self) -> (String, bool) {
+        let read = |c: &mut ap_store::rusqlite::Connection| {
+            Ok(c.query_row(
+                "SELECT remote_sig, had_pairs FROM sync_base WHERE domain = 'playlists'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        };
+        self.actor.deps.db.call(read).await.unwrap()
+    }
+    /// Both sides agree in the present format, and no address with a login has left this device.
+    async fn assert_agreed(&self, paired: bool, case: &str) {
+        let (signature, had_pairs) = self.agreement().await;
+        assert!(signature.starts_with("2:"), "{case}: {signature}");
+        assert_eq!(had_pairs, paired, "{case}");
+        let local = signatures::playlists(Some(&self.local_playlists().await));
+        assert_eq!(self.playlists_base().await.local, local, "{case}");
+        assert!(self.pairs_restored().await, "{case}");
+        self.assert_no_token(case);
+    }
+    fn assert_no_token(&self, case: &str) {
+        let requests = self.server.0.requests.lock().unwrap();
+        assert!(!requests.iter().any(|r| r.2.contains(TOKEN)), "{case}");
+    }
+    async fn local(&self) -> (String, JsonElement) {
+        name_and_pairs(&self.local_playlists().await)
+    }
+}
+fn named(name: &str, paired: bool) -> (String, JsonElement) {
+    let pairs = if paired {
+        pairs_json(&[("a", "b"), ("b", "c")])
+    } else {
+        JsonElement::Null
+    };
+    (name.to_owned(), pairs)
+}
+
+#[tokio::test]
+async fn after_an_upgrade_an_edit_on_the_phone_arrives() {
+    for old in OLD_VERSIONS {
+        for first in FIRSTS {
+            for (addresses, clean) in [(true, false), (true, true), (false, false)] {
+                let case = format!("{old:?} {first:?} {addresses} {clean}");
+                let mut rig = Rig::upgraded(old, addresses).await;
+                let mut phone = if addresses {
+                    old_playlists("Phone", old.paired)
+                } else {
+                    playlists_payload("Phone", if old.paired { &SENT_PAIRS } else { &[] })
+                };
+                if clean {
+                    phone = without_tokens(&phone);
+                }
+                let phone = playlists_snapshot(2, phone);
+                rig.first(first, &phone, None).await;
+                if !addresses && matches!(first, First::Upload | First::TurnedOn) {
+                    // Nothing to upload, so the server is not read before the next occasion.
+                    assert_eq!(rig.pushed_playlists(), [], "{case}");
+                    rig.merge(&phone).await;
+                }
+                assert_eq!(rig.pushed_playlists(), [], "{case}");
+                assert!(!rig.asked(), "{case}");
+                assert_eq!(rig.local().await, named("Phone", old.paired), "{case}");
+                rig.assert_agreed(old.paired, &case).await;
+                rig.go_on().await;
+                assert_eq!(rig.pushed_playlists(), [], "{case}");
+                assert!(!rig.asked(), "{case}");
+                assert_eq!(rig.local().await, named("Phone", old.paired), "{case}");
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn after_an_upgrade_an_edit_on_this_device_is_uploaded() {
+    for old in OLD_VERSIONS {
+        for first in FIRSTS {
+            for addresses in [true, false] {
+                let case = format!("{old:?} {first:?} {addresses}");
+                let mut rig = Rig::upgraded(old, addresses).await;
+                let server = json(&rig.server.0.snapshot.lock().unwrap());
+                rig.first(first, &server, Some("Desktop")).await;
+                let desktop = [named("Desktop", old.paired)];
+                assert_eq!(rig.pushed_playlists(), desktop, "{case}");
+                assert!(!rig.asked(), "{case}");
+                rig.assert_agreed(old.paired, &case).await;
+                rig.go_on().await;
+                assert_eq!(rig.pushed_playlists(), desktop, "{case}");
+                assert_eq!(rig.local().await, desktop[0], "{case}");
+                assert!(!rig.asked(), "{case}");
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn after_an_upgrade_edits_on_both_sides_ask_once() {
+    for old in OLD_VERSIONS {
+        for first in FIRSTS {
+            let case = format!("{old:?} {first:?}");
+            let phone = playlists_snapshot(2, old_playlists("Phone", old.paired));
+            for keep_local in [true, false] {
+                let mut rig = Rig::upgraded(old, true).await;
+                rig.first(first, &phone, Some("Desktop")).await;
+                assert!(rig.asked(), "{case}");
+                let question = rig.question();
+                rig.upload_playlists().await;
+                rig.receive_playlists(3).await;
+                assert_eq!(rig.question(), question, "{case}");
+                assert_eq!(rig.pushed_playlists(), [], "{case}");
+                assert_eq!(rig.local().await, named("Desktop", old.paired), "{case}");
+                rig.answer(keep_local).await;
+                let kept = named(if keep_local { "Desktop" } else { "Phone" }, old.paired);
+                let pushed = &[kept.clone()][..usize::from(keep_local)];
+                assert_eq!(rig.pushed_playlists(), pushed, "{case}");
+                rig.assert_agreed(old.paired, &case).await;
+                rig.go_on().await;
+                assert!(!rig.asked(), "{case}");
+                assert_eq!(rig.pushed_playlists(), pushed, "{case}");
+                assert_eq!(rig.local().await, kept, "{case}");
+            }
+            // Cancel, then restarts with every way to read the server first.
+            let mut rig = Rig::upgraded(old, true).await;
+            rig.first(first, &phone, Some("Desktop")).await;
+            rig.dismiss().await;
+            for again in FIRSTS {
+                rig.restart();
+                rig.first(again, &phone, None).await;
+                rig.upload_playlists().await;
+                assert!(!rig.asked(), "{case} {again:?}");
+                assert_eq!(rig.pushed_playlists(), [], "{case} {again:?}");
+                assert_eq!(rig.local().await, named("Desktop", old.paired), "{case}");
+            }
+            // Without an answer the next start asks, and a further edit does not upload either.
+            let mut rig = Rig::upgraded(old, true).await;
+            rig.first(first, &phone, Some("Desktop")).await;
+            for again in FIRSTS {
+                rig.restart();
+                rig.first(again, &phone, Some("Desktop again")).await;
+                assert!(rig.asked(), "{case} {again:?}");
+                assert_eq!(rig.pushed_playlists(), [], "{case} {again:?}");
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn after_an_upgrade_without_edits_nothing_happens() {
+    for old in OLD_VERSIONS {
+        for first in FIRSTS {
+            // The phone can have sent the same playlists again, without logins.
+            for clean in [false, true] {
+                let case = format!("{old:?} {first:?} {clean}");
+                let mut rig = Rig::upgraded(old, true).await;
+                let mut server = json(&rig.server.0.snapshot.lock().unwrap());
+                if clean {
+                    server = playlists_snapshot(2, without_tokens(field(&server, "playlists")));
+                }
+                rig.first(first, &server, None).await;
+                assert!(!rig.asked(), "{case}");
+                rig.assert_agreed(old.paired, &case).await;
+                let agreed = rig.agreement().await;
+                rig.go_on().await;
+                assert!(!rig.asked(), "{case}");
+                assert_eq!(rig.pushed_playlists(), [], "{case}");
+                assert_eq!(rig.local().await, named("Base", old.paired), "{case}");
+                assert_eq!(rig.agreement().await, agreed, "{case}");
+                // Nothing is dirty any more, so the server is not even read.
+                let requests = rig.paths().len();
+                rig.upload_playlists().await;
+                assert_eq!(rig.paths().len(), requests, "{case}");
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn after_an_upgrade_a_new_picture_is_still_noticed() {
+    for old in OLD_VERSIONS {
+        for first in FIRSTS {
+            let case = format!("{old:?} {first:?}");
+            let mut rig = Rig::upgraded(old, true).await;
+            let server = json(&rig.server.0.snapshot.lock().unwrap());
+            rig.first(first, &server, None).await;
+            // One made on the phone.
+            let phone = old_playlists("Base", old.paired).to_string();
+            let phone = phone.replace("/p/Images/Primary?tag=1", "/p/Images/Primary?tag=2");
+            rig.snapshot(playlists_snapshot(2, json(&phone)));
+            rig.receive_playlists(2).await;
+            assert!(!rig.asked(), "{case}");
+            assert_eq!(rig.pushed_playlists(), [], "{case}");
+            let local = rig.local_playlists().await.to_string();
+            assert!(local.contains("/p/Images/Primary?tag=2"), "{case}: {local}");
+            // One made here.
+            rig.sql(
+                "UPDATE custom_playlists SET image_url =
+                     'http://home/Items/p/Images/Primary?tag=3&api_key=FAKE-TOKEN'",
+            )
+            .await;
+            rig.upload_playlists().await;
+            let sent = rig.pushes("playlists").pop().expect("an upload");
+            assert!(
+                sent.to_string().contains("/p/Images/Primary?tag=3"),
+                "{case}"
+            );
+            assert!(!rig.asked(), "{case}");
+            rig.assert_agreed(old.paired, &case).await;
+        }
+    }
+}
+/// Without addresses that were signed differently the first occasion decides as it always did.
+#[tokio::test]
+async fn after_an_upgrade_playlists_without_logins_behave_as_before() {
+    for old in OLD_VERSIONS {
+        for first in FIRSTS {
+            let case = format!("{old:?} {first:?}");
+            let mut rig = Rig::upgraded(old, false).await;
+            let pairs: &[_] = if old.paired { &SENT_PAIRS } else { &[] };
+            let phone = playlists_snapshot(2, playlists_payload("Phone", pairs));
+            rig.first(first, &phone, Some("Desktop")).await;
+            let asks = old.paired || matches!(first, First::Start | First::Reconnect);
+            assert_eq!(rig.asked(), asks, "{case}");
+            let pushed = &[named("Desktop", false)][..usize::from(!asks)];
+            assert_eq!(rig.pushed_playlists(), pushed, "{case}");
+        }
+    }
+}
+/// The first upload after the upgrade fails, or its reply is lost, or the phone is faster.
+#[tokio::test]
+async fn after_an_upgrade_a_failed_upload_is_decided_again() {
+    for old in OLD_VERSIONS {
+        for first in FIRSTS {
+            let case = format!("{old:?} {first:?}");
+            let base = playlists_snapshot(1, old_playlists("Base", old.paired));
+            let desktop = named("Desktop", old.paired);
+
+            let mut rig = Rig::upgraded(old, true).await;
+            rig.server.0.failed_push.store(true, Ordering::SeqCst);
+            rig.first(first, &base, Some("Desktop")).await;
+            rig.server.0.failed_push.store(false, Ordering::SeqCst);
+            rig.restart();
+            rig.first(first, &base, None).await;
+            assert!(!rig.asked(), "{case}");
+            assert_eq!(rig.pushed_playlists().len(), 2, "{case}");
+            assert_eq!(rig.local().await, desktop, "{case}");
+            rig.assert_agreed(old.paired, &case).await;
+
+            let mut rig = Rig::upgraded(old, true).await;
+            rig.server.0.lost_reply.store(true, Ordering::SeqCst);
+            rig.first(first, &base, Some("Desktop")).await;
+            rig.go_on().await;
+            assert!(!rig.asked(), "{case}");
+            assert_eq!(rig.pushed_playlists().len(), 1, "{case}");
+            assert_eq!(rig.local().await, desktop, "{case}");
+            rig.assert_agreed(old.paired, &case).await;
+
+            let mut rig = Rig::upgraded(old, true).await;
+            let phone = playlists_snapshot(2, old_playlists("Phone", old.paired));
+            *rig.server.0.playlist_put_race.lock().unwrap() = Some(phone.clone());
+            rig.first(first, &base, Some("Desktop")).await;
+            assert_eq!(rig.pushed_playlists().len(), 1, "{case}");
+            assert!(!rig.asked(), "{case}");
+            rig.upload_playlists().await;
+            assert!(rig.asked(), "{case}");
+            assert_eq!(rig.pushed_playlists().len(), 1, "{case}");
+            let server = json(&rig.server.0.snapshot.lock().unwrap());
+            assert_eq!(server, phone, "{case}");
+        }
+    }
+}
+/// The restore of pairs and the new agreement belong together.
+#[tokio::test]
+async fn after_an_upgrade_a_failed_check_leaves_the_old_agreement() {
+    for old in OLD_VERSIONS {
+        let mut rig = Rig::upgraded(old, true).await;
+        rig.actor.set_confirmed(Some(rig.target.clone()));
+        rig.sql(
+            "CREATE TRIGGER fail BEFORE UPDATE ON sync_base
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .await;
+        let before = (rig.playlists_base().await, rig.agreement().await);
+        let phone = playlists_snapshot(2, old_playlists("Phone", old.paired));
+        rig.snapshot(&phone);
+        rig.upload_playlists().await;
+        assert_eq!(rig.pushed_playlists(), []);
+        let after = (rig.playlists_base().await, rig.agreement().await);
+        assert_eq!(after, before);
+        assert_eq!(rig.pairs_restored().await, old.pairs_known);
+        rig.sql("DROP TRIGGER fail;").await;
+        rig.upload_playlists().await;
+        assert_eq!(rig.local().await, named("Phone", old.paired));
+        assert_eq!(rig.pushed_playlists(), []);
+        rig.assert_agreed(old.paired, old.commit).await;
+    }
+}
+/// The older version had uploaded its playlists last, so both signatures are about its export.
+#[tokio::test]
+async fn after_an_upgrade_an_uploaded_agreement_is_understood_too() {
+    for old in OLD_VERSIONS {
+        for first in FIRSTS {
+            for (phone_edits, desktop_edits) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let case = format!("{old:?} {first:?} {phone_edits} {desktop_edits}");
+                let paired = old.paired && old.pairs_known;
+                let exported = |name| {
+                    let playlists = old_playlists(name, paired).to_string();
+                    json(&playlists.replace(r#","is_distinct":false"#, ""))
+                };
+                let old = OldVersion {
+                    remote: old.local,
+                    ..old
+                };
+                assert_eq!(signatures::playlists(Some(&exported("Base"))), old.local);
+                let mut rig = Rig::upgraded(old, true).await;
+                let server = if phone_edits {
+                    playlists_snapshot(2, exported("Phone"))
+                } else {
+                    playlists_snapshot(1, exported("Base"))
+                };
+                rig.first(first, &server, desktop_edits.then_some("Desktop"))
+                    .await;
+                assert_eq!(rig.asked(), phone_edits && desktop_edits, "{case}");
+                let uploads = usize::from(desktop_edits && !phone_edits);
+                let desktop = [named("Desktop", paired)];
+                assert_eq!(rig.pushed_playlists(), desktop[..uploads], "{case}");
+                rig.go_on().await;
+                assert_eq!(rig.pushed_playlists(), desktop[..uploads], "{case}");
+                let name = match (phone_edits, desktop_edits) {
+                    (_, true) => "Desktop",
+                    (true, false) => "Phone",
+                    (false, false) => "Base",
+                };
+                assert_eq!(rig.local().await, named(name, paired), "{case}");
+                if !(phone_edits && desktop_edits) {
+                    rig.assert_agreed(paired, &case).await;
+                }
+            }
+        }
+    }
+}
+/// An edit here can remove the only address that was signed differently.
+#[tokio::test]
+async fn after_an_upgrade_a_removed_picture_does_not_hide_the_old_agreement() {
+    for first in FIRSTS {
+        for phone_edits in [false, true] {
+            let case = format!("{first:?} {phone_edits}");
+            let mut rig = Rig::upgraded(OLD_VERSIONS[0], true).await;
+            rig.sql(
+                "UPDATE custom_playlists SET image_url = NULL;
+                 UPDATE playlist_tracks SET image_url = NULL;",
+            )
+            .await;
+            let name = if phone_edits { "Phone" } else { "Base" };
+            let version = if phone_edits { 2 } else { 1 };
+            let server = playlists_snapshot(version, old_playlists(name, false));
+            rig.first(first, &server, None).await;
+            assert_eq!(rig.asked(), phone_edits, "{case}");
+            let uploads = usize::from(!phone_edits);
+            assert_eq!(
+                rig.pushed_playlists(),
+                [named("Base", false)][..uploads],
+                "{case}"
+            );
+        }
+    }
+}

@@ -19,13 +19,21 @@
 //! | Only one side changed | [`Step::Upload`] or [`Step::Apply`] |
 //! | Both changed | [`Step::Ask`]; without pairs on either side and in the base, and without an open question, a notice or a first upload gives [`Step::Upload`] |
 //!
+//! A base of an older version is about addresses with their credentials. Each side that still has the
+//! signature which that version computed has not changed. If neither has, and the addresses of either
+//! side are signed differently now, "both changed" always asks. Every step that settles the playlists
+//! records the base in the present format; until then the old one stays.
+//!
 //! Connecting asks about all data of an account at once, except where [`agree_if_same`] finds
 //! [`Step::Agreed`].
 //!
 //! An answer stays stored until its step has succeeded, so an upload that failed, or whose reply
 //! was lost, is decided the same way next time, also after a restart.
 use crate::{field, pair_restore::restore_pairs};
-use ap_library::{LibraryError, transfer::export_playlists_json_conn};
+use ap_library::{
+    LibraryError,
+    transfer::{export_playlists_json_conn, old_playlists_signature_conn},
+};
 use ap_model::{
     SourceType,
     credentials::{share_in_place, strip_in_place},
@@ -57,9 +65,9 @@ pub(crate) struct Remote {
     pub playlists: JsonElement,
     /// With addresses as this device would send them.
     pub signature: String,
-    /// The signatures with addresses as received and as in `playlists`, which older versions
-    /// recorded.
-    older: [String; 2],
+    /// The signatures that older versions recorded: with addresses as received, the same with pairs
+    /// as received, and with addresses as in `playlists`.
+    older: [String; 3],
     /// The signature as this device would write the same playlists, without fields that only repeat
     /// a default. For telling whether both sides are the same.
     rewritten: String,
@@ -76,6 +84,7 @@ impl Remote {
             JsonElement::Array(vec![])
         };
         let received = signatures::playlists(Some(&playlists));
+        let unknown_pairs = signatures::playlists_with_unknown_pairs(Some(&playlists));
         change_addresses(&mut playlists, true, &|url, _| strip_in_place(url));
         let stripped = signatures::playlists(Some(&playlists));
         let mut shared = playlists.clone();
@@ -89,8 +98,12 @@ impl Remote {
             as_local: rewritten,
             signature,
             playlists,
-            older: [received, stripped],
+            older: [received, unknown_pairs, stripped],
         }
+    }
+    /// Whether older versions signed the addresses of these playlists as this one does.
+    fn signed_alike(&self) -> bool {
+        self.older[0] == self.signature
     }
     fn is_empty(&self) -> bool {
         self.playlists.as_array().is_some_and(<[_]>::is_empty)
@@ -296,7 +309,7 @@ pub(crate) fn decide(
                 Some(PlaylistAnswer::UseServer) => Step::Apply,
                 Some(PlaylistAnswer::Dismissed) => Step::Paused,
                 None => {
-                    let base = known_base(conn, target, remote)?;
+                    let (base, comparable) = known_base(conn, target, remote, &compared.local)?;
                     if base.is_none()
                         && let Some(remote) = &remote.as_local
                         && apart_from_artwork(remote) == apart_from_artwork(&local)
@@ -319,7 +332,7 @@ pub(crate) fn decide(
                         &compared.local,
                         &compared.remote,
                         base.as_ref(),
-                        occasion.recent && !paired && !asking,
+                        occasion.recent && comparable && !paired && !asking,
                     )
                 }
             }
@@ -334,23 +347,30 @@ pub(crate) fn decide(
     })
 }
 
-/// The base, moved to addresses without credentials if it was recorded with them.
+/// The base, with the present signature of each side that has not changed since an older version
+/// recorded it. False when a difference from it can be one of the format alone.
 fn known_base(
     conn: &Connection,
     target: &str,
     remote: &Remote,
-) -> ap_store::Result<Option<SyncSignatures>> {
-    let base = sync_state::base(conn, SyncDomain::Playlists, target)?;
-    Ok(base.map(|base| {
-        if remote.older.contains(&base.remote) {
-            SyncSignatures {
-                remote: remote.signature.clone(),
-                ..base
-            }
-        } else {
-            base
+    local: &str,
+) -> ap_store::Result<(Option<SyncSignatures>, bool)> {
+    let Some(mut base) = sync_state::base(conn, SyncDomain::Playlists, target)? else {
+        return Ok((None, true));
+    };
+    if remote.older.contains(&base.remote) {
+        base.remote.clone_from(&remote.signature);
+    }
+    let mut comparable = true;
+    if sync_state::playlists_base_is_old(conn, target)? {
+        let old = old_playlists_signature_conn(conn)
+            .map_err(|error: LibraryError| StoreError::Invalid(error.to_string()))?;
+        comparable = old == local && remote.signed_alike();
+        if base.local == old {
+            local.clone_into(&mut base.local);
         }
-    }))
+    }
+    Ok((Some(base), comparable))
 }
 
 /// The last rows of the table: compares both sides with the base.
