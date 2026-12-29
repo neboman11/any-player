@@ -26,6 +26,10 @@ block from the beginning. Shuffle moves whole blocks, skip moves to the next blo
 previous from a later song returns to the block start, and repeat one repeats the
 block. Add to Queue inserts after the current block; AI DJ breaks do not interrupt it.
 A pair mixing Spotify with Jellyfin or Plex may have a short gap between players.
+Songs of a server that is not connected are left out while the rest of the pair plays.
+
+**Update Any Player on all your synced devices before you pair songs.** An older version
+does not know pairs and can remove them from your account when it uploads a playlist.
 
 ## Prerequisites
 

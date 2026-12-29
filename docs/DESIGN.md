@@ -132,23 +132,26 @@ These are Rust ports of Android `:core:model`. Serde shapes must match Android's
   - JSON keys are camelCase (`durationMs`, `imageUrl`, `bitrateKbps`, `sampleRateHz`, `isDjFiller`) to match Android.
   - Deserialization accepts aliases (`duration_ms`, `duration`, `image_url`, `bitrate_kbps`, `sample_rate_hz`) and
     PascalCase sources (`"Spotify"`), so payloads written by the legacy desktop and the legacy state file decode.
-- `QueueEntry { uid: u64, track }`.
-- `QueueState { entries, order: Vec<usize>, cursor: isize, shuffle, repeat, play_next_offset, content_version, next_uid }`
+- `QueueEntry { uid: u64, track, linked_to_next }`.
+- `QueueState { entries, order: Vec<usize>, cursor: isize, shuffle, repeat, play_next_offset, content_version, next_uid, disconnected }`
   with accessors `current`, `entry_at`, `upcoming`, `history`, `order_pos_of_uid`.
 - `QueueOps` (pure; takes `&mut impl Rng`). Semantics are identical to Android §4.1:
   - `replace(tracks, start, random_start)`.
-  - `play_next`: stacks after the current entry in both insertion order and play order.
+  - `play_next`: stacks after the current block in both insertion order and play order.
   - `advance`, `back`, `jump_to_uid`.
-  - `set_shuffle`: preserves the current entry and its history; disabling restores insertion order.
+  - `set_shuffle`: preserves the current block and its history; disabling restores insertion order.
   - Only changes to entries or order bump `content_version`.
-  - Repeat ALL wraps. Repeat ONE is delegated to the backend.
-  - Previous: seeks to 0 when position > 3000 ms, otherwise moves back.
+  - Repeat ALL wraps. Repeat ONE of a single song is delegated to the backend; a block of two or more songs is
+    repeated by the engine, which loads it again after its last song.
+  - Previous: in a later song of a block, moves to the block's first playable song. Otherwise seeks to 0 when
+    position > 3000 ms, else moves to the previous block.
 - Run planning:
   - `backend_for(track)`:
     - SPOTIFY when the normalized id matches `^[A-Za-z0-9]{22}$`.
     - LOCAL for `http`, `https` or `file` URLs.
     - Otherwise UNPLAYABLE.
   - `plan_run(state, from_order_pos, pending_break, max_items=50)` follows Android §4.2. Runs never wrap and never mix backends.
+    The limit is extended to the end of a block, and with repeat ONE a run that starts in a block ends with it.
   - `PlanItem::{Song{uid, order_pos}, Break{break_id, path}}`. A `PendingBreak` is spliced into LOCAL runs. A Spotify
     run stops before it, and a single-item break run plays at the boundary.
 - `dedupe`:
@@ -177,16 +180,23 @@ blocks, skip advances to the next block, previous from a later song returns to i
 start, and repeat one repeats the block. Play-next additions stack after the current
 block. AI DJ breaks fall at block boundaries and run windows do not split a block.
 
-SQLite migration 3 → 4 adds `playlist_song_links` and
-`queue_entries.linked_to_next`. Playlist sync and exports carry optional `pairs`,
+An edit never restarts or cuts a block that has started, also when the player enters it
+just before the edit arrives; the edit takes effect after the block. If the queue ends
+there, playback ends. In a block with songs of a Jellyfin or Plex server that is not
+connected, only the other songs play. If none of them can play, the gate pauses as usual.
+
+SQLite migration 3 → 4 adds the tables `playlist_song_links` and `sync_pairs_restored`
+and the column `queue_entries.linked_to_next` (§6.2). Playlist sync and exports carry optional `pairs`,
 omitted when empty. A queue payload carries `queue_links` even when empty; its entries
 contain an index and both song keys, and mismatches are ignored. A missing list from an
 older sender can preserve links if the queue matches.
 
 Once per sync account (server and account), before playlist upload and the normal
-merge, the app copies missing pairs from the server snapshot into local playlists.
-The copy, any adjusted sync base, and the restore mark share one database transaction;
-unsynced edits remain for the normal merge.
+merge, the app copies each missing pair from the server snapshot into local playlists,
+also into those that already have pairs. A pair that conflicts with a local one is
+skipped, and an own playlist only gets pairs whose songs it still has. The copy, any
+adjusted sync base, and the restore mark share one database transaction; unsynced edits
+remain for the normal merge.
 
 ## 6. Data layer
 
@@ -256,6 +266,18 @@ This migration adds nullable `TEXT` columns, so that `any-player-state` round tr
 - `playlist_tracks`: `wire_id`, `added_at_iso`, `url`.
 - `union_playlist_sources`: `wire_id`, `added_at_iso`.
 - Partial unique indexes on both `wire_id` columns (`WHERE wire_id IS NOT NULL`).
+
+**Migration 3 → 4 (paired songs)**
+
+```sql
+CREATE TABLE playlist_song_links (playlist_id TEXT NOT NULL REFERENCES custom_playlists(id) ON DELETE CASCADE,
+                                  first_source TEXT NOT NULL, first_track_id TEXT NOT NULL,
+                                  second_source TEXT NOT NULL, second_track_id TEXT NOT NULL,
+                                  PRIMARY KEY (playlist_id, first_source, first_track_id),
+                                  UNIQUE (playlist_id, second_source, second_track_id));
+ALTER TABLE queue_entries ADD COLUMN linked_to_next INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE sync_pairs_restored (target TEXT PRIMARY KEY);  -- accounts whose pairs were copied back once
+```
 
 Android state files carry string row ids, fractional ISO timestamps and track URLs, which the legacy integer-keyed,
 seconds-precision rows can't hold.
@@ -428,7 +450,8 @@ This is a port of Android `SpotifyBackend`, `SpotifyPlayerApi` and `SpotifyDevic
 
 - **Loading a run:**
   - `PUT me/player/play {uris: run, offset: {position}, position_ms}` on the resolved device.
-  - If the device already plays the target within 3000 ms (`ADOPT_TOLERANCE_MS`), adopt it.
+  - If the device already plays the target within 3000 ms (`ADOPT_TOLERANCE_MS`), adopt it. A run
+    with a paired song is always sent, because the device may hold another list.
   - Force remote `shuffle=false`. Remote repeat is `track` for ONE and `off` otherwise.
   - Never use `POST me/player/queue`.
 - **Polling** runs only while a started run is held: 2000 ms while playing, 1000 ms near the end, 5000 ms while paused.
@@ -437,11 +460,15 @@ This is a port of Android `SpotifyBackend`, `SpotifyPlayerApi` and `SpotifyDevic
   - `RunEnded` arms only after `is_playing` was seen for the item.
   - Match on `item.id`, or on `item.linked_from.id` when present (Spotify may omit `linked_from` now).
   - An unknown id must be seen on 2 consecutive polls.
+  - At the end of the list that was sent, Spotify may stop there, go back to its start, report nothing or go on with
+    Autoplay. Each of these ends the run, and Autoplay is paused.
   - `STOPPED_AT_END_POLLS = 2`; end tolerance 700 ms; stall threshold 10 s; recovery attempts are bounded.
 - **Boundary handling:**
-  - At a Spotify→LOCAL or Spotify→break boundary, pause at `remaining - 300 ms` (`END_LEAD_MS`), force a poll, then
-    emit `RunEnded`. This prevents Spotify Autoplay from bleeding into the next item.
-  - Changes inside the loaded prefix trigger a run reload debounced by 300 ms. Volume writes are debounced by 300 ms.
+  - The last song of the list that was sent finishes by itself, then `RunEnded` hands over or repeats.
+  - When a song follows on the device that must not play (after an edit, or in an adopted list), pause at
+    `remaining - 300 ms` (`END_LEAD_MS`), force a poll, then emit `RunEnded`.
+  - Changes inside the loaded prefix trigger a run reload debounced by 300 ms, except while a block plays or is next:
+    then the run ends before the change. Volume writes are debounced by 300 ms.
 - **Position:** re-anchor from polls only on drift > 750 ms, a play-state change, or a track change.
 - **Device resolution** (single-flight; a resolved id is cached for its TTL):
   1. The preferred device from Settings, if online (match by id, else by name).
@@ -553,7 +580,7 @@ clients interoperate against the same account.
   - `GET /v1/snapshot[?since_version=n]`. A 304 means no change.
   - `GET /v1/state/app-state` returns `{version, data}`, which is rewrapped as `{version, app_state: data}`.
   - `PUT /v1/state/{app-state|playlists|settings|provider-configuration}` with body `{client_id, data}`.
-    `expected_version` is not sent (Android parity).
+    Automatic `playlists` uploads add `expected_version`; the server answers 409 when its data has changed since.
 - WebSocket: `GET /v1/ws` with the Authorization **header** (no `?token=`). Only
   `{event_type:"state_updated", namespace, version, source_client_id}` messages are handled.
 - Reconnect: backoff 1–60 s with jitter, reset only after a socket has stayed open for 30 s, and gated on network
@@ -599,6 +626,11 @@ The behavior follows Android §5.5 point by point:
   - Playlists and settings are pushed when the local export differs from the domain's local base (coalesced ≥ 2 s).
     - A failed push retries with backoff and also on socket open.
     - Both paths fetch a snapshot and merge before pushing.
+  - Every automatic playlist push first fetches a snapshot, merges playlists only (§9.5) and sends that snapshot's
+    version as `expected_version`.
+    - After a 409 it backs off, then fetches and decides again.
+    - Without a readable snapshot nothing is pushed.
+    - Keep local is the user's intentional overwrite and sends no version. It first tries to copy back missing pairs.
   - Provider configuration is pushed on Connect and whenever a provider's URL changes.
 - **Realtime events:**
   - `app_state` events fetch `/v1/state/app-state`, falling back to the snapshot.
@@ -608,28 +640,33 @@ The behavior follows Android §5.5 point by point:
 
 ### 9.3 App-state payload
 
-`{state: "playing"|"paused"|"stopped", shuffle, repeat_mode: "off"|"one"|"all", volume, position, duration, current_track?, queue?}`.
+`{state: "playing"|"paused"|"stopped", shuffle, repeat_mode: "off"|"one"|"all", volume, position, duration, current_track?, queue?, queue_links?}`.
 
 - `queue` is insertion order and is omitted when empty. `current_track` is omitted when there is none.
 - Tracks use the Android JSON shape (§5).
+- `queue_links` goes with `queue`, also when empty: `[{index, first_source, first_track_id, second_source,
+  second_track_id}]`, where `index` is the first song's place in `queue`. Items that do not match the queue are ignored.
+  When a sender leaves the list out, the links of an identical local queue stay.
 
-Apply order: volume → shuffle → repeat → queue (replaced when the track list or current track differs; a current
-track missing from the queue is prepended) → seek when |Δ| > 2500 ms → play/pause.
+Apply order: volume → shuffle → repeat → queue (replaced when the track list, the
+links or the current track differ; a current track missing from the queue is prepended and moves the links by one) →
+seek when |Δ| > 2500 ms → play/pause.
 
 ### 9.4 Signatures and bases
 
 - `app_state_sig = sha256_hex(join("\0", [shuffle, repeat, "source:id" of current or "", …"source:id" of queue with
-  current prepended if absent]))`.
+  current prepended if absent, "links:" + comma-separated link indices unless there are none]))`.
   - `shuffle` is printed as `true`/`false`/`null` (Kotlin `toString`).
   - `source` is printed **uppercase** (Kotlin enum `toString`, e.g. `SPOTIFY`).
 - `playlists_sig = sha256_hex(canonical(json))`:
   - Playlists are sorted by `playlist.id`.
   - Each playlist's `tracks` and `union_sources` are sorted by `position`, with their `id` removed.
+  - `pairs` are sorted by link order and left out when empty.
   - Nulls are dropped, object keys sorted, and the result printed compactly with kotlinx's string escaping.
 - `settings_sig = sha256_hex(canonical(settings_json))`.
 - Base target = `normalized_url + "#" + sha256_hex(normalized_token)`.
 - Store: `sync_base(domain)` keeps one agreed `(target, remote_sig, local_sig)` per domain (Android keeps one per
-  domain too), plus `sync_version(target)`.
+  domain too), plus `sync_version(target)` and `sync_pairs_restored(target)` (§5, Paired songs).
 - All four signature functions must reproduce `fixtures/sync_signatures.json` (§13.2) byte-for-byte. Android's float
   and string encodings are the reference.
 
@@ -653,7 +690,11 @@ track missing from the queue is prepended) → seek when |Δ| > 2500 ms → play
     - **Base exists:**
       - Remote unchanged → **PUSH_LOCAL** if local changed, else **UNCHANGED**.
       - Local unchanged → **APPLY_REMOTE**.
-      - Both changed → **PUSH_LOCAL** when realtime, **CONFIRM** otherwise.
+      - Both changed:
+        - Realtime events and the merge before a push: same content → **UNCHANGED** (record the base); no `pairs` on
+          either side → **PUSH_LOCAL**; otherwise → **CONFIRM**.
+        - Startup, socket open and manual pulls, and the retry after a push that failed other than by a 409 →
+          **CONFIRM**. That retry also records the base when the content is the same.
     - A CONFIRM during realtime pauses playlist sync with the status "Playlist sync paused: confirm in Settings".
 
 ## 10. File and wire formats
@@ -678,6 +719,7 @@ equal to their declared default are omitted (`encodeDefaults=false`) and so are 
   - `customPlaylists[]`: `CustomPlaylist {id, name, description?, imageUrl?, createdAt, updatedAt, trackCount, playlistType, isDistinct=false}`.
   - `playlistTracks[]`: `{id, playlistId, trackSource, trackId, position, addedAt, title, artist, album?, durationMs?, imageUrl?, url?}`.
   - `unionPlaylistSources[]`.
+  - `playlistLinks?[]`: the song pairs of each playlist.
   - `columnPreferences{}`.
   - `connections{SOURCE: ExportedConnection}`.
   - `playbackState?` (`PlaybackStatus`).
@@ -695,7 +737,7 @@ equal to their declared default are omitted (`encodeDefaults=false`) and so are 
 
 ### 10.3 Config file (`export_version` 1)
 
-`{export_version:1, provider_configs:{spotify?{client_id,redirect_uri}, jellyfin?{base_url}, plex?{base_url}}, custom_playlists:[{playlist{…snake_case, created_at/updated_at seconds}, tracks[…], union_sources[…]}]}`.
+`{export_version:1, provider_configs:{spotify?{client_id,redirect_uri}, jellyfin?{base_url}, plex?{base_url}}, custom_playlists:[{playlist{…snake_case, created_at/updated_at seconds}, tracks[…], union_sources[…], pairs?[…]}]}`.
 
 - This is identical to the legacy desktop export, which is a superset of what Android reads.
 - Export omits nulls and default-valued fields, the same as Android `syncJson` (`encodeDefaults=false`; verified by

@@ -177,6 +177,18 @@ pub fn check(links: &[SongLink]) -> CheckedLinks {
     }
 }
 
+/// Adds compatible links in wire order without displacing any existing links.
+pub fn add_missing(existing: &mut Vec<SongLink>, candidates: &[SongLink]) {
+    let mut validator = Validator::default();
+    for link in existing.iter() {
+        validator.accept(LinkRef::of(link));
+    }
+    let mut candidates: Vec<_> = candidates.iter().map(LinkRef::of).collect();
+    candidates.sort_unstable_by(LinkRef::cmp_wire);
+    candidates.retain(|&link| validator.accept(link));
+    existing.extend(candidates.into_iter().map(LinkRef::to_link));
+}
+
 /// The distinct links whose two songs are both in `tracks`, in input order.
 #[must_use]
 pub fn active(links: &[SongLink], tracks: &[Track]) -> Vec<SongLink> {

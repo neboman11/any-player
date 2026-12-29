@@ -1140,10 +1140,16 @@ impl Worker {
                 // Already-decoded look-ahead can contain removed items. Rebuild from consumed
                 // position when the future changes; the usual sliding-only edit retains ring.
                 let new_index = run.items.iter().position(|i| i.key() == current);
-                if run.block_end_uid.is_some() {
-                    if let (Some(old), Some(new)) = (self.loaded_index(&current), new_index) {
-                        self.update_inside_block(old, run.items, new);
-                    }
+                if let (Some(old), Some(new)) = (self.loaded_index(&current), new_index)
+                    && (run.items[new].block_end_uid().is_some()
+                        || self
+                            .run
+                            .get(old + 1)
+                            .is_some_and(|next| next.block_end_uid().is_some()))
+                {
+                    // The output can already be inside the next block even while the engine
+                    // still names its predecessor. The cut handshake preserves either outcome.
+                    self.update_inside_block(old, run.items, new);
                     return Ok(());
                 }
                 let old_index = self.run.iter().position(|i| i.key() == current);

@@ -20,12 +20,11 @@ pub enum RunItem {
     Song {
         uid: u64,
         track: Track,
+        /// Identifies the entire block, including when only some of it is in this run.
+        block_end_uid: Option<u64>,
     },
     /// A DJ break; `path` is a filesystem path or a `file://` URL of a WAV file.
-    Break {
-        break_id: String,
-        path: String,
-    },
+    Break { break_id: String, path: String },
 }
 
 impl RunItem {
@@ -36,6 +35,13 @@ impl RunItem {
             Self::Break { break_id, .. } => ItemKey::Break(break_id.clone()),
         }
     }
+
+    pub(crate) fn block_end_uid(&self) -> Option<u64> {
+        match self {
+            Self::Song { block_end_uid, .. } => *block_end_uid,
+            Self::Break { .. } => None,
+        }
+    }
 }
 
 /// A run with tracks resolved (`ap_model::Run` carries only uids and order positions).
@@ -43,10 +49,6 @@ impl RunItem {
 pub struct BackendRun {
     pub kind: BackendKind,
     pub items: Vec<RunItem>,
-    /// The last song in the run of the block that plays now, or `None` when that block is a single
-    /// song. A change after this song must not interrupt the block: the backend either keeps
-    /// playing into what is still right, or ends the run after this song.
-    pub block_end_uid: Option<u64>,
 }
 
 /// Every event carries the `load_id` of the load that produced it; the engine drops stale ones.

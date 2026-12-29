@@ -167,10 +167,10 @@ fn run(urls: &[&str]) -> BackendRun {
                 RunItem::Song {
                     uid: i as u64 + 1,
                     track,
+                    block_end_uid: None,
                 }
             })
             .collect(),
-        block_end_uid: None,
     }
 }
 async fn wait_worker() {
@@ -456,14 +456,21 @@ fn assert_samples(samples: &[f32], expected: f32) {
 }
 /// A run of the given items of `run`, played inside a block that ends with song 2.
 fn paired(run: &BackendRun, uids: &[u64]) -> BackendRun {
+    with_block(run, uids, Some((1, 2)))
+}
+fn with_block(run: &BackendRun, uids: &[u64], block: Option<(u64, u64)>) -> BackendRun {
     let item = |uid: &u64| {
         let key = ItemKey::Song(*uid);
-        run.items.iter().find(|i| i.key() == key).unwrap().clone()
+        let mut item = run.items.iter().find(|i| i.key() == key).unwrap().clone();
+        if let RunItem::Song { block_end_uid, .. } = &mut item {
+            *block_end_uid =
+                block.and_then(|(first, last)| (first..=last).contains(uid).then_some(last));
+        }
+        item
     };
     BackendRun {
         kind: run.kind,
         items: uids.iter().map(item).collect(),
-        block_end_uid: Some(2),
     }
 }
 fn started_songs(events: &[BackendEvent]) -> Vec<u64> {
@@ -660,10 +667,7 @@ async fn update_naming_song_2(
         .map(|(frames, value)| Server::new(wav(frames, 8000, value), true));
     let urls: Vec<_> = servers.iter().map(|s| s.url.as_str()).collect();
     let songs = run(&urls);
-    let with_end = |uids: &[u64]| BackendRun {
-        block_end_uid,
-        ..paired(&songs, uids)
-    };
+    let with_end = |uids: &[u64]| with_block(&songs, uids, block_end_uid.map(|end| (1, end)));
     let (backend, sink, _) = setup();
     let mut events = backend.subscribe();
     let loaded = with_end(&[1, 2, 3]);
@@ -765,6 +769,34 @@ async fn update_racing_with_the_end_of_a_pair_never_cuts_a_song() {
     }
     backend.stop().await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_racing_with_local_pair_start_keeps_its_samples() {
+    let servers = [(1200, 3277), (1200, 6554), (8000, 9830), (1600, 13107)]
+        .map(|(frames, value)| Server::new(wav(frames, 8000, value), true));
+    let urls: Vec<_> = servers.iter().map(|s| s.url.as_str()).collect();
+    let songs = run(&urls);
+    let (backend, sink, _) = setup();
+    let mut events = backend.subscribe();
+    let loaded = with_block(&songs, &[1, 2, 3], Some((2, 3)));
+    backend
+        .load(1, loaded, 0, 0, true, ChangeOrigin::User)
+        .await;
+    wait_buffered(&backend).await;
+    let samples = sink.pump(1240);
+    assert_samples(&samples[1200..], 0.2);
+    let edited = with_block(&songs, &[1, 4, 2, 3], Some((2, 3)));
+    backend.update_upcoming(1, edited, ItemKey::Song(1)).await;
+    let mut samples = Vec::new();
+    while samples.len() < 9600 {
+        wait_buffered(&backend).await;
+        samples.extend(sink.pump(400));
+    }
+    assert_samples(&samples[..1160], 0.2);
+    assert_samples(&samples[1160..9160], 0.3);
+    assert_eq!(started_songs(&until_run_end(&mut events).await), [1, 2, 3]);
+    backend.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seek_pause_volume_and_normalization_ramp() {
     let server = Server::new(wav(16_000, 8000, 3277), true);

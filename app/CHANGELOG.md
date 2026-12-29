@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Play paired songs and chains from your Android playlists together, in order, including when shuffling or repeating. Pairs sync between devices and appear together in the queue.
+- Play paired songs and chains from your Android playlists together, in order, including when shuffling or repeating. Pairs sync between devices and appear together in the queue. **Update all your synced devices before you pair songs**: an older version can remove pairs from your account.
+- When a playlist with pairs was changed both here and on another device, Any Player now asks which version to keep instead of overwriting the other one.
 
 - Normal launch now assembles the real SQLite, keyring, provider, local/Spotify playback, library, transfer, DJ and sync services. `--demo` remains an independent offline mode.
 - Startup migrates legacy state in place, restores playback paused, bounds provider restoration, and offers per-step Retry and Continue without services. Logs rotate daily with seven retained files; fatal startup errors use a native dialog.

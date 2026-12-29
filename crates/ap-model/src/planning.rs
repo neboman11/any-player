@@ -62,9 +62,6 @@ pub enum PlanItem {
 pub struct Run {
     pub kind: BackendKind,
     pub items: Vec<PlanItem>,
-    /// The run's last song of the block it was planned from, or `None` when that block is a
-    /// single song. A run can start at a block's last song, where the items alone do not show it.
-    pub block_end_uid: Option<u64>,
 }
 
 /// Default cap on planned items per run.
@@ -79,7 +76,6 @@ pub fn break_run(pending: &PendingBreak) -> Run {
             break_id: pending.break_id.clone(),
             path: pending.path.clone(),
         }],
-        block_end_uid: None,
     }
 }
 
@@ -116,7 +112,7 @@ pub fn plan_run(
     };
     while pos < end && (items.len() < max_items || !state.is_block_start(pos)) {
         let entry = state.entry_at(pos);
-        let entry_kind = backend_for(&entry.track);
+        let entry_kind = state.backend_at(pos);
         if entry_kind == BackendKind::Unplayable {
             pos += 1;
             continue;
@@ -145,24 +141,5 @@ pub fn plan_run(
         });
         pos += 1;
     }
-    kind.map(|kind| Run {
-        kind,
-        block_end_uid: block_end_uid(state, &items),
-        items,
-    })
-}
-
-fn block_end_uid(state: &QueueState, items: &[PlanItem]) -> Option<u64> {
-    let mut songs = items.iter().filter_map(|item| match item {
-        PlanItem::Song { uid, order_pos } => Some((*uid, *order_pos)),
-        PlanItem::Break { .. } => None,
-    });
-    let (first, pos) = songs.next()?;
-    let end = state.block_end(pos);
-    (state.block_start(pos) < end).then(|| {
-        songs
-            .take_while(|&(_, pos)| pos <= end)
-            .last()
-            .map_or(first, |(uid, _)| uid)
-    })
+    kind.map(|kind| Run { kind, items })
 }

@@ -13,8 +13,8 @@ use ap_store::{
 };
 
 /// Does nothing once `target`, an account on a server, is marked. Otherwise copies the pairs in
-/// `playlists`, its current payload, into local playlists without any and marks it, all or
-/// nothing. The copied pairs are part of the agreed state, so they do not count as a local
+/// `playlists`, its current payload, into matching local playlists without replacing existing
+/// links and marks it, all or nothing. Restored pairs alone do not count as a local
 /// change; local edits from before the copy still do.
 pub(crate) fn restore_pairs(
     conn: &Connection,

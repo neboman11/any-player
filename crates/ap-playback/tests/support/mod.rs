@@ -46,6 +46,8 @@ impl PlaybackPersistence for Memory {
 }
 pub struct Gate {
     pub disabled: Mutex<Option<String>>,
+    /// The only source that `disabled` applies to; `None` means all.
+    pub disabled_source: Mutex<Option<SourceType>>,
     pub tx: watch::Sender<()>,
 }
 impl Gate {
@@ -53,12 +55,17 @@ impl Gate {
         let (tx, _) = watch::channel(());
         Arc::new(Self {
             disabled: Mutex::new(None),
+            disabled_source: Mutex::new(None),
             tx,
         })
     }
 }
 impl ConnectionGate for Gate {
-    fn disabled_name(&self, _: SourceType) -> Option<String> {
+    fn disabled_name(&self, source: SourceType) -> Option<String> {
+        let only = *self.disabled_source.lock().unwrap();
+        if only.is_some_and(|only| only != source) {
+            return None;
+        }
         self.disabled.lock().unwrap().clone()
     }
     fn subscribe(&self) -> watch::Receiver<()> {

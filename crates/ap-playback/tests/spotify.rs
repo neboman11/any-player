@@ -149,9 +149,9 @@ fn run(ids: &[&str]) -> BackendRun {
             .map(|(i, id)| RunItem::Song {
                 uid: i as u64 + 1,
                 track: track(id, SourceType::Spotify),
+                block_end_uid: None,
             })
             .collect(),
-        block_end_uid: None,
     }
 }
 fn rig() -> (
@@ -498,6 +498,19 @@ async fn device_launch_wait_is_five_bounded_polls() {
 struct SimulatedDevice {
     playback: Mutex<Option<Simulated>>,
     starts: Mutex<Vec<PlayRequest>>,
+    at_end: Mutex<AtEnd>,
+}
+/// What a device does after the last song of its list.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum AtEnd {
+    #[default]
+    StopThere,
+    /// Stops at the start of the list.
+    Rewind,
+    /// Plays songs of Spotify's choice.
+    Autoplay,
+    /// Reports no playback any more.
+    Forget,
 }
 struct Simulated {
     uris: Vec<String>,
@@ -532,19 +545,39 @@ impl SpotifyPlayerApi for SimulatedDevice {
         Ok(vec![device("computer", "Computer", true)])
     }
     async fn current_playback(&self) -> Result<Option<SpotifyPlayback>, SpotifyError> {
-        Ok(self.playback.lock().unwrap().as_ref().map(|p| {
+        let at_end = *self.at_end.lock().unwrap();
+        Ok(self.playback.lock().unwrap().as_ref().and_then(|p| {
             let played = p.played();
+            let ended = played == song_start(p.uris.len());
+            let first = p.uris[0].rsplit(':').next().unwrap();
+            let id = match at_end {
+                _ if !ended => "",
+                AtEnd::StopThere => "",
+                AtEnd::Rewind => first,
+                AtEnd::Autoplay => "autoplay",
+                AtEnd::Forget => return None,
+            };
+            if !id.is_empty() {
+                return Some(SpotifyPlayback {
+                    id: id.into(),
+                    linked_from: None,
+                    position_ms: 0,
+                    duration_ms: SONG_MS,
+                    is_playing: at_end == AtEnd::Autoplay && p.since.is_some(),
+                    shuffle: false,
+                });
+            }
             let index = usize::try_from(played / SONG_MS).unwrap();
             let index = index.min(p.uris.len() - 1);
             let uri = &p.uris[index];
-            SpotifyPlayback {
+            Some(SpotifyPlayback {
                 id: uri.rsplit(':').next().unwrap().into(),
                 linked_from: None,
                 position_ms: played - song_start(index),
                 duration_ms: SONG_MS,
-                is_playing: p.since.is_some() && played < song_start(p.uris.len()),
+                is_playing: p.since.is_some() && !ended,
                 shuffle: false,
-            }
+            })
         }))
     }
     async fn play(&self, r: PlayRequest) -> Result<(), SpotifyError> {
@@ -736,6 +769,135 @@ async fn edit_during_unpaired_spotify_song_still_reloads() {
     assert_eq!(r.starts(), 2);
     assert_eq!(r.last_started(), spotify_id("b"));
 }
+#[tokio::test(start_paused = true)]
+async fn paired_spotify_run_replaces_an_unrelated_device_list() {
+    let r = EngineRig::new(QueueState::default()).await;
+    *r.device.playback.lock().unwrap() = Some(Simulated {
+        uris: ["x", "wrong"]
+            .map(|id| format!("spotify:track:{}", spotify_id(id)))
+            .into(),
+        played_ms: 1_000,
+        since: Some(tokio::time::Instant::now()),
+    });
+    r.engine.set_queue_linked(
+        spotify_songs(["x", "a", "b"]),
+        [1].into(),
+        0,
+        ChangeOrigin::User,
+        true,
+    );
+    settle().await;
+    assert_eq!(r.starts(), 1, "the linked run must replace the device list");
+    play_for(11_000).await;
+    assert_eq!(r.current(), spotify_id("a"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn edit_racing_with_spotify_pair_start_takes_effect_after_it() {
+    let r = EngineRig::playing(spotify_songs(["x", "a", "b", "c"]), &[1]).await;
+    play_for(9_900).await;
+    assert_eq!(r.current(), spotify_id("x"));
+    r.engine.play_next(spotify_songs(["p"]));
+    settle().await;
+    // The device has entered A, but the actor's next poll has not run yet.
+    r.device.jump_to(1);
+    assert_eq!(r.current(), spotify_id("x"));
+    tick(350).await;
+    assert_eq!(
+        r.starts(),
+        1,
+        "an already-playing song must not be restarted"
+    );
+    assert_eq!(r.current(), spotify_id("a"));
+    play_for(16_000).await;
+    assert_eq!(r.current(), spotify_id("b"));
+    assert_eq!(r.starts(), 1);
+    play_for(4_000).await;
+    assert_eq!(r.current(), spotify_id("p"));
+    assert_eq!(r.last_started(), spotify_id("p"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn spotify_list_tail_finishes_naturally_before_repeat() {
+    let r = EngineRig::playing(spotify_songs(["a", "b"]), &[0]).await;
+    play_for(13_000).await;
+    r.engine.set_repeat(RepeatMode::One, ChangeOrigin::User);
+    play_for(6_900).await;
+    assert_eq!(r.current(), spotify_id("b"));
+    assert_eq!(r.starts(), 1);
+    assert!(
+        r.device
+            .current_playback()
+            .await
+            .unwrap()
+            .unwrap()
+            .is_playing
+    );
+    play_for(3_000).await;
+    assert_eq!(r.current(), spotify_id("a"));
+    assert_eq!(r.starts(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn end_of_the_spotify_list_is_seen_however_the_device_stops() {
+    for at_end in [
+        AtEnd::StopThere,
+        AtEnd::Rewind,
+        AtEnd::Autoplay,
+        AtEnd::Forget,
+    ] {
+        for (names, links) in [(&["a", "b"][..], &[0][..]), (&["a"], &[])] {
+            let tracks = names.iter().flat_map(|n| spotify_songs([*n])).collect();
+            let r = EngineRig::playing(tracks, links).await;
+            *r.device.at_end.lock().unwrap() = at_end;
+            let end = u64::try_from(song_start(names.len())).unwrap();
+            play_for(end - 100).await;
+            let playing = r.device.current_playback().await.unwrap().unwrap();
+            assert!(playing.is_playing, "the last song must not be cut");
+            assert!(r.engine.player().borrow().play_requested);
+            play_for(2_100).await;
+            assert!(!r.engine.player().borrow().play_requested);
+            let device = r.device.current_playback().await.unwrap();
+            assert!(device.is_none_or(|s| !s.is_playing), "nothing may play on");
+            // Play starts the finished block again, which a mere pause would not.
+            r.engine.play(ChangeOrigin::User);
+            settle().await;
+            assert_eq!(r.current(), spotify_id("a"));
+            assert_eq!(r.starts(), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_near_the_end_of_the_spotify_list_is_no_end() {
+    let r = EngineRig::playing(spotify_songs(["a", "b"]), &[0]).await;
+    play_for(18_000).await;
+    r.device.pause("").await.unwrap();
+    play_for(4_000).await;
+    assert_eq!(r.current(), spotify_id("b"));
+    assert!(!r.engine.player().borrow().play_requested);
+    r.engine.play(ChangeOrigin::User);
+    settle().await;
+    assert_eq!(r.last_started(), spotify_id("b"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn edit_before_a_pair_while_paused_sends_the_new_list() {
+    let r = EngineRig::playing(spotify_songs(["x", "a", "b"]), &[1]).await;
+    play_for(3_000).await;
+    r.engine.pause(ChangeOrigin::User);
+    settle().await;
+    r.engine.play_next(spotify_songs(["p"]));
+    settle().await;
+    tick(400).await;
+    assert_eq!(r.starts(), 1);
+    r.engine.play(ChangeOrigin::User);
+    settle().await;
+    let starts = r.device.starts.lock().unwrap();
+    assert_eq!(starts.last().unwrap().uris.len(), 4);
+    assert_eq!(starts.last().unwrap().position_ms, 3_000);
+}
+
 #[tokio::test(start_paused = true)]
 async fn repeat_one_during_spotify_pair_applies_at_its_end() {
     let r = EngineRig::playing(spotify_songs(["a", "b", "c"]), &[0]).await;

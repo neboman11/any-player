@@ -1095,11 +1095,10 @@ fn entry_pairs(entry: &JsonElement) -> Option<(&str, Vec<SongLink>)> {
     (!links.is_empty()).then_some((id.as_str(), links))
 }
 
-/// Copies song pairs from a sync `playlists` payload into the local playlists with the same id
-/// that have none. An own playlist only gets pairs whose songs it still contains; a combined
-/// playlist gets all of them, since its songs can return. Changes nothing else, `updated_at`
-/// included. Reads only ids and pairs, and skips malformed ones, so that one of them cannot hold
-/// back the others. Runs in the caller's transaction.
+/// Copies missing pairs into local playlists with the same id, keeping local links on conflict.
+/// Own playlists only get pairs whose songs they still contain; combined playlists keep links
+/// for songs that can return. Skips malformed pairs without changing anything else, including
+/// `updated_at`. Runs in the caller's transaction.
 pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Result<()> {
     let entries = playlists.as_array().unwrap_or_default();
     Ok(in_tx(c, |c| {
@@ -1107,9 +1106,6 @@ pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Res
             let Some(playlist) = store::get_playlist(c, id)? else {
                 continue;
             };
-            if !link_store::list(c, id)?.is_empty() {
-                continue;
-            }
             if playlist.playlist_type == PlaylistType::Standard {
                 let tracks: Vec<_> = store::list_tracks(c, id)?
                     .iter()
@@ -1117,7 +1113,14 @@ pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Res
                     .collect();
                 links = song_links::active(&links, &tracks);
             }
-            link_store::replace(c, id, &song_links::check(&links).kept)?;
+            if !links.is_empty() {
+                let mut local = link_store::list(c, id)?;
+                let count = local.len();
+                song_links::add_missing(&mut local, &links);
+                if local.len() != count {
+                    link_store::replace(c, id, &local)?;
+                }
+            }
         }
         Ok(())
     })?)

@@ -2,7 +2,7 @@
 
 use rand::Rng;
 
-use crate::planning::{BackendKind, backend_for};
+use crate::planning::BackendKind;
 use crate::queue::QueueState;
 
 /// Interval drawn after a reset: uniformly in `3..=5` blocks.
@@ -72,12 +72,12 @@ fn find_target(queue: &QueueState, from: usize, skip: i32) -> Option<u64> {
         let end = queue.block_end(head);
         if !queue.entry_at(head).track.is_dj_filler {
             if blocks >= skip {
-                let target = (head..=end).map(|pos| queue.entry_at(pos)).find(|entry| {
-                    !entry.track.is_dj_filler
-                        && backend_for(&entry.track) != BackendKind::Unplayable
+                let target = (head..=end).find(|&pos| {
+                    !queue.entry_at(pos).track.is_dj_filler
+                        && queue.backend_at(pos) != BackendKind::Unplayable
                 });
-                if let Some(entry) = target {
-                    return Some(entry.uid);
+                if let Some(pos) = target {
+                    return Some(queue.entry_at(pos).uid);
                 }
             }
             blocks += 1;

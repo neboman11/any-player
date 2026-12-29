@@ -62,6 +62,12 @@ pub enum SyncError {
     #[error("credential persistence failed: {0}")]
     Credentials(String),
 }
+impl SyncError {
+    /// The server refused a write because its data had changed since it was read.
+    fn is_version_conflict(&self) -> bool {
+        matches!(self, Self::Http(e) if e.status() == Some(reqwest::StatusCode::CONFLICT))
+    }
+}
 impl From<tokio_tungstenite::tungstenite::Error> for SyncError {
     fn from(error: tokio_tungstenite::tungstenite::Error) -> Self {
         Self::Socket(Box::new(error))

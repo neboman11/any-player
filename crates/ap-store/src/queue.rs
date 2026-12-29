@@ -178,5 +178,6 @@ pub fn load(conn: &Connection) -> Result<QueueState> {
         play_next_offset: 0,
         content_version: u64::try_from(content_version).unwrap_or(0),
         next_uid,
+        disconnected: Vec::new(),
     })
 }

@@ -15,6 +15,8 @@ pub const POLL_NEAR_END_MS: u64 = 1_000;
 pub const POLL_PAUSED_MS: u64 = 5_000;
 pub const END_LEAD_MS: i64 = 300;
 pub const END_TOLERANCE_MS: i64 = 700;
+/// A song this close to its end can be over by the next poll.
+const END_WINDOW_MS: i64 = 1_500;
 pub const DRIFT_TOLERANCE_MS: i64 = 750;
 pub const STALL_MS: u64 = 10_000;
 pub const STOPPED_AT_END_POLLS: usize = 2;
@@ -261,6 +263,8 @@ struct Actor {
     device: String,
     holding: bool,
     started: bool,
+    /// The device plays a list this app did not send, so any song can follow in it.
+    adopted: bool,
     intended: bool,
     repeat: bool,
     volume: i32,
@@ -301,6 +305,7 @@ impl Actor {
             device: String::new(),
             holding: false,
             started: false,
+            adopted: false,
             intended: false,
             repeat: false,
             volume: 50,
@@ -372,6 +377,56 @@ impl Actor {
         let id = Self::id(item);
         id == s.id || s.linked_from.as_deref() == Some(id)
     }
+    /// The last item of the block of two or more songs that the item at `start` belongs to.
+    fn block_end_at(&self, start: usize) -> Option<usize> {
+        let end = self.items.get(start)?.block_end_uid()?;
+        let remaining = self.items[start..]
+            .iter()
+            .take_while(|item| item.block_end_uid() == Some(end))
+            .count();
+        Some(start + remaining - 1)
+    }
+
+    fn snapshot_index(&self, snapshot: &SpotifyPlayback) -> Option<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .skip(self.index)
+            .find(|(_, item)| Self::matches(item, snapshot))
+            .map(|(index, _)| index)
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .position(|item| Self::matches(item, snapshot))
+            })
+    }
+
+    /// The device crossed an edited singleton's boundary before we could stop its old list.
+    /// Once it starts the next block, let that block finish rather than pause or reload it.
+    fn keep_entered_block(&mut self, index: usize) -> bool {
+        if index > self.stop
+            && self.items[self.stop].block_end_uid().is_none()
+            && let Some(end) = self.block_end_at(self.stop + 1)
+            && index <= end
+        {
+            self.stop = end;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the last song of the list has played to within `margin` of its end, as far as the
+    /// time since the last poll tells.
+    fn last_song_over(&self, margin: i64) -> bool {
+        let a = self.a();
+        self.intended
+            && self.playing_seen
+            && !self.repeat
+            && self.index + 1 == self.items.len()
+            && a.duration > 0
+            && a.position() >= a.duration - margin
+    }
+
     fn schedule_poll(&mut self) {
         self.poll_at = (self.holding && self.started).then(|| {
             let a = self.a();
@@ -393,6 +448,7 @@ impl Actor {
             && self.intended
             && !self.repeat
             && self.index == self.stop
+            && (self.adopted || self.stop + 1 < self.items.len())
             && a.playing
             && a.duration > 0)
             .then(|| {
@@ -478,6 +534,7 @@ impl Actor {
             self.api.shuffle(false, &self.device).await?;
         }
         let adopted = adopt
+            && !self.items.iter().any(|i| i.block_end_uid().is_some())
             && snapshot.as_ref().is_some_and(|s| {
                 s.is_playing
                     && Self::matches(&self.items[self.index], s)
@@ -510,6 +567,7 @@ impl Actor {
             }
         }
         self.started = true;
+        self.adopted = adopted;
         self.intended = true;
         self.playing_seen = adopted;
         self.repeat_dirty = true;
@@ -572,19 +630,27 @@ impl Actor {
                 if new.len() <= old.len() && new == &old[..new.len()] {
                     self.stop = index + new.len() - 1;
                     self.reload = None;
-                } else if let Some(end) = run
-                    .block_end_uid
-                    .and_then(|uid| old.iter().position(|i| i.key() == ItemKey::Song(uid)))
-                {
-                    // A reload would restart the current song of the block. Play on into the
-                    // loaded list while it is still right; otherwise the run ends with the block
-                    // and the engine loads what follows.
-                    let last = if new.starts_with(old) {
-                        old.len() - 1
+                } else if let Some(end) = self.block_end_at(index) {
+                    // A reload would restart a member of the playing block.
+                    self.stop = if new.starts_with(old) {
+                        self.items.len() - 1
                     } else {
                         end
                     };
-                    self.stop = index + last;
+                    self.reload = None;
+                } else if let Some(end) = self.block_end_at(index + 1).filter(|_| self.intended) {
+                    // The next block may start before a reload would be done.
+                    let a = self.a();
+                    self.stop = if new.starts_with(old) {
+                        self.items.len() - 1
+                    } else if self.index > index
+                        || (a.playing
+                            && a.duration - a.position() <= END_LEAD_MS + END_TOLERANCE_MS)
+                    {
+                        end
+                    } else {
+                        index
+                    };
                     self.reload = None;
                 } else {
                     self.reload = Some((Instant::now() + RELOAD_DEBOUNCE, run.items, current));
@@ -681,9 +747,12 @@ impl Actor {
         if boundary.is_some_and(|t| t <= now) {
             let snapshot = self.api.current_playback().await?;
             if let Some(s) = &snapshot
-                && Self::matches(&self.items[self.index], s)
                 && s.is_playing
-                && s.duration_ms - s.position_ms > END_LEAD_MS + END_TOLERANCE_MS
+                && ((Self::matches(&self.items[self.index], s)
+                    && s.duration_ms - s.position_ms > END_LEAD_MS + END_TOLERANCE_MS)
+                    || self
+                        .snapshot_index(s)
+                        .is_some_and(|index| self.keep_entered_block(index)))
             {
                 self.accept(snapshot).await?;
                 return Ok(());
@@ -755,6 +824,10 @@ impl Actor {
             return Ok(());
         }
         let Some(s) = snapshot else {
+            if self.last_song_over(0) {
+                self.end();
+                return Ok(());
+            }
             self.null_count += 1;
             if self.null_count >= 3 && Instant::now() >= self.settle {
                 self.recover("Spotify snapshot unavailable after interruption")
@@ -763,14 +836,7 @@ impl Actor {
             return Ok(());
         };
         self.null_count = 0;
-        let mapped = self
-            .items
-            .iter()
-            .enumerate()
-            .skip(self.index)
-            .find(|(_, i)| Self::matches(i, &s))
-            .map(|(i, _)| i)
-            .or_else(|| self.items.iter().position(|i| Self::matches(i, &s)));
+        let mapped = self.snapshot_index(&s);
         let settling = Instant::now() < self.settle;
         if settling
             && (mapped != Some(self.index)
@@ -780,6 +846,19 @@ impl Actor {
         }
         if mapped == Some(self.index) {
             self.settle = Instant::now();
+        }
+        if self.last_song_over(END_WINDOW_MS) {
+            // Spotify stops at the end of its list, often back at the start of it, or goes on
+            // with songs of its own choice.
+            let at_edge = s.position_ms <= END_TOLERANCE_MS
+                || s.position_ms >= s.duration_ms - END_TOLERANCE_MS;
+            if !s.is_playing && (mapped != Some(self.index) || at_edge) {
+                self.end();
+                return Ok(());
+            }
+            if s.is_playing && mapped.is_none() {
+                return self.finish_boundary().await;
+            }
         }
         if self.intended
             && !self.playing_seen
@@ -809,7 +888,7 @@ impl Actor {
             }
             return Ok(());
         }
-        if index > self.stop {
+        if index > self.stop && !self.keep_entered_block(index) {
             return self.finish_boundary().await;
         }
         let changed = index != self.index;
@@ -874,7 +953,7 @@ impl Actor {
         if !s.is_playing
             && self.playing_seen
             && self.intended
-            && (duration == 0 || s.position_ms < duration - 1_500)
+            && (duration == 0 || s.position_ms < duration - END_WINDOW_MS)
         {
             self.intended = false;
             self.report(false, true);

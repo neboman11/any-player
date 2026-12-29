@@ -1081,7 +1081,7 @@ async fn imported_spotify_uri_matches_its_normalized_pair() {
 }
 
 #[tokio::test]
-async fn missing_pairs_are_copied_only_into_unpaired_local_playlists() {
+async fn missing_pairs_are_copied_into_matching_playlists() {
     let (mut remote, mut local) = (songs(vec![pair("p", A, B)]), songs(vec![]));
     for (id, remote_link, local_link) in [
         ("kept", pair("kept", A, B), Some(pair("kept", B, C))),
@@ -1114,6 +1114,35 @@ async fn missing_pairs_are_copied_only_into_unpaired_local_playlists() {
         data.playlist_links
             .sort_by(|a, b| a.playlist_id.cmp(&b.playlist_id));
     }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn restore_adds_each_compatible_pair_without_displacing_local_pairs() {
+    let (_dir, db, service) = service_with(songs(vec![pair("p", B, C)])).await;
+    let mut expected = service.snapshot().await.unwrap();
+    expected.playlist_links.push(pair("p", A, B));
+    expected
+        .playlist_links
+        .sort_by(|a, b| a.first_track_id.cmp(&b.first_track_id));
+    // a→c competes for c, and c→a would close the chain after a→b is copied.
+    let payload = ap_model::json::JsonElement::parse(
+        r#"[{"playlist":{"id":"p"},"pairs":[
+          {"first_source":"plex","first_track_id":"c","second_source":"plex","second_track_id":"a"},
+          {"first_source":"plex","first_track_id":"a","second_source":"plex","second_track_id":"c"},
+          {"first_source":"plex","first_track_id":"a","second_source":"spotify","second_track_id":"b"}
+        ]}]"#,
+    ).unwrap();
+    db.call(move |c| {
+        import_missing_pairs_conn(c, &payload)
+            .map_err(|e| ap_store::StoreError::Invalid(e.to_string()))
+    })
+    .await
+    .unwrap();
+    let mut actual = service.snapshot().await.unwrap();
+    actual
+        .playlist_links
+        .sort_by(|a, b| a.first_track_id.cmp(&b.first_track_id));
     assert_eq!(actual, expected);
 }
 

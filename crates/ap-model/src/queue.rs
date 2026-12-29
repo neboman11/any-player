@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rand::Rng;
 use rand::seq::SliceRandom;
 
-use crate::enums::RepeatMode;
+use crate::enums::{RepeatMode, SourceType};
 use crate::models::Track;
 use crate::planning::{BackendKind, backend_for};
 
@@ -38,6 +38,8 @@ pub struct QueueState {
     pub play_next_offset: usize,
     pub content_version: u64,
     pub next_uid: u64,
+    /// Sources whose server is not connected now; not saved. See [`QueueState::backend_at`].
+    pub disconnected: Vec<SourceType>,
 }
 
 impl Default for QueueState {
@@ -51,6 +53,7 @@ impl Default for QueueState {
             play_next_offset: 0,
             content_version: 0,
             next_uid: 1,
+            disconnected: Vec::new(),
         }
     }
 }
@@ -73,6 +76,25 @@ impl QueueState {
     #[must_use]
     pub fn entry_at(&self, order_pos: usize) -> &QueueEntry {
         &self.entries[self.order[order_pos]]
+    }
+
+    /// The backend that plays the entry at play-order position `pos`. A song of a disconnected
+    /// source counts as unplayable when another song of its block can be played, so that it does
+    /// not stop its block. Panics when out of range.
+    #[must_use]
+    pub fn backend_at(&self, pos: usize) -> BackendKind {
+        let track = &self.entry_at(pos).track;
+        if self.disconnected.contains(&track.source) {
+            let index = self.order[pos];
+            let block = first_of_block(&self.entries, index)..=last_of_block(&self.entries, index);
+            if self.entries[block].iter().any(|e| {
+                !self.disconnected.contains(&e.track.source)
+                    && backend_for(&e.track) != BackendKind::Unplayable
+            }) {
+                return BackendKind::Unplayable;
+            }
+        }
+        backend_for(track)
     }
 
     /// First play-order position of the block at `pos`; `pos` itself when out of range.
@@ -184,7 +206,7 @@ fn push_blocks(order: &mut Vec<usize>, entries: &[QueueEntry], heads: &[usize]) 
 
 /// The first position in `positions` whose track can be played.
 fn first_playable(s: &QueueState, mut positions: Range<usize>) -> Option<usize> {
-    positions.find(|&pos| backend_for(&s.entry_at(pos).track) != BackendKind::Unplayable)
+    positions.find(|&pos| s.backend_at(pos) != BackendKind::Unplayable)
 }
 
 /// Pure queue transitions. Every function returns a new state; `None` means "no move".
@@ -322,6 +344,43 @@ impl QueueOps {
             next_uid: s.next_uid + 1,
             ..s.clone()
         }
+    }
+
+    /// The block at `pos` started although an edit had just put other songs between the current
+    /// song and it. Moves those songs behind the block, as if the edit came after its start, and
+    /// returns their number. Songs added to play next are recognised by themselves; `shuffled`
+    /// tells that shuffle was switched on while this block was next.
+    pub fn start_overtaking_block(s: &mut QueueState, pos: usize, shuffled: bool) -> usize {
+        let Some(cursor) = s.cursor_pos() else {
+            return 0;
+        };
+        let first = cursor + 1;
+        let (start, end) = (s.block_start(pos), s.block_end(pos));
+        if s.block_start(cursor) != s.block_end(cursor) || start == end || start <= first {
+            return 0;
+        }
+        let count = start - first;
+        let added = count == s.play_next_offset;
+        if !added && !shuffled {
+            return 0;
+        }
+        let insert = s.order[first];
+        let after_block = s.order[end] + 1;
+        let order = Arc::make_mut(&mut s.order);
+        order[first..=end].rotate_left(count);
+        if added {
+            let (span, shift) = if after_block <= insert {
+                (after_block..insert + count, insert - after_block)
+            } else {
+                (insert..after_block, count)
+            };
+            Arc::make_mut(&mut s.entries)[span.clone()].rotate_left(shift);
+            for i in order.iter_mut().filter(|i| span.contains(i)) {
+                *i = span.start + (*i - span.start + span.len() - shift) % span.len();
+            }
+        }
+        s.content_version += 1;
+        count
     }
 
     /// Moves to the next play-order position; repeat ALL wraps when `wrap`. `None` at the end.

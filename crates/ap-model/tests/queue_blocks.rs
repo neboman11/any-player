@@ -370,3 +370,33 @@ fn unpaired_shuffle_matches_plain_shuffle() {
     assert_eq!(s.order[1..], rest);
     assert_eq!(random.random::<u64>(), expected_random.random::<u64>());
 }
+
+#[test]
+fn block_overtaking_an_edit_leaves_the_queue_as_if_it_started_first() {
+    let list = |s: &QueueState| {
+        let entries: Vec<_> = s.entries.iter().map(|e| e.track.id.clone()).collect();
+        (entries, s.order.to_vec(), s.play_next_offset)
+    };
+    for seed in 0..50 {
+        let start = Start {
+            index: 0,
+            random: false,
+            at_block_head: true,
+        };
+        let empty = QueueState {
+            shuffle: seed > 0,
+            ..QueueState::default()
+        };
+        let links = BTreeSet::from([1, 2, 4]);
+        let mut at_x = Q::replace_linked(&empty, tracks(), &links, start, &mut rng(seed));
+        assert_eq!(current(&at_x), "x");
+        let add = |s: &QueueState| Q::play_next(&Q::play_next(s, jf("p")), jf("q"));
+        let started_first = add(&Q::advance(&at_x, false).unwrap());
+        at_x = add(&at_x);
+        assert_eq!(Q::start_overtaking_block(&mut at_x, 3, false), 2);
+        let mut overtaken = Q::move_cursor(&at_x, 1);
+        overtaken.play_next_offset = 2;
+        assert_eq!(list(&overtaken), list(&started_first), "seed {seed}");
+        assert_eq!(current(&overtaken), current(&started_first));
+    }
+}

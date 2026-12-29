@@ -196,7 +196,7 @@ pub(crate) fn playlist_merge(
     local: &str,
     remote: &str,
     base: Option<&SyncSignatures>,
-    realtime: bool,
+    local_wins: bool,
     awaiting: bool,
 ) -> PlaylistMerge {
     if local_nonempty && remote_empty && base.is_none_or(|b| remote != b.remote) {
@@ -218,7 +218,7 @@ pub(crate) fn playlist_merge(
         (true, false) => PlaylistMerge::PushLocal,
         (false, false) => PlaylistMerge::Unchanged,
         (false, true) => PlaylistMerge::ApplyRemote,
-        (true, true) if realtime => PlaylistMerge::PushLocal,
+        (true, true) if local_wins => PlaylistMerge::PushLocal,
         (true, true) => PlaylistMerge::Confirm,
     }
 }
@@ -450,7 +450,7 @@ impl Actor {
                     let success = if playlist_only {
                         matches!(self.push_domain(0, &target, None).await, Ok(true))
                     } else {
-                        self.push_local(&target).await
+                        self.push_local(&target, None).await
                     };
                     self.status(if success {
                         "Pushed local data to server."
@@ -514,7 +514,7 @@ impl Actor {
         } else {
             self.conflict = None;
             self.state.send_modify(|s| s.conflict_pending = false);
-            let success = self.push_local(&target).await;
+            let success = self.push_local(&target, Some(&snapshot)).await;
             self.status(if success {
                 "Connected. Pushed local data to server."
             } else {
@@ -804,10 +804,31 @@ impl Actor {
                         let local_sig = signatures::playlists(Some(&local));
                         let remote_sig = signatures::playlists(Some(&remote));
                         let base = sync_state::base(conn, SyncDomain::Playlists, &key)?;
-                        let decision = if !selected.playlists {
+                        // Both sides changed to the same content, for example when the answer to
+                        // an upload was lost.
+                        let agreed = (apply.realtime || apply.playlist_preflight)
+                            && !awaiting
+                            && local_sig == remote_sig
+                            && base
+                                .as_ref()
+                                .is_some_and(|b| b.local != local_sig && b.remote != remote_sig);
+                        let decision = if !selected.playlists || agreed {
                             PlaylistMerge::Unchanged
                         } else if apply.confirm {
                             PlaylistMerge::ApplyRemote
+                        } else if apply.seed_playlists
+                            && remote.as_array().is_some_and(<[_]>::is_empty)
+                        {
+                            // Connecting to an empty account establishes its empty base
+                            // even if the first conditional PUT needs to retry.
+                            sync_state::set_base(
+                                conn,
+                                SyncDomain::Playlists,
+                                &key,
+                                &remote_sig,
+                                &remote_sig,
+                            )?;
+                            PlaylistMerge::PushLocal
                         } else {
                             playlist_merge(
                                 !local.as_array().unwrap_or_default().is_empty(),
@@ -815,7 +836,9 @@ impl Actor {
                                 &local_sig,
                                 &remote_sig,
                                 base.as_ref(),
-                                apply.realtime,
+                                apply.realtime
+                                    && !has_playlist_pairs(&local)
+                                    && !has_playlist_pairs(&remote),
                                 awaiting,
                             )
                         };
@@ -860,7 +883,7 @@ impl Actor {
                             if replace
                                 || (selected.playlists
                                     && decision == PlaylistMerge::Unchanged
-                                    && base.is_none())
+                                    && (base.is_none() || agreed))
                             {
                                 let imported =
                                     export_playlists_json_conn(conn).map_err(library_error)?;
@@ -874,16 +897,24 @@ impl Actor {
                                 recorded = true;
                             }
                         }
-                        Ok((decision, summary, recorded))
+                        Ok((
+                            decision,
+                            summary,
+                            recorded,
+                            (decision == PlaylistMerge::PushLocal).then_some(local),
+                        ))
                     })
                 })
                 .await;
             // Android SyncImports: an import failure is published on the import status line, leaves
             // the pull unapplied, and still records the snapshot version below.
-            let (decision, summary, recorded) = outcome.unwrap_or_else(|error| {
+            let (decision, summary, recorded, upload) = outcome.unwrap_or_else(|error| {
                 self.import_status(format!("Sync import failed: {error}"));
                 applied = false;
-                (PlaylistMerge::Unchanged, None, false)
+                if apply.playlist_preflight {
+                    self.domains[0].failed();
+                }
+                (PlaylistMerge::Unchanged, None, false, None)
             });
             if decision == PlaylistMerge::Confirm {
                 self.playlist_target = Some(target.clone());
@@ -924,11 +955,27 @@ impl Actor {
                     s.playlist_sync_paused = false;
                 });
             }
-            if decision == PlaylistMerge::PushLocal {
-                self.push_domain(0, target, None).await?;
+            if let Some(local) = upload {
+                let sent = if version.is_some() {
+                    self.send_domain(0, target, Some(local), version).await?
+                } else {
+                    self.domains[0].pending_target = Some(target.key());
+                    self.domains[0].failed();
+                    false
+                };
+                if apply.playlist_preflight {
+                    applied &= sent;
+                }
+            } else if selected.playlists && (applied || decision == PlaylistMerge::Confirm) {
+                let push = &mut self.domains[0];
+                push.retry = MIN_PUSH;
+                push.reconcile = false;
+                push.pending_target = None;
+                push.due = None;
             }
         }
-        if let Some(version) = version {
+        // A preflight applies only playlists: changes of other domains must still be fetched.
+        if let Some(version) = version.filter(|_| !apply.playlist_preflight) {
             self.cursor = self.cursor.max(version);
             let key = target.key();
             self.deps
@@ -1084,6 +1131,7 @@ impl Actor {
                 "app-state",
                 &self.deps.settings.get().sync.client_id,
                 payload,
+                None,
             )
             .await;
         // Even failed attempts are throttled: never burst on a failing server.
@@ -1111,11 +1159,65 @@ impl Actor {
             SyncDomain::AppState => unreachable!("app state has a separate push path"),
         }
     }
-    /// Brings back the server's song pairs before an upload can erase them. `false` when that
-    /// failed and nothing may be uploaded.
-    async fn restore_from_server(&self, target: &SyncTarget) -> bool {
+    /// Uploads changed local playlists after a merge with the server's current ones. After a
+    /// version conflict this decides like the first time; after any other failure edits on both
+    /// sides ask, even without pairs, since it is unknown how old the local ones are.
+    async fn check_playlist_upload(&mut self, target: &SyncTarget) -> Result<bool> {
+        self.domains[0].pending_target = Some(target.key());
         let Ok(Some(response)) = self.client.snapshot(target, None).await else {
-            return false;
+            self.domains[0].failed();
+            return Ok(false);
+        };
+        let realtime = !self.domains[0].reconcile;
+        self.apply_playlist_preflight(&response.data, target, realtime, false)
+            .await
+    }
+
+    async fn apply_playlist_preflight(
+        &mut self,
+        snapshot: &JsonElement,
+        target: &SyncTarget,
+        realtime: bool,
+        seed_playlists: bool,
+    ) -> Result<bool> {
+        if field(snapshot, "version").as_long_lenient().is_none() {
+            self.domains[0].pending_target = Some(target.key());
+            self.domains[0].failed();
+            return Ok(false);
+        }
+        self.apply_snapshot(
+            snapshot,
+            target,
+            Apply {
+                realtime,
+                playlist_preflight: true,
+                seed_playlists,
+                domains: Some(SyncDomains {
+                    app_state: false,
+                    playlists: true,
+                    settings: false,
+                    provider_configuration: false,
+                }),
+                ..Apply::default()
+            },
+        )
+        .await
+    }
+
+    /// Brings back the server's song pairs that an older version dropped, before an overwrite can
+    /// erase them. A server that cannot be read does not hold up the overwrite.
+    async fn restore_from_server(&self, target: &SyncTarget) -> Result<()> {
+        let key = target.key();
+        let marked = self
+            .deps
+            .db
+            .call(move |c| sync_state::pairs_restored(c, &key))
+            .await?;
+        if marked {
+            return Ok(());
+        }
+        let Ok(Some(response)) = self.client.snapshot(target, None).await else {
+            return Ok(());
         };
         let playlists = remote_playlists(&response.data);
         let key = target.key();
@@ -1124,40 +1226,39 @@ impl Actor {
             .db
             .call(move |c| restore_pairs(c, &playlists, &key))
             .await;
-        if let Err(error) = &restored {
+        if let Err(error) = restored {
             self.import_status(format!("Sync import failed: {error}"));
         }
-        restored.is_ok()
+        Ok(())
     }
-    /// `Ok(false)` is a failed upload, scheduled for reconcile + retry; `Err` only for local failures.
+
+    /// Uploads a domain whatever the server holds. For playlists that is only the user's explicit
+    /// Keep local. `Ok(false)` is a failed upload, scheduled for reconcile + retry; `Err` only for
+    /// local failures.
     async fn push_domain(
         &mut self,
         index: usize,
         target: &SyncTarget,
         payload: Option<JsonElement>,
     ) -> Result<bool> {
+        if self.domains[index].domain == SyncDomain::Playlists {
+            self.restore_from_server(target).await?;
+        }
+        self.send_domain(index, target, payload, None).await
+    }
+
+    async fn send_domain(
+        &mut self,
+        index: usize,
+        target: &SyncTarget,
+        payload: Option<JsonElement>,
+        expected_version: Option<i64>,
+    ) -> Result<bool> {
         if let Some(last) = self.domains[index].last {
             tokio::time::sleep_until(last + MIN_PUSH).await;
         }
         let domain = self.domains[index].domain;
         self.domains[index].pending_target = Some(target.key());
-        let mut payload = payload;
-        if domain == SyncDomain::Playlists {
-            let key = target.key();
-            let marked = self
-                .deps
-                .db
-                .call(move |c| sync_state::pairs_restored(c, &key))
-                .await?;
-            if !marked {
-                if !self.restore_from_server(target).await {
-                    self.domains[index].failed();
-                    return Ok(false);
-                }
-                // It was exported before the pairs came back.
-                payload = None;
-            }
-        }
         let payload = match payload {
             Some(payload) => payload,
             None => self.export(domain).await?,
@@ -1176,10 +1277,18 @@ impl Actor {
                 namespace,
                 &self.deps.settings.get().sync.client_id,
                 payload,
+                expected_version,
             )
             .await;
         self.domains[index].last = Some(Instant::now());
-        if result.is_ok() {
+        let uploaded = result.is_ok();
+        if let Err(error) = result {
+            self.domains[index].failed();
+            if error.is_version_conflict() {
+                // The retry reads and merges again like a first upload.
+                self.domains[index].reconcile = false;
+            }
+        } else {
             self.record(domain, target, signature.clone(), signature)
                 .await?;
             let push = &mut self.domains[index];
@@ -1187,19 +1296,28 @@ impl Actor {
             push.reconcile = false;
             push.pending_target = None;
             push.due = None;
-        } else {
-            self.domains[index].failed();
         }
-        Ok(result.is_ok())
+        Ok(uploaded)
     }
-    async fn push_local(&mut self, target: &SyncTarget) -> bool {
+    async fn push_local(&mut self, target: &SyncTarget, snapshot: Option<&JsonElement>) -> bool {
         let selected = self.selected();
         let mut success = true;
+        // An automatic initial playlist write uses the connection snapshot's version.
+        // Send it before another namespace on this connection moves the version.
+        if selected.playlists
+            && let Some(snapshot) = snapshot
+        {
+            success &= matches!(
+                self.apply_playlist_preflight(snapshot, target, true, true)
+                    .await,
+                Ok(true)
+            );
+        }
         if selected.app_state {
             success &= matches!(self.push_app(target).await, Ok(true));
         }
         for (index, enabled) in [
-            selected.playlists,
+            selected.playlists && snapshot.is_none(),
             selected.settings,
             selected.provider_configuration,
         ]
@@ -1301,6 +1419,19 @@ impl Actor {
             {
                 continue;
             }
+            if domain == SyncDomain::Playlists {
+                let dirty = if self.domains[index].reconcile {
+                    true
+                } else {
+                    let local = self.export(domain).await?;
+                    base.as_ref()
+                        .is_none_or(|base| base.local != domain_signature(domain, &local))
+                };
+                if dirty {
+                    self.check_playlist_upload(&target).await?;
+                }
+                continue;
+            }
             if self.domains[index].reconcile {
                 let snapshot = if let Ok(Some(response)) = self.client.snapshot(&target, None).await
                 {
@@ -1312,7 +1443,7 @@ impl Actor {
                 self.domains[index].reconcile = false;
                 let domains = SyncDomains {
                     app_state: false,
-                    playlists: domain == SyncDomain::Playlists,
+                    playlists: false,
                     settings: domain == SyncDomain::Settings,
                     provider_configuration: domain == SyncDomain::ProviderConfiguration,
                 };
@@ -1438,6 +1569,10 @@ struct Apply {
     merge: bool,
     playback: bool,
     realtime: bool,
+    /// The merge before an automatic playlist upload.
+    playlist_preflight: bool,
+    /// Connecting to an account without data.
+    seed_playlists: bool,
     domains: Option<SyncDomains>,
 }
 impl Default for Apply {
@@ -1448,6 +1583,8 @@ impl Default for Apply {
             merge: false,
             playback: true,
             realtime: false,
+            playlist_preflight: false,
+            seed_playlists: false,
             domains: None,
         }
     }
@@ -1462,6 +1599,18 @@ fn jitter(base: Duration) -> Duration {
     let millis = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
     Duration::from_millis(rand::random_range((millis * 3 / 4).max(1)..=millis))
 }
+fn has_playlist_pairs(playlists: &JsonElement) -> bool {
+    playlists
+        .as_array()
+        .unwrap_or_default()
+        .iter()
+        .any(|entry| {
+            field(entry, "pairs")
+                .as_array()
+                .is_some_and(|pairs| !pairs.is_empty())
+        })
+}
+
 /// The playlists of a snapshot; a server without any has an empty list.
 fn remote_playlists(snapshot: &JsonElement) -> JsonElement {
     let playlists = field(snapshot, "playlists");

@@ -17,8 +17,7 @@ use std::time::Duration;
 use ap_model::planning::DEFAULT_MAX_RUN_ITEMS;
 use ap_model::{
     BackendKind, PendingBreak, PlanItem, PlaybackStateType, Previous, QueueOps, QueueState,
-    RepeatMode, Run, SourceType, Start, Track, backend_for, break_run, plan_run,
-    volume_normalization,
+    RepeatMode, Run, SourceType, Start, Track, break_run, plan_run, volume_normalization,
 };
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -181,6 +180,7 @@ impl Engine {
             recorder,
             seek_pending: false,
             finished: None,
+            next_before_shuffle: None,
         };
         tokio::spawn(run(core, command_rx, event_rx, gate_rx, restored_tx));
         Self {
@@ -333,6 +333,17 @@ impl Engine {
 
 type Op = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// What to do when the local player leaves a block of two or more songs. It leaves for a song that
+/// is not next only when the queue changed as it moved on.
+enum Overtaken {
+    /// The song is next, or no such block was left.
+    Accept,
+    /// Another song is next.
+    Continue(QueueState),
+    /// Nothing is next.
+    Finished,
+}
+
 /// What the active backend has applied.
 struct Applied {
     id: u64,
@@ -394,6 +405,9 @@ struct Core {
     /// Content version and cursor of the queue whose last song played to its end. Never set by a
     /// failure, where play retries the failed song instead. See [`Core::is_finished`].
     finished: Option<(u64, isize)>,
+    /// The last song of the block that was next when shuffle was switched on during the current
+    /// song.
+    next_before_shuffle: Option<u64>,
 }
 
 async fn run(
@@ -437,6 +451,7 @@ async fn run(
             },
             changed = gate.changed(), if gate_open => {
                 if changed.is_ok() {
+                    core.update_connections();
                     core.enforce_gate();
                     core.request_reconcile();
                 } else {
@@ -542,8 +557,7 @@ fn move_to(q: &QueueState, pos: usize) -> QueueState {
 /// The first position at or after `from` whose track can be played. Unlike a run it does not end
 /// with the current block on repeat ONE.
 fn first_playable(q: &QueueState, from: usize) -> Option<usize> {
-    (from..q.order.len())
-        .find(|&pos| backend_for(&q.entry_at(pos).track) != BackendKind::Unplayable)
+    (from..q.order.len()).find(|&pos| q.backend_at(pos) != BackendKind::Unplayable)
 }
 
 /// The queue at the next playable song for `cause`, wrapping for repeat ALL. `None` when playback
@@ -737,14 +751,11 @@ impl Core {
             return;
         };
         // A block on repeat ONE or a queue on repeat ALL goes back instead of crossing over.
-        let Some(next) = after
-            .current()
-            .filter(|_| after.cursor_pos() > Some(last_pos))
-        else {
+        let Some(next) = after.cursor_pos().filter(|&pos| pos > last_pos) else {
             return;
         };
-        let target = next.uid;
-        if backend_for(&next.track) != BackendKind::Spotify || Some(target) == self.warmed_uid {
+        let target = after.entry_at(next).uid;
+        if after.backend_at(next) != BackendKind::Spotify || Some(target) == self.warmed_uid {
             return;
         }
         let rest: i64 = songs
@@ -812,6 +823,7 @@ impl Core {
                 self.p.error = Some(format!("Playback restore failed: {e}"));
             }
         }
+        self.update_connections();
         self.changed(ChangeOrigin::Restore, false);
         self.enforce_gate();
         self.request_reconcile();
@@ -903,6 +915,13 @@ impl Core {
             Command::SetShuffle(on, origin) => {
                 let next = QueueOps::set_shuffle(&self.q, on, &mut self.rng);
                 if next != self.q {
+                    // The player may already be moving on to this block.
+                    self.next_before_shuffle = self
+                        .q
+                        .cursor_pos()
+                        .map(|c| self.q.block_end(c) + 1)
+                        .filter(|&pos| on && pos < self.q.order.len())
+                        .map(|pos| self.q.entry_at(self.q.block_end(pos)).uid);
                     let content_changed = next.content_version != self.q.content_version;
                     self.q = next;
                     self.validate_break();
@@ -947,7 +966,11 @@ impl Core {
     /// Play after the queue has finished is a new start, so it begins at the first playable song
     /// of the last block.
     fn user_play(&mut self) {
-        if self.is_finished() && self.return_to_block_start() {
+        let current = self.q.cursor_pos();
+        let skipped = current.is_some_and(|c| self.q.backend_at(c) == BackendKind::Unplayable);
+        if (self.is_finished() && self.return_to_block_start())
+            || (skipped && self.gate_reason().is_some())
+        {
             self.select_current(0);
             self.invalidate_load();
         }
@@ -1093,20 +1116,32 @@ impl Core {
         self.load_target(target, intent);
     }
 
-    /// Where playback has to continue when the player leaves a block of two or more songs for the
-    /// entry at `pos`, but the queue has another song next. `None` when `pos` is the next song,
-    /// and also when nothing comes next.
-    ///
-    /// Only for the local player, which leaves for another song only when the queue changed as it
-    /// moved on. On Spotify the user can pick any song on the device, and that song is followed.
-    fn overtaken(&self, pos: usize) -> Option<QueueState> {
-        let cursor = self.q.cursor_pos().filter(|_| self.break_item.is_none())?;
+    /// Checks the entry at `pos`, which the local player moved on to. Not for Spotify, where the
+    /// user can pick any song on the device, and that song is followed.
+    fn overtaken(&self, pos: usize) -> Overtaken {
+        let Some(cursor) = self.q.cursor_pos().filter(|_| self.break_item.is_none()) else {
+            return Overtaken::Accept;
+        };
         let (start, end) = (self.q.block_start(cursor), self.q.block_end(cursor));
         if start == end || (start..=end).contains(&pos) {
-            return None;
+            return Overtaken::Accept;
         }
-        advanced(&move_to(&self.q, end), Advance::Ended)
-            .filter(|next| next.cursor_pos() != Some(pos))
+        match advanced(&move_to(&self.q, end), Advance::Ended) {
+            Some(next) if next.cursor_pos() == Some(pos) => Overtaken::Accept,
+            Some(next) => Overtaken::Continue(next),
+            None => Overtaken::Finished,
+        }
+    }
+
+    /// Continues where the queue says when the local player moved on to another song; false when
+    /// the entry at `pos` is right.
+    fn correct_local_handover(&mut self, pos: usize) -> bool {
+        match self.overtaken(pos) {
+            Overtaken::Accept => return false,
+            Overtaken::Continue(next) => self.load_target(next, self.p.play_requested),
+            Overtaken::Finished => self.advance(Advance::Ended),
+        }
+        true
     }
 
     /// Loads `target` from its start.
@@ -1151,6 +1186,16 @@ impl Core {
         self.gate
             .disabled_name(source)
             .map(|name| disabled_reason(&name))
+    }
+
+    /// Notes which servers are not connected, so that paired songs of the others play on without
+    /// theirs.
+    fn update_connections(&mut self) {
+        self.q.disconnected = [SourceType::Jellyfin, SourceType::Plex]
+            .into_iter()
+            .filter(|&source| self.gate.disabled_name(source).is_some())
+            .collect();
+        self.validate_break();
     }
 
     /// Applies the playback gate. Clearing intent makes repeated auth ticks idempotent;
@@ -1311,23 +1356,33 @@ impl Core {
     }
 
     fn backend_run(&self, run: &Run) -> BackendRun {
+        let mut block = 0..0;
+        let mut block_end_uid = None;
         BackendRun {
             kind: run.kind,
             items: run
                 .items
                 .iter()
                 .map(|item| match item {
-                    PlanItem::Song { uid, order_pos } => RunItem::Song {
-                        uid: *uid,
-                        track: self.q.entry_at(*order_pos).track.clone(),
-                    },
+                    PlanItem::Song { uid, order_pos } => {
+                        if !block.contains(order_pos) {
+                            let start = self.q.block_start(*order_pos);
+                            let end = self.q.block_end(*order_pos);
+                            block = start..end + 1;
+                            block_end_uid = (start != end).then(|| self.q.entry_at(end).uid);
+                        }
+                        RunItem::Song {
+                            uid: *uid,
+                            track: self.q.entry_at(*order_pos).track.clone(),
+                            block_end_uid,
+                        }
+                    }
                     PlanItem::Break { break_id, path } => RunItem::Break {
                         break_id: break_id.clone(),
                         path: path.clone(),
                     },
                 })
                 .collect(),
-            block_end_uid: run.block_end_uid,
         }
     }
 
@@ -1481,27 +1536,33 @@ impl Core {
             return;
         }
         let backend = self.backends[index].clone();
+        let mut content_changed = false;
         match event {
             BackendEvent::ItemStarted {
                 key: ItemKey::Song(uid),
                 ..
             } => {
-                let Some(pos) = self.order_position(uid) else {
+                let Some(mut pos) = self.order_position(uid) else {
                     return;
                 };
-                if self.kinds[index] == BackendKind::Local
-                    && let Some(next) = self.overtaken(pos)
-                {
-                    self.load_target(next, self.p.play_requested);
+                if self.kinds[index] == BackendKind::Local && self.correct_local_handover(pos) {
                     return;
                 }
+                let shuffled = self.next_before_shuffle.take()
+                    == Some(self.q.entry_at(self.q.block_end(pos)).uid);
+                let deferred = if self.break_item.is_none() {
+                    QueueOps::start_overtaking_block(&mut self.q, pos, shuffled)
+                } else {
+                    0
+                };
+                pos -= deferred;
+                content_changed = deferred != 0;
+                let still_next = deferred != 0 && self.q.play_next_offset == deferred;
                 let same_item = self.p.current_uid == Some(uid);
                 let skipped = usize::try_from(self.q.cursor + 1)
                     .ok()
                     .and_then(|from| {
-                        (from..pos).find(|&i| {
-                            backend_for(&self.q.entry_at(i).track) == BackendKind::Unplayable
-                        })
+                        (from..pos).find(|&i| self.q.backend_at(i) == BackendKind::Unplayable)
                     })
                     .map(|i| format!("Can't play \"{}\"", self.q.entry_at(i).track.title));
                 if self.break_item.is_some() {
@@ -1509,6 +1570,9 @@ impl Core {
                 }
                 if self.q.cursor_pos() != Some(pos) {
                     self.q = move_to(&self.q, pos);
+                    if still_next {
+                        self.q.play_next_offset = deferred;
+                    }
                 }
                 if let Some(a) = &mut self.active {
                     a.key = ItemKey::Song(uid);
@@ -1639,8 +1703,7 @@ impl Core {
                     && let Some(uid) = uid
                     && let Some(position) = self.order_position(uid)
                 {
-                    if let Some(next) = self.overtaken(position) {
-                        self.load_target(next, self.p.play_requested);
+                    if self.correct_local_handover(position) {
                         return;
                     }
                     // Decoder look-ahead can fail before the target's ItemStarted marker.
@@ -1667,6 +1730,6 @@ impl Core {
                 }
             }
         }
-        self.changed(ChangeOrigin::User, false);
+        self.changed(ChangeOrigin::User, content_changed);
     }
 }

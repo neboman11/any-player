@@ -1202,6 +1202,134 @@ async fn repeat_one_switched_on_as_a_pair_hands_over_repeats_it() {
     assert_eq!(r.local.loaded_first(), ["a", "a"]);
 }
 #[tokio::test(start_paused = true)]
+async fn shuffle_off_at_final_pair_handover_ends_playback() {
+    let mut queue = saved(songs(["x", "a", "b"]), &[1], 0);
+    queue.order = [1, 2, 0].into();
+    let memory = Arc::new(Memory::default());
+    *memory.queue.lock().unwrap() = queue;
+    memory.settings.lock().unwrap().shuffle = true;
+    let r = Rig::new(memory).await;
+    r.play().await;
+    r.start_item(3).await;
+    r.engine.set_shuffle(false, ChangeOrigin::User);
+    settle().await;
+    assert_eq!(r.upcoming(), [] as [&str; 0]);
+    r.start_item(1).await;
+    assert_eq!(r.current(), "b");
+    assert!(!r.play_requested());
+    assert_eq!(r.local.load_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn play_next_overtaken_by_pair_start_is_deferred() {
+    let r = Rig::linked(songs(["x", "a", "b", "c"]), &[1], RepeatMode::Off).await;
+    r.add("p").await;
+    r.add("q").await;
+    r.start_item(2).await;
+    assert_eq!(r.current(), "a");
+    assert_eq!(r.upcoming(), ["b", "p", "q", "c"]);
+    r.start_item(3).await;
+    r.end_run(&r.local).await;
+    assert_eq!(r.local.loaded_first(), ["x", "p"]);
+    assert_eq!(r.current(), "p");
+}
+
+#[tokio::test(start_paused = true)]
+async fn block_overtaking_a_shuffle_leaves_every_other_song_upcoming() {
+    for _ in 0..20 {
+        let ids = ["x", "a", "b", "c", "d", "e", "f"];
+        let r = Rig::linked(songs(ids), &[1], RepeatMode::Off).await;
+        r.engine.set_shuffle(true, ChangeOrigin::User);
+        settle().await;
+        // The player had already moved on to a when shuffle was switched on.
+        r.start_item(2).await;
+        assert_eq!(r.current(), "a");
+        let mut upcoming = r.upcoming();
+        assert_eq!(upcoming[0], "b");
+        upcoming.sort_unstable();
+        assert_eq!(upcoming, ["b", "c", "d", "e", "f"]);
+        assert_eq!(r.local.load_count(), 1);
+    }
+}
+
+impl Rig {
+    async fn connect(&self, source: SourceType, connected: bool) {
+        *self.gate.disabled_source.lock().unwrap() = Some(source);
+        *self.gate.disabled.lock().unwrap() = (!connected).then(|| "Jellyfin".into());
+        self.gate.tx.send(()).unwrap();
+        settle().await;
+    }
+}
+/// The song of the given letter: b and d are on Jellyfin, the others on Plex.
+fn mixed<const N: usize>(ids: [&str; N]) -> Vec<Track> {
+    let source = |id| match id {
+        "b" | "d" => SourceType::Jellyfin,
+        _ => SourceType::Plex,
+    };
+    ids.map(|id| track(id, source(id))).into()
+}
+#[tokio::test(start_paused = true)]
+async fn chain_plays_on_without_the_song_of_a_disconnected_server() {
+    let r = Rig::new(Arc::default()).await;
+    r.connect(SourceType::Jellyfin, false).await;
+    r.set_linked(mixed(["a", "b", "c"]), &[0, 1], 0, ChangeOrigin::User, true)
+        .await;
+    // A server can stream without a login, so b would start, and the gate would pause it.
+    let second = r.local.latest().1.items[1].key();
+    r.local.event(BackendEvent::ItemStarted {
+        load_id: r.local.latest().0,
+        key: second,
+    });
+    settle().await;
+    assert_eq!(r.current(), "c");
+    assert!(r.play_requested());
+    r.end_run(&r.local).await;
+    assert!(!r.play_requested());
+    assert_eq!(r.local.load_count(), 1);
+}
+#[tokio::test(start_paused = true)]
+async fn chain_with_a_disconnected_first_or_last_song_plays_and_repeats_the_rest() {
+    let r = Rig::new(Arc::default()).await;
+    r.connect(SourceType::Jellyfin, false).await;
+    r.engine.set_repeat(RepeatMode::One, ChangeOrigin::User);
+    r.set_linked(mixed(["b", "a", "d"]), &[0, 1], 0, ChangeOrigin::User, true)
+        .await;
+    assert_eq!(r.local.songs(), ["a"]);
+    r.end_run(&r.local).await;
+    assert_eq!(r.current(), "a");
+    assert_eq!(r.local.loaded_first(), ["a", "a"]);
+    assert!(r.play_requested());
+}
+#[tokio::test(start_paused = true)]
+async fn connection_changes_update_a_playing_chain() {
+    let r = Rig::linked(mixed(["a", "b", "c"]), &[0, 1], RepeatMode::Off).await;
+    r.connect(SourceType::Jellyfin, false).await;
+    assert_eq!(r.local.songs(), ["a", "c"]);
+    r.connect(SourceType::Jellyfin, true).await;
+    assert_eq!(r.local.songs(), ["a", "b", "c"]);
+    r.start_item(2).await;
+    r.connect(SourceType::Jellyfin, false).await;
+    assert!(!r.play_requested());
+    r.play().await;
+    assert_eq!(r.current(), "c");
+    assert!(r.play_requested());
+}
+#[tokio::test(start_paused = true)]
+async fn disconnected_songs_without_a_playable_partner_still_pause() {
+    for (ids, links) in [(["a", "b", "c"], &[][..]), (["a", "b", "d"], &[1][..])] {
+        let r = Rig::new(Arc::default()).await;
+        r.connect(SourceType::Jellyfin, false).await;
+        r.set_linked(mixed(ids), links, 0, ChangeOrigin::User, true)
+            .await;
+        r.start_item(2).await;
+        assert_eq!(r.current(), "b");
+        assert!(!r.play_requested());
+        let reason = r.engine.player().borrow().disabled_reason.clone();
+        assert!(reason.unwrap().contains("Jellyfin"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn late_item_start_after_unpaired_song_moves_the_cursor() {
     let r = Rig::linked(songs(["a", "b", "c"]), &[], RepeatMode::Off).await;
     r.start_item(2).await;

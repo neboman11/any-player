@@ -133,6 +133,8 @@ struct ServerState {
     app: Mutex<Option<String>>,
     requests: Mutex<Vec<(String, String, String)>>,
     failed_push: AtomicBool,
+    playlist_put_race: Mutex<Option<JsonElement>>,
+    conditional_playlists: AtomicBool,
     not_modified: AtomicBool,
     block: AtomicBool,
     requested: Semaphore,
@@ -166,16 +168,33 @@ async fn push(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let body = std::str::from_utf8(&body).unwrap();
     s.0.requests.lock().unwrap().push((
         format!("/v1/state/{ns}"),
         authorization(&headers),
-        String::from_utf8(body.to_vec()).unwrap(),
+        body.into(),
     ));
     if s.0.failed_push.load(Ordering::SeqCst) {
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
-    } else {
-        StatusCode::OK.into_response()
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if ns == "playlists" && s.0.conditional_playlists.load(Ordering::SeqCst) {
+        let mut snapshot = s.0.snapshot.lock().unwrap();
+        if let Some(newer) = s.0.playlist_put_race.lock().unwrap().take() {
+            *snapshot = newer.to_string();
+        }
+        let v = field(&json(&snapshot), "version")
+            .as_long_lenient()
+            .unwrap();
+        let push = json(body);
+        if field(&push, "expected_version")
+            .as_long_lenient()
+            .is_some_and(|e| e != v)
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        *snapshot = playlists_snapshot(v + 1, field(&push, "data").clone()).to_string();
+    }
+    StatusCode::OK.into_response()
 }
 async fn push_app(State(s): State<Server>, headers: HeaderMap, body: Bytes) -> Response {
     push(State(s), Path("app-state".to_owned()), headers, body).await
@@ -247,6 +266,8 @@ impl Rig {
             app: Mutex::new(None),
             requests: Mutex::new(vec![]),
             failed_push: AtomicBool::new(false),
+            playlist_put_race: Mutex::new(None),
+            conditional_playlists: AtomicBool::new(false),
             not_modified: AtomicBool::new(false),
             block: AtomicBool::new(false),
             requested: Semaphore::new(0),
@@ -1703,7 +1724,7 @@ async fn restore_keeps_pairs_the_user_already_made() {
         playlists_payload("Base", &[("a", "b")]),
     ))
     .await;
-    let own = ("Base".to_owned(), pairs_json(&[("b", "c")]));
+    let own = ("Base".to_owned(), pairs_json(&[("a", "b"), ("b", "c")]));
     assert_eq!(name_and_pairs(&rig.local_playlists().await), own);
     assert_eq!(rig.pushed_playlists(), [own]);
 }
@@ -1718,10 +1739,22 @@ async fn first_upload_after_update_restores_before_pushing() {
     assert_eq!(rig.paths(), ["/v1/snapshot", "/v1/state/playlists"]);
     assert_eq!(rig.pushed_playlists(), std::slice::from_ref(&both));
     assert!(rig.pairs_restored().await);
-    // Marked: later uploads go straight out.
+    // Marked: restoration is skipped, but each automatic upload still reads the server.
+    rig.snapshot(playlists_snapshot(
+        2,
+        field(&rig.pushes("playlists")[0], "data").clone(),
+    ));
     rig.rename("Again").await;
     rig.upload_playlists().await;
-    assert_eq!(rig.paths().len(), 3);
+    assert_eq!(
+        rig.paths(),
+        [
+            "/v1/snapshot",
+            "/v1/state/playlists",
+            "/v1/snapshot",
+            "/v1/state/playlists"
+        ]
+    );
 
     let mut rig = Rig::synced_by_older_app().await;
     rig.rename("Edited").await;
@@ -1801,7 +1834,7 @@ async fn failed_restore_leaves_nothing_behind_and_runs_again() {
     .await;
     rig.merge(&snapshot).await;
     let target = rig.target.clone();
-    assert!(!rig.actor.push_domain(0, &target, None).await.unwrap());
+    assert!(!rig.actor.check_playlist_upload(&target).await.unwrap());
     assert_eq!(rig.pushes("playlists"), [] as [JsonElement; 0]);
     assert!(!rig.pairs_restored().await);
     assert_eq!(rig.playlists_base().await, base);
@@ -1818,12 +1851,314 @@ async fn failed_restore_leaves_nothing_behind_and_runs_again() {
     assert!(rig.pairs_restored().await);
     assert_eq!(rig.pushes("playlists"), [] as [JsonElement; 0]);
 }
+impl Rig {
+    async fn synced_playlists() -> Self {
+        let mut rig = Self::playlists().await;
+        let baseline = playlists_snapshot(1, playlists_payload("Base", &[]));
+        rig.snapshot(&baseline);
+        rig.merge(&baseline).await;
+        rig.server
+            .0
+            .conditional_playlists
+            .store(true, Ordering::SeqCst);
+        rig
+    }
+    async fn receive_playlists(&mut self, version: i64) {
+        self.actor
+            .receive(SyncUpdate {
+                namespace: "playlists".into(),
+                version: Some(version),
+                source_client_id: None,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn new_pair_conflicts_with_pending_rename_with_or_without_realtime_notice() {
+    for realtime in [false, true] {
+        let mut rig = Rig::synced_playlists().await;
+        rig.rename("Desktop").await;
+        let remote = playlists_snapshot(2, playlists_payload("Base", &[("a", "b")]));
+        rig.snapshot(&remote);
+        if realtime {
+            rig.receive_playlists(2).await;
+        } else {
+            rig.upload_playlists().await;
+        }
+        assert!(
+            rig.actor.state.borrow().playlist_confirmation_required,
+            "realtime: {realtime}"
+        );
+        assert_eq!(rig.pushed_playlists(), []);
+        assert_eq!(
+            name_and_pairs(field(
+                &json(&rig.server.0.snapshot.lock().unwrap()),
+                "playlists"
+            ))
+            .1,
+            pairs_json(&[("a", "b")])
+        );
+        rig.actor.command(Command::Resolve(false)).await.unwrap();
+        assert!(!rig.actor.state.borrow().playlist_sync_paused);
+        rig.rename("After choosing the server").await;
+        rig.upload_playlists().await;
+        assert_eq!(
+            rig.pushed_playlists(),
+            [(
+                "After choosing the server".into(),
+                pairs_json(&[("a", "b")])
+            )]
+        );
+        assert_eq!(
+            field(&rig.pushes("playlists")[0], "expected_version").as_long_lenient(),
+            Some(2)
+        );
+    }
+}
+
+#[tokio::test]
+async fn playlist_write_conflict_reconciles_after_backoff_without_overwriting_pair() {
+    let mut rig = Rig::synced_playlists().await;
+    let baseline = rig.playlists_base().await;
+    rig.rename("Desktop").await;
+    *rig.server.0.playlist_put_race.lock().unwrap() = Some(playlists_snapshot(
+        2,
+        playlists_payload("Base", &[("a", "b")]),
+    ));
+    rig.upload_playlists().await;
+    assert_eq!(
+        rig.playlists_base().await,
+        baseline,
+        "a 409 cannot record the attempted write"
+    );
+    let attempt = rig.pushes("playlists");
+    assert_eq!(attempt.len(), 1);
+    assert_eq!(
+        field(&attempt[0], "expected_version").as_long_lenient(),
+        Some(1)
+    );
+    let retry = rig.actor.domains[0].due.unwrap();
+    assert!(retry > Instant::now());
+    rig.actor.timers().await.unwrap();
+    assert_eq!(rig.pushes("playlists").len(), 1);
+    rig.upload_playlists().await;
+    assert!(rig.actor.state.borrow().playlist_confirmation_required);
+    assert_eq!(rig.pushes("playlists").len(), 1);
+}
+
+#[tokio::test]
+async fn unpaired_playlist_conflict_keeps_local_and_devices_do_not_echo() {
+    let mut rig = Rig::synced_playlists().await;
+    let mut other = Rig::synced_playlists().await;
+    rig.rename("Desktop").await;
+    other.rename("Phone").await;
+    other.upload_playlists().await;
+    assert_eq!(
+        other.pushed_playlists(),
+        [("Phone".into(), JsonElement::Null)]
+    );
+    let phone = json(&other.server.0.snapshot.lock().unwrap());
+    rig.snapshot(&phone);
+    rig.upload_playlists().await;
+    assert!(!rig.actor.state.borrow().playlist_confirmation_required);
+    assert_eq!(
+        rig.pushed_playlists(),
+        [("Desktop".into(), JsonElement::Null)]
+    );
+    assert_eq!(
+        field(&rig.pushes("playlists")[0], "expected_version").as_long_lenient(),
+        Some(2)
+    );
+    let desktop = json(&rig.server.0.snapshot.lock().unwrap());
+    other.snapshot(&desktop);
+    other.receive_playlists(3).await;
+    for device in [&mut other, &mut rig] {
+        device.upload_playlists().await;
+        assert_eq!(name_and_pairs(&device.local_playlists().await).0, "Desktop");
+        assert_eq!(device.pushes("playlists").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn failed_playlist_preflight_never_sends_a_put() {
+    let mut rig = Rig::synced_playlists().await;
+    rig.rename("Desktop").await;
+    rig.snapshot("not json");
+    rig.upload_playlists().await;
+    assert_eq!(rig.paths(), ["/v1/snapshot"]);
+    assert!(rig.actor.domains[0].due.is_some());
+    rig.snapshot(playlists_snapshot(1, playlists_payload("Base", &[])));
+    rig.upload_playlists().await;
+    assert_eq!(
+        rig.pushed_playlists(),
+        [("Desktop".into(), JsonElement::Null)]
+    );
+}
+
+#[tokio::test]
+async fn syncing_continues_after_keeping_the_local_playlists() {
+    let mut rig = Rig::synced_playlists().await;
+    rig.rename("Desktop").await;
+    rig.snapshot(playlists_snapshot(
+        2,
+        playlists_payload("Base", &[("a", "b")]),
+    ));
+    rig.upload_playlists().await;
+    assert!(rig.actor.state.borrow().playlist_sync_paused);
+    rig.upload_playlists().await;
+    assert_eq!(rig.pushes("playlists").len(), 0);
+    rig.actor.command(Command::Resolve(true)).await.unwrap();
+    assert!(!rig.actor.state.borrow().playlist_sync_paused);
+    rig.rename("Later").await;
+    rig.upload_playlists().await;
+    let versions: Vec<_> = rig
+        .pushes("playlists")
+        .iter()
+        .map(|push| field(push, "expected_version").as_long_lenient())
+        .collect();
+    assert_eq!(versions, [None, Some(3)]);
+    assert_eq!(
+        rig.pushed_playlists(),
+        ["Desktop", "Later"].map(|name| (name.to_owned(), JsonElement::Null))
+    );
+}
+
+#[tokio::test]
+async fn keep_local_restores_pairs_only_when_the_server_can_be_read() {
+    for readable in [true, false] {
+        let mut rig = Rig::synced_by_older_app().await;
+        rig.snapshot(playlists_snapshot(
+            1,
+            playlists_payload("Base", &[("a", "b")]),
+        ));
+        rig.actor.command(Command::Connect).await.unwrap();
+        assert!(rig.actor.state.borrow().conflict_pending);
+        if !readable {
+            rig.snapshot("not json");
+        }
+        rig.actor.command(Command::Resolve(true)).await.unwrap();
+        let pairs = if readable {
+            pairs_json(&[("a", "b")])
+        } else {
+            JsonElement::Null
+        };
+        assert_eq!(rig.pushed_playlists(), [("Base".to_owned(), pairs)]);
+        assert_eq!(rig.pairs_restored().await, readable);
+    }
+}
+
+#[tokio::test]
+async fn unpaired_conflict_after_a_failed_upload_or_at_startup_still_asks() {
+    for startup in [false, true] {
+        let mut rig = Rig::synced_playlists().await;
+        rig.rename("Desktop").await;
+        if !startup {
+            rig.server.0.failed_push.store(true, Ordering::SeqCst);
+            rig.upload_playlists().await;
+            rig.server.0.failed_push.store(false, Ordering::SeqCst);
+        }
+        let pushes = rig.pushes("playlists").len();
+        let phone = playlists_snapshot(2, playlists_payload("Phone", &[]));
+        rig.snapshot(&phone);
+        if startup {
+            rig.merge(&phone).await;
+        } else {
+            rig.upload_playlists().await;
+        }
+        assert!(
+            rig.actor.state.borrow().playlist_confirmation_required,
+            "startup: {startup}"
+        );
+        assert_eq!(rig.pushes("playlists").len(), pushes);
+    }
+}
+
+#[tokio::test]
+async fn unpaired_version_conflict_is_decided_like_a_first_upload() {
+    let mut rig = Rig::synced_playlists().await;
+    rig.rename("Desktop").await;
+    *rig.server.0.playlist_put_race.lock().unwrap() =
+        Some(playlists_snapshot(2, playlists_payload("Phone", &[])));
+    rig.upload_playlists().await;
+    rig.upload_playlists().await;
+    assert!(!rig.actor.state.borrow().playlist_confirmation_required);
+    let server = json(&rig.server.0.snapshot.lock().unwrap());
+    assert_eq!(name_and_pairs(field(&server, "playlists")).0, "Desktop");
+    assert_eq!(field(&server, "version").as_long_lenient(), Some(3));
+    assert!(rig.actor.domains[0].due.is_none());
+}
+
+#[tokio::test]
+async fn upload_whose_answer_was_lost_is_not_repeated() {
+    let mut rig = Rig::synced_playlists().await;
+    rig.set_pairs(&[("a", "b")]).await;
+    rig.server.0.failed_push.store(true, Ordering::SeqCst);
+    rig.upload_playlists().await;
+    rig.server.0.failed_push.store(false, Ordering::SeqCst);
+    // The server stored the upload before the connection broke.
+    let stored = field(&rig.pushes("playlists")[0], "data").clone();
+    rig.snapshot(playlists_snapshot(2, stored.clone()));
+    rig.upload_playlists().await;
+    assert!(!rig.actor.state.borrow().playlist_confirmation_required);
+    assert_eq!(rig.pushes("playlists").len(), 1);
+    let agreed = signatures::playlists(Some(&stored));
+    assert_eq!(
+        rig.playlists_base().await,
+        SyncSignatures {
+            remote: agreed.clone(),
+            local: agreed
+        }
+    );
+}
+
+#[tokio::test]
+async fn playlist_upload_does_not_hide_a_settings_change() {
+    let mut rig = Rig::synced_playlists().await;
+    let mut domains = domains();
+    domains.app_state = false;
+    domains.playlists = true;
+    domains.settings = true;
+    rig.actor
+        .deps
+        .settings
+        .update(|s| s.sync.domains = domains)
+        .await
+        .unwrap();
+    let enabled = rig.actor.deps.settings.get().player.normalization_enabled;
+    rig.rename("Desktop").await;
+    rig.snapshot(json(&format!(
+        r#"{{"version":2,"playlists":{},"settings":{{"audio_normalization_enabled":{}}}}}"#,
+        playlists_payload("Base", &[]),
+        !enabled
+    )));
+    rig.upload_playlists().await;
+    assert_eq!(rig.pushes("playlists").len(), 1);
+    rig.snapshot(json(&format!(
+        r#"{{"version":3,"playlists":{},"settings":{{"audio_normalization_enabled":{}}}}}"#,
+        playlists_payload("Desktop", &[]),
+        !enabled
+    )));
+    rig.actor
+        .receive(SyncUpdate {
+            namespace: "settings".into(),
+            version: Some(2),
+            source_client_id: None,
+        })
+        .await
+        .unwrap();
+    let after = rig.actor.deps.settings.get().player.normalization_enabled;
+    assert_eq!(after, !enabled);
+}
+
 #[tokio::test]
 async fn playlist_edit_keeps_android_pairs() {
     let mut rig = Rig::playlists().await;
     let pairs = [("a", "b"), ("b", "c")];
     rig.merge(&playlists_snapshot(1, playlists_payload("Base", &pairs)))
         .await;
+    rig.snapshot(playlists_snapshot(1, playlists_payload("Base", &pairs)));
     rig.rename("Renamed").await;
     rig.upload_playlists().await;
     assert_eq!(
