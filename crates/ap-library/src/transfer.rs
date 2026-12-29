@@ -239,6 +239,8 @@ pub fn plan_playlist_import(
         local == links.get(id).map_or(&[][..], Vec::as_slice)
     };
     let remapped = |id: &str| format!("{id}_{suffix}_{}", name_uuid_from_bytes(id.as_bytes()));
+    // A file from a device that kept both versions already holds a playlist with the id of the copy.
+    let mut taken: HashSet<String> = data.custom_playlists.iter().map(|p| p.id.clone()).collect();
     for p in &mut data.custom_playlists {
         match local.get(p.id.as_str()) {
             None => summary.playlists_added += 1,
@@ -246,7 +248,10 @@ pub fn plan_playlist_import(
             Some(old)
                 if old.name != p.name || old.updated_at != p.updated_at || !same_links(&p.id) =>
             {
-                let id = remapped(&p.id);
+                let mut id = remapped(&p.id);
+                while !taken.insert(id.clone()) {
+                    id = remapped(&id);
+                }
                 remap.insert(p.id.clone(), id.clone());
                 p.id = id;
                 summary.playlists_added += 1;
@@ -1080,32 +1085,41 @@ pub fn import_json_conn(
     })?)
 }
 
-/// The playlist id and the readable pairs of a sync `playlists` entry; `None` without any.
-fn entry_pairs(entry: &JsonElement) -> Option<(&str, Vec<SongLink>)> {
+/// The playlist id, the readable pairs of a sync `playlists` entry and the number of pairs with a
+/// source this version does not know; `None` without any.
+fn entry_pairs(entry: &JsonElement) -> Option<(&str, Vec<SongLink>, usize)> {
     let entry = entry.as_object()?;
     let JsonElement::String(id) = entry.get("playlist")?.as_object()?.get("id")? else {
         return None;
     };
     let pairs = entry.get("pairs")?.as_array()?;
+    let mut unknown = 0;
     let links: Vec<_> = pairs
         .iter()
         .filter_map(|pair| serde_json::from_str(&pair.to_string()).ok())
-        .filter_map(parse_pair)
+        .filter_map(|pair| {
+            let link = parse_pair(pair);
+            unknown += usize::from(link.is_none());
+            link
+        })
         .collect();
-    (!links.is_empty()).then_some((id.as_str(), links))
+    (!links.is_empty() || unknown > 0).then_some((id.as_str(), links, unknown))
 }
 
 /// Copies missing pairs into local playlists with the same id, keeping local links on conflict.
 /// Own playlists only get pairs whose songs they still contain; combined playlists keep links
 /// for songs that can return. Skips malformed pairs without changing anything else, including
-/// `updated_at`. Runs in the caller's transaction.
-pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Result<()> {
+/// `updated_at`. Returns a warning for each pair with an unknown source, as an import does. Runs
+/// in the caller's transaction.
+pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Result<Vec<String>> {
     let entries = playlists.as_array().unwrap_or_default();
     Ok(in_tx(c, |c| {
-        for (id, mut links) in entries.iter().filter_map(entry_pairs) {
+        let mut warnings = vec![];
+        for (id, mut links, unknown) in entries.iter().filter_map(entry_pairs) {
             let Some(playlist) = store::get_playlist(c, id)? else {
                 continue;
             };
+            warnings.extend(std::iter::repeat_n(UNKNOWN_PAIR_SOURCE.to_owned(), unknown));
             if playlist.playlist_type == PlaylistType::Standard {
                 let tracks: Vec<_> = store::list_tracks(c, id)?
                     .iter()
@@ -1122,7 +1136,7 @@ pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Res
                 }
             }
         }
-        Ok(())
+        Ok(warnings)
     })?)
 }
 

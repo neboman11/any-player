@@ -1347,6 +1347,7 @@ async fn empty_queue_links_are_sent_for_unpaired_queue() {
         Some(false),
         "off",
         &[1],
+        None,
     );
     let base = rig
         .actor
@@ -1465,6 +1466,7 @@ async fn applying_linked_queue_is_not_pushed_back() {
         Some(false),
         "off",
         &[0],
+        None,
     );
     let base = rig
         .actor
@@ -1481,6 +1483,100 @@ async fn applying_linked_queue_is_not_pushed_back() {
     rig.merge(&snapshot).await;
     assert_eq!(rig.queue_state().content_version, applied.content_version);
     assert_eq!(rig.pushes("app-state"), [] as [JsonElement; 0]);
+}
+
+#[test]
+fn queue_state_fixture() {
+    let fixtures = json(include_str!("../../../../fixtures/queue_state.json"));
+    let cases = field(&fixtures, "cases").as_array().unwrap();
+    assert_ne!(cases.len(), 0, "fixture has no cases");
+    for case in cases {
+        let name = text(field(case, "name")).unwrap();
+        let data = json(text(field(case, "app_state_text")).unwrap());
+        let queue = decode_queue(&data);
+        let links = queue_links::decode(&data, &queue).map(|links| {
+            let index = |i: usize| JsonElement::Number(i.to_string());
+            JsonElement::Array(links.into_iter().map(index).collect())
+        });
+        assert_eq!(
+            links.as_ref().unwrap_or(&JsonElement::Null),
+            field(case, "links"),
+            "links of {name}"
+        );
+        let index = remote_current_index(&data, &queue)
+            .map_or(JsonElement::Null, |i| JsonElement::Number(i.to_string()));
+        assert_eq!(&index, field(case, "current_index"), "index of {name}");
+        assert_eq!(
+            Some(&*remote_signature(&data)),
+            text(field(case, "signature")),
+            "signature of {name}"
+        );
+    }
+}
+/// `paired_state` without links from a sender that names the position of the current song.
+fn indexed_state(current: &str, queue: &[&str], index: usize) -> JsonElement {
+    let mut state = paired_state(current, queue, Some(vec![]));
+    if let JsonElement::Object(map) = &mut state {
+        let index = JsonElement::Number(index.to_string());
+        map.insert("current_queue_index".into(), index);
+    }
+    state
+}
+#[tokio::test]
+async fn position_of_a_repeated_current_song_is_sent() {
+    let mut rig = Rig::new(domains()).await;
+    rig.start().await;
+    rig.linked_queue(&["a", "b", "a"], &[]).await;
+    let index = |payload: &JsonElement| {
+        payload
+            .as_object()
+            .unwrap()
+            .get("current_queue_index")
+            .cloned()
+    };
+    let number = |n: &str| Some(JsonElement::Number(n.into()));
+    assert_eq!(index(&rig.push_queue().await), number("0"));
+    let last = rig.queue_state().entries[2].uid;
+    rig.actor.deps.engine.jump_to_uid(last);
+    rig.actor.deps.engine.flush().await;
+    let payload = rig.push_queue().await;
+    assert_eq!(index(&payload), number("2"));
+    assert_eq!(rig.actor.local_signature(), remote_signature(&payload));
+    let single = rig.queue_state().entries[1].uid;
+    rig.actor.deps.engine.jump_to_uid(single);
+    rig.actor.deps.engine.flush().await;
+    assert_eq!(index(&rig.push_queue().await), None);
+}
+#[tokio::test]
+async fn repeated_song_resumes_at_the_copy_that_plays_on_the_other_device() {
+    let mut rig = Rig::new(domains()).await;
+    let queue = ["a", "b", "a", "c"];
+    let copy = |version, index| app_snapshot(version, indexed_state("a", &queue, index));
+    rig.snapshot(copy(1, 2));
+    rig.start().await;
+    rig.actor.observed.store(true, Ordering::SeqCst);
+    assert_eq!(rig.queue_state().cursor, 2);
+    // The same songs, but another copy plays.
+    let snapshot = copy(2, 0);
+    rig.merge(&snapshot).await;
+    let applied = rig.queue_state();
+    assert_eq!(applied.cursor, 0);
+    let base = rig.actor.base(SyncDomain::AppState, &rig.target).await;
+    let base = base.unwrap().unwrap();
+    assert_eq!(base.remote, base.local);
+    rig.merge(&snapshot).await;
+    assert_eq!(rig.queue_state().content_version, applied.content_version);
+    assert_eq!(rig.pushes("app-state"), [] as [JsonElement; 0]);
+    // An older app names no position: the first copy as before, or the one that plays already.
+    let old = paired_state("a", &["x", "a", "a"], None);
+    rig.merge(&app_snapshot(3, old)).await;
+    assert_eq!(rig.queue_state().cursor, 1);
+    let last = rig.queue_state().entries[2].uid;
+    rig.actor.deps.engine.jump_to_uid(last);
+    rig.actor.deps.engine.flush().await;
+    let old = paired_state("a", &["x", "a", "a"], None);
+    assert!(rig.actor.apply_app(&old, false).await);
+    assert_eq!(rig.queue_state().cursor, 2);
 }
 
 /// Playlist `p` with the songs a, b and c, as Android stores it.
@@ -2165,4 +2261,110 @@ async fn playlist_edit_keeps_android_pairs() {
         rig.pushed_playlists(),
         [("Renamed".to_owned(), pairs_json(&pairs))]
     );
+}
+
+fn update(namespace: &str, version: i64) -> SyncUpdate {
+    SyncUpdate {
+        namespace: namespace.into(),
+        version: Some(version),
+        source_client_id: None,
+    }
+}
+#[tokio::test]
+async fn settings_and_playlists_changed_together_both_arrive() {
+    for order in [["settings", "playlists"], ["playlists", "settings"]] {
+        let mut rig = Rig::synced_playlists().await;
+        let mut domains = domains();
+        domains.playlists = true;
+        domains.settings = true;
+        let settings = rig.actor.deps.settings.clone();
+        settings.update(|s| s.sync.domains = domains).await.unwrap();
+        let enabled = !settings.get().player.normalization_enabled;
+        // Both changes are on the server before the first notice is handled.
+        rig.snapshot(json(&format!(
+            r#"{{"version":3,"playlists":{},"settings":{{"audio_normalization_enabled":{enabled}}},"app_state":{}}}"#,
+            playlists_payload("Android", &[]),
+            state("realtime"),
+        )));
+        for (namespace, version) in order.into_iter().zip(2..) {
+            rig.actor.receive(update(namespace, version)).await.unwrap();
+        }
+        assert_eq!(
+            settings.get().player.normalization_enabled,
+            enabled,
+            "{order:?}"
+        );
+        let name = name_and_pairs(&rig.local_playlists().await).0;
+        assert_eq!(name, "Android", "{order:?}");
+        rig.actor.receive(update("app_state", 3)).await.unwrap();
+        assert_eq!(rig.queue_state().current().unwrap().track.id, "realtime");
+        // Neither is fetched again for the same version.
+        let requests = rig.paths().len();
+        for namespace in order {
+            rig.actor.receive(update(namespace, 3)).await.unwrap();
+        }
+        assert_eq!(rig.paths().len(), requests, "{order:?}");
+    }
+}
+#[tokio::test]
+async fn upload_is_retried_after_a_failed_pair_restore() {
+    let mut rig = Rig::synced_by_older_app().await;
+    let snapshot = playlists_snapshot(1, playlists_payload("Base", &[("a", "b")]));
+    rig.snapshot(&snapshot);
+    rig.rename("Desktop").await;
+    rig.sql(
+        "CREATE TRIGGER fail_mark BEFORE INSERT ON sync_pairs_restored
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    )
+    .await;
+    // Not while the user is asked something.
+    rig.actor
+        .state
+        .send_modify(|s| s.playlist_sync_paused = true);
+    rig.merge(&snapshot).await;
+    assert!(rig.actor.domains[0].due.is_none());
+    rig.actor
+        .state
+        .send_modify(|s| s.playlist_sync_paused = false);
+
+    rig.merge(&snapshot).await;
+    let first = rig.actor.domains[0].due.expect("a retry is scheduled") - Instant::now();
+    assert!(first <= MIN_PUSH);
+    rig.merge(&snapshot).await;
+    let second = rig.actor.domains[0].due.unwrap() - Instant::now();
+    assert!(second > first, "the usual backoff");
+    assert_eq!(rig.pushes("playlists"), [] as [JsonElement; 0]);
+    rig.sql("DROP TRIGGER fail_mark;").await;
+    rig.upload_playlists().await;
+    assert_eq!(
+        rig.pushed_playlists(),
+        [("Desktop".to_owned(), pairs_json(&[("a", "b")]))]
+    );
+}
+#[tokio::test]
+async fn restore_reports_pairs_of_an_unknown_source() {
+    const WARNING: &str = "Unknown source in song pair; skipped";
+    // One pair is of a source this version does not know, one conflicts with a local pair.
+    let unknown = r#"{"first_source":"tidal","first_track_id":"a","second_source":"jellyfin","second_track_id":"b"}"#;
+    for (with_unknown, keep_local) in [(true, false), (false, false), (true, true)] {
+        let mut rig = Rig::synced_by_older_app().await;
+        rig.set_pairs(&[("a", "c")]).await;
+        let mut playlists = playlists_payload("Base", &[("a", "b")]).to_string();
+        if with_unknown {
+            playlists = playlists.replacen("\"pairs\":[", &format!("\"pairs\":[{unknown},"), 1);
+            assert!(playlists.contains("tidal"));
+        }
+        let snapshot = playlists_snapshot(1, json(&playlists));
+        rig.snapshot(&snapshot);
+        if keep_local {
+            rig.actor.command(Command::Connect).await.unwrap();
+            rig.actor.command(Command::Resolve(true)).await.unwrap();
+        } else {
+            rig.merge(&snapshot).await;
+        }
+        assert!(rig.pairs_restored().await);
+        let status = rig.actor.state.borrow().import_status.clone();
+        let warned = status.as_ref().is_some_and(|s| s.contains(WARNING));
+        assert_eq!(warned, with_unknown, "{status:?}");
+    }
 }

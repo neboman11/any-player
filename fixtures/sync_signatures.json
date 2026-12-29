@@ -258,6 +258,108 @@
                 0
             ],
             "expected": "5b9e396eeee44a7cc286b13f0093f80acc957f95cedf60033e39f907d3703cd8"
+        },
+        {
+            "name": "repeated_current_first_copy",
+            "current": {
+                "id": "a",
+                "title": "Title a",
+                "artist": "Artist",
+                "source": "spotify"
+            },
+            "queue": [
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "b",
+                    "title": "Title b",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                }
+            ],
+            "shuffle": false,
+            "repeat": "off",
+            "current_index": 0,
+            "expected": "7b7863d41d9d1884d4e4ca566b7047eaf669b405c8ea550fa690570c550538ee"
+        },
+        {
+            "name": "repeated_current_last_copy",
+            "current": {
+                "id": "a",
+                "title": "Title a",
+                "artist": "Artist",
+                "source": "spotify"
+            },
+            "queue": [
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "b",
+                    "title": "Title b",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                }
+            ],
+            "shuffle": false,
+            "repeat": "off",
+            "current_index": 2,
+            "expected": "1c17d20b881840b508d4b5ed8eb3dc92bc2f862c1d8dfc8b7ea380b4ae46d461"
+        },
+        {
+            "name": "repeated_current_linked",
+            "current": {
+                "id": "a",
+                "title": "Title a",
+                "artist": "Artist",
+                "source": "spotify"
+            },
+            "queue": [
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "b",
+                    "title": "Title b",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                }
+            ],
+            "shuffle": true,
+            "repeat": "one",
+            "links": [
+                1
+            ],
+            "current_index": 2,
+            "expected": "f1f78fcb55069ddf22161c13b88d13af4b1ce66b11e7f09136e0b28df5589247"
         }
     ],
     "playlists": [

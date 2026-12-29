@@ -871,6 +871,40 @@ async fn keep_local_treats_different_pairs_as_a_conflict() {
 }
 
 #[tokio::test]
+async fn keep_local_picks_a_free_id_when_the_file_holds_its_own_conflict_copy() {
+    let import = async |service: &TransferService, data| {
+        let keep = MergePolicy::MergeKeepLocal;
+        service
+            .import_data(data, keep, false, "import", true)
+            .await
+            .unwrap()
+    };
+    // A device that kept both versions exports p and its conflict copy.
+    let (_dir, _db, other) = service_with(songs(vec![pair("p", A, B)])).await;
+    import(&other, songs(vec![pair("p", A, C)])).await;
+    let file = other.snapshot().await.unwrap();
+    assert_eq!(file.custom_playlists.len(), 2);
+
+    // Here p differs again, so that it gets a copy too.
+    let (_dir, _db, service) = service_with(songs(vec![])).await;
+    let before = service.snapshot().await.unwrap();
+    import(&service, file.clone()).await;
+    let after = service.snapshot().await.unwrap();
+    assert_eq!(after.custom_playlists.len(), 3);
+    assert!(after.custom_playlists.contains(&before.custom_playlists[0]));
+    let mut links: Vec<_> = after
+        .playlist_links
+        .iter()
+        .map(|l| l.second_track_id.clone())
+        .collect();
+    links.sort();
+    assert_eq!(links, ["b", "c"], "both versions arrive");
+    // The same file again changes nothing.
+    import(&service, file).await;
+    assert_eq!(service.snapshot().await.unwrap(), after);
+}
+
+#[tokio::test]
 async fn keep_local_keeps_identity_when_validated_pairs_match() {
     let (_dir, _db, service) = service_with(songs(vec![pair("p", A, B), pair("p", B, C)])).await;
     let before = service.snapshot().await.unwrap();
@@ -1219,6 +1253,30 @@ async fn restore_skips_pairs_of_a_song_removed_from_an_own_playlist() {
         .await
         .unwrap();
     assert_eq!(service.snapshot().await.unwrap().playlist_links, none);
+}
+
+#[tokio::test]
+async fn restore_ignores_a_pair_with_a_missing_song_that_conflicts_with_a_valid_one() {
+    // The pair with the missing song comes first in link order and would take the place.
+    let (_dir, db, service) = service_with(songs(vec![])).await;
+    db.call(|c| {
+        c.execute("DELETE FROM playlist_tracks WHERE track_id = 'a'", [])?;
+        let payload = ap_model::JsonElement::parse(
+            r#"[{"playlist":{"id":"p"},"pairs":[
+              {"first_source":"plex","first_track_id":"a","second_source":"plex","second_track_id":"c"},
+              {"first_source":"spotify","first_track_id":"b","second_source":"plex","second_track_id":"c"}
+            ]}]"#,
+        )
+        .unwrap();
+        import_missing_pairs_conn(c, &payload)
+            .map_err(|e| ap_store::StoreError::Invalid(e.to_string()))
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        service.snapshot().await.unwrap().playlist_links,
+        [pair("p", B, C)]
+    );
 }
 
 #[tokio::test]

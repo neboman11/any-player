@@ -8,6 +8,7 @@ documents, hashes) are stored as JSON strings.
 | File | Source (Android) | Contents |
 |---|---|---|
 | `sync_signatures.json` | `app/.../sync/SyncBase.kt` — `appStateSignature`, `playlistsSignature`, `settingsSignature`, `syncBaseTarget` | `app_state`, `playlists`, `settings`, `base_target` vectors (`expected` = hex SHA-256, or `<normalized url>#<hex>`). Tracks use AppJson encoding (camelCase, lowercase source, nulls/defaults omitted). |
+| `queue_state.json` | `queue_links` and `current_queue_index` as received | `cases[]`: `app_state_text` (exact payload), `links` (accepted positions in `queue` as sent, `null` when the sender gives no list), `current_index` (the accepted position of a repeated current song or `null`) and `signature` of the received state. |
 | `state_transfer.json` | `core/data/.../transfer` — `AnyPlayerStateEnvelope` via `AppJson`, `StateTransferCrypto`, `LegacyStateTransfer.decodeAndVerify` | `cases[]`: `envelope_json` (exact file text), `integrity_input` (envelope with `integrity.sha256 = ""`), `sha256`, `passphrase`, `encrypted_file` (exact PRIVATE file text, real `encrypt` with `kdfIterations = 1000`; random salt/nonce, so it is a decrypt vector). |
 | `config_ids.json` | `core/data/.../transfer/LegacyConfigFiles.kt` | `name_uuid[]`: `UUID.nameUUIDFromBytes(key UTF-8)` (v3/MD5) as used by `stableId`; `export_json[]`: exact text of a `List<ConfigCustomPlaylist>` encoded with the sync `Json { ignoreUnknownKeys = true }` config. |
 | `volume_normalization.json` | `core/model/.../VolumeNormalization.kt` | `effective(base, source, enabled=true)` for base 0..=100 per source; `disabled` = enabled=false. |
@@ -17,6 +18,7 @@ documents, hashes) are stored as JSON strings.
 
 Paired-song fixtures use `linked: true` on a queue entry linked to the next entry
 (omitted for unlinked entries), `links` for linked positions in the signature queue,
+`current_index` for the position of a repeated current song in that queue,
 `pairs` for config playlist pairs, and `playlistLinks` for state transfer pairs.
 Empty pair lists are omitted from exported files.
 

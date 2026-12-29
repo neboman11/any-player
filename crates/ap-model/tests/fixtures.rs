@@ -72,12 +72,19 @@ fn sync_signatures_app_state() {
             .unwrap()
             .get("links")
             .map_or_else(Vec::new, |v| serde_json::from_str(&v.to_string()).unwrap());
+        let current_index = case
+            .as_object()
+            .unwrap()
+            .get("current_index")
+            .and_then(JsonElement::as_long_lenient)
+            .map(|v| usize::try_from(v).unwrap());
         let actual = signatures::app_state(
             current.as_ref(),
             &queue,
             shuffle,
             text(case, "repeat"),
             &links,
+            current_index,
         );
         assert_eq!(actual, text(case, "expected"), "app_state {name}");
     }
@@ -94,8 +101,8 @@ fn pair_and_queue_signatures_keep_spotify_ids_verbatim() {
         ]
     };
     assert_ne!(
-        signatures::app_state(None, &queue(bare), None, "off", &[0]),
-        signatures::app_state(None, &queue(&uri), None, "off", &[0]),
+        signatures::app_state(None, &queue(bare), None, "off", &[0], None),
+        signatures::app_state(None, &queue(&uri), None, "off", &[0], None),
     );
     let playlist = |id| {
         JsonElement::parse(&serde_json::json!([{"pairs": [{

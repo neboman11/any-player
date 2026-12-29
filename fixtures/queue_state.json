@@ -1,0 +1,266 @@
+{
+    "cases": [
+        {
+            "name": "no_links_field",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}]}",
+            "links": null,
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "null_links",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":null}",
+            "links": null,
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "links_no_array",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":{}}",
+            "links": null,
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "empty_links",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "links_unsorted_and_repeated",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":1,\"first_source\":\"jellyfin\",\"first_track_id\":\"b\",\"second_source\":\"jellyfin\",\"second_track_id\":\"c\"},{\"index\":0,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"},{\"index\":1,\"first_source\":\"jellyfin\",\"first_track_id\":\"b\",\"second_source\":\"jellyfin\",\"second_track_id\":\"c\"}]}",
+            "links": [
+                0,
+                1
+            ],
+            "current_index": null,
+            "signature": "8ab8b0b433e3354edd3d250d76478bd32409becd184b6dc358247230442f2802"
+        },
+        {
+            "name": "links_of_other_songs",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0,\"first_source\":\"jellyfin\",\"first_track_id\":\"b\",\"second_source\":\"jellyfin\",\"second_track_id\":\"a\"},{\"index\":1,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"},{\"index\":1,\"first_source\":\"jellyfin\",\"first_track_id\":\"b\",\"second_source\":\"jellyfin\",\"second_track_id\":\"c\"}]}",
+            "links": [
+                1
+            ],
+            "current_index": null,
+            "signature": "4ee518dc4cf320d4b1473e9f74756fb6d8c9fed421efe263efb41ff87119e2c1"
+        },
+        {
+            "name": "link_of_another_source",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"plex\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "link_source_in_capitals",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0,\"first_source\":\"JELLYFIN\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "links_out_of_range",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":2,\"first_source\":\"jellyfin\",\"first_track_id\":\"c\",\"second_source\":\"jellyfin\",\"second_track_id\":\"a\"},{\"index\":7,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"},{\"index\":-1,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "links_no_objects",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[null,1,\"x\",[],{},{\"index\":0,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [
+                0
+            ],
+            "current_index": null,
+            "signature": "e4bc14399ed1203c20065873ebb9a079e778c3d427c7273bf1976833880ef4bf"
+        },
+        {
+            "name": "link_index_quoted",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":\"0\",\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "link_index_fraction",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0.0,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "link_index_exponent",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0e0,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "link_index_negative_zero",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":-0,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "link_index_null",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":null,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "link_index_boolean",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":false,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "link_index_beyond_int",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":4294967296,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "text_ids",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"7\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"7\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"true\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"null\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0,\"first_source\":\"jellyfin\",\"first_track_id\":\"7\",\"second_source\":\"jellyfin\",\"second_track_id\":\"true\"},{\"index\":1,\"first_source\":\"jellyfin\",\"first_track_id\":\"true\",\"second_source\":\"jellyfin\",\"second_track_id\":\"null\"}]}",
+            "links": [
+                0,
+                1
+            ],
+            "current_index": null,
+            "signature": "27f9465f9327254630e5ab04003f8809ada077dbb06948ac90190716db03ca61"
+        },
+        {
+            "name": "ids_no_text",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"7\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"7\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"true\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"null\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0,\"first_source\":\"jellyfin\",\"first_track_id\":7,\"second_source\":\"jellyfin\",\"second_track_id\":\"true\"},{\"index\":0,\"first_source\":\"jellyfin\",\"first_track_id\":\"7\",\"second_source\":\"jellyfin\",\"second_track_id\":true},{\"index\":1,\"first_source\":\"jellyfin\",\"first_track_id\":\"true\",\"second_source\":\"jellyfin\",\"second_track_id\":null}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "cae9418fe30c620c9e7a57b7915f32ded7833eaec202c9ec220a3ed5bcdeb8c7"
+        },
+        {
+            "name": "spotify_uri_in_queue",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"spotify:track:4uLU6hMCjMI75M1A2tKUQC\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"spotify\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0,\"first_source\":\"spotify\",\"first_track_id\":\"4uLU6hMCjMI75M1A2tKUQC\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [
+                0
+            ],
+            "current_index": null,
+            "signature": "c2e9a5ef40dd09cd82635d5284d8ceead91de6b21662ab920c9aff6cba6f9112"
+        },
+        {
+            "name": "spotify_uri_in_link",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"4uLU6hMCjMI75M1A2tKUQC\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"spotify\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0,\"first_source\":\"spotify\",\"first_track_id\":\"spotify:track:4uLU6hMCjMI75M1A2tKUQC\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"}]}",
+            "links": [],
+            "current_index": null,
+            "signature": "abfe8a136131f1224e37ecb915010b1048a7f6bb3b54ff57577dc56cedbb7583"
+        },
+        {
+            "name": "links_with_current_outside_queue",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"z\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":0,\"first_source\":\"jellyfin\",\"first_track_id\":\"a\",\"second_source\":\"jellyfin\",\"second_track_id\":\"b\"},{\"index\":1,\"first_source\":\"jellyfin\",\"first_track_id\":\"b\",\"second_source\":\"jellyfin\",\"second_track_id\":\"c\"}],\"current_queue_index\":0}",
+            "links": [
+                0,
+                1
+            ],
+            "current_index": null,
+            "signature": "9dd246334fced8414949e9138ac0023b58eecab45fdb1ba8fa7b43de94e1c196"
+        },
+        {
+            "name": "index_of_first_copy",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":0}",
+            "links": null,
+            "current_index": 0,
+            "signature": "ec6d251ed9465e59bbe4250a70b62a6cd410839e904f11f7c1954b1b40444a6b"
+        },
+        {
+            "name": "index_of_last_copy",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"queue_links\":[{\"index\":1,\"first_source\":\"jellyfin\",\"first_track_id\":\"b\",\"second_source\":\"jellyfin\",\"second_track_id\":\"a\"}],\"current_queue_index\":2}",
+            "links": [
+                1
+            ],
+            "current_index": 2,
+            "signature": "9191b63b66ee23f333baf8e34af14806c55d5d97ca200fe50abf9cf5126bb5cd"
+        },
+        {
+            "name": "index_of_another_song",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":1}",
+            "links": null,
+            "current_index": null,
+            "signature": "dff4c40c10ac3e387881bae216b1256777d6612d52973d565e898b611d4698cf"
+        },
+        {
+            "name": "index_of_a_single_copy",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"c\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":0}",
+            "links": null,
+            "current_index": null,
+            "signature": "e86dfece20b8437b8d74ae59b411450b08bed8fc1348e196e7fe98514e92ea6f"
+        },
+        {
+            "name": "index_with_same_id_of_other_source",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"plex\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":1}",
+            "links": null,
+            "current_index": null,
+            "signature": "82cc53decc67ecc844a40b1e1e41f55f481e34b21877f5bbf08d5680b142301f"
+        },
+        {
+            "name": "index_without_current",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":1}",
+            "links": null,
+            "current_index": null,
+            "signature": "f9f96fc360bfae21d3ddab6fd50008a0542d688e2fbc29f9c46fdfdad81e3fb0"
+        },
+        {
+            "name": "index_missing_copy",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":3}",
+            "links": null,
+            "current_index": null,
+            "signature": "dff4c40c10ac3e387881bae216b1256777d6612d52973d565e898b611d4698cf"
+        },
+        {
+            "name": "index_negative",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":-1}",
+            "links": null,
+            "current_index": null,
+            "signature": "dff4c40c10ac3e387881bae216b1256777d6612d52973d565e898b611d4698cf"
+        },
+        {
+            "name": "index_quoted",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":\"2\"}",
+            "links": null,
+            "current_index": null,
+            "signature": "dff4c40c10ac3e387881bae216b1256777d6612d52973d565e898b611d4698cf"
+        },
+        {
+            "name": "index_fraction",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":2.0}",
+            "links": null,
+            "current_index": null,
+            "signature": "dff4c40c10ac3e387881bae216b1256777d6612d52973d565e898b611d4698cf"
+        },
+        {
+            "name": "index_exponent",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":2e0}",
+            "links": null,
+            "current_index": null,
+            "signature": "dff4c40c10ac3e387881bae216b1256777d6612d52973d565e898b611d4698cf"
+        },
+        {
+            "name": "index_null",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":null}",
+            "links": null,
+            "current_index": null,
+            "signature": "dff4c40c10ac3e387881bae216b1256777d6612d52973d565e898b611d4698cf"
+        },
+        {
+            "name": "index_beyond_int",
+            "app_state_text": "{\"shuffle\":false,\"repeat_mode\":\"off\",\"current_track\":{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},\"queue\":[{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"b\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"},{\"id\":\"a\",\"title\":\"Title\",\"artist\":\"Artist\",\"source\":\"jellyfin\"}],\"current_queue_index\":4294967298}",
+            "links": null,
+            "current_index": null,
+            "signature": "dff4c40c10ac3e387881bae216b1256777d6612d52973d565e898b611d4698cf"
+        }
+    ]
+}

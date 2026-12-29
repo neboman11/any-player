@@ -12,6 +12,8 @@ use crate::text::{cmp_utf16, kotlin_is_blank, kotlin_trim, sha256_hex};
 /// state is applied: a current track missing from the queue is prepended. `shuffle` prints as
 /// Kotlin `Boolean?.toString()`; sources print as the uppercase enum name. `links` are ascending
 /// indices into `queue` of tracks linked to the next one and add nothing when empty.
+/// `current_index` is the position of the current track in `queue`, given only when that holds the
+/// track more than once.
 #[must_use]
 pub fn app_state(
     current: Option<&Track>,
@@ -19,6 +21,7 @@ pub fn app_state(
     shuffle: Option<bool>,
     repeat: &str,
     links: &[usize],
+    current_index: Option<usize>,
 ) -> String {
     let shuffle = match shuffle {
         Some(true) => "true",
@@ -37,6 +40,9 @@ pub fn app_state(
         let offset = usize::from(prepended.is_some());
         let links: Vec<String> = links.iter().map(|i| (i + offset).to_string()).collect();
         parts.push(format!("links:{}", links.join(",")));
+    }
+    if let Some(index) = current_index {
+        parts.push(format!("current_index:{index}"));
     }
     sha256_hex(&parts.join("\0"))
 }

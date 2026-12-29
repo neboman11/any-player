@@ -267,7 +267,10 @@ struct Actor {
     pending: Option<SyncTarget>,
     conflict: Option<SyncTarget>,
     playlist_target: Option<SyncTarget>,
+    /// The version up to which every domain was applied.
     cursor: i64,
+    /// Newer versions from which only the given domain was applied.
+    ahead: [(SyncDomain, i64); 4],
     version_target: Option<String>,
     suppress_until: Instant,
     app_last: Option<Instant>,
@@ -299,6 +302,7 @@ impl Actor {
             conflict: None,
             playlist_target: None,
             cursor: 0,
+            ahead: SyncDomain::ALL.map(|domain| (domain, 0)),
             version_target: None,
             suppress_until: Instant::now(),
             app_last: None,
@@ -544,8 +548,17 @@ impl Actor {
         let key = target.key();
         if self.version_target.as_ref() != Some(&key) {
             self.version_target = Some(key);
-            self.cursor = 0;
+            self.forget_versions();
         }
+    }
+    fn forget_versions(&mut self) {
+        self.cursor = 0;
+        self.ahead = SyncDomain::ALL.map(|domain| (domain, 0));
+    }
+    /// The last version whose content of `domain` was applied.
+    fn seen(&self, domain: SyncDomain) -> i64 {
+        let ahead = self.ahead.iter().find(|(d, _)| *d == domain);
+        ahead.map_or(self.cursor, |(_, version)| self.cursor.max(*version))
     }
     async fn pull_now(&mut self, target: &SyncTarget, confirm: bool, startup: bool) -> Result<()> {
         self.reset_cursor(target);
@@ -701,7 +714,7 @@ impl Actor {
                     .db
                     .call(move |c| sync_state::clear_target(c, &key))
                     .await?;
-                self.cursor = 0;
+                self.forget_versions();
             }
         }
         let selected = apply.domains.unwrap_or_else(|| self.selected());
@@ -797,9 +810,11 @@ impl Actor {
                         let library_error = |error: ap_library::LibraryError| {
                             ap_store::StoreError::Invalid(error.to_string())
                         };
-                        if selected.playlists {
-                            restore_pairs(conn, &remote, &key)?;
-                        }
+                        let skipped = if selected.playlists {
+                            restore_pairs(conn, &remote, &key)?
+                        } else {
+                            vec![]
+                        };
                         let local = export_playlists_json_conn(conn).map_err(library_error)?;
                         let local_sig = signatures::playlists(Some(&local));
                         let remote_sig = signatures::playlists(Some(&remote));
@@ -897,6 +912,13 @@ impl Actor {
                                 recorded = true;
                             }
                         }
+                        // A replacing import has read the same pairs and warned already.
+                        if !replace && !skipped.is_empty() {
+                            summary
+                                .get_or_insert_with(ImportSummary::default)
+                                .warnings
+                                .extend(skipped);
+                        }
                         Ok((
                             decision,
                             summary,
@@ -908,14 +930,25 @@ impl Actor {
                 .await;
             // Android SyncImports: an import failure is published on the import status line, leaves
             // the pull unapplied, and still records the snapshot version below.
-            let (decision, summary, recorded, upload) = outcome.unwrap_or_else(|error| {
-                self.import_status(format!("Sync import failed: {error}"));
-                applied = false;
-                if apply.playlist_preflight {
-                    self.domains[0].failed();
+            let (decision, summary, recorded, upload) = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.import_status(format!("Sync import failed: {error}"));
+                    applied = false;
+                    let asking = {
+                        let state = self.state.borrow();
+                        state.playlist_sync_paused || state.conflict_pending
+                    };
+                    // Without the pair restore local edits cannot be uploaded: try both again.
+                    if apply.playlist_preflight
+                        || (selected.playlists && !asking && !self.pairs_restored(target).await?)
+                    {
+                        self.domains[0].pending_target = Some(target.key());
+                        self.domains[0].failed();
+                    }
+                    (PlaylistMerge::Unchanged, None, false, None)
                 }
-                (PlaylistMerge::Unchanged, None, false, None)
-            });
+            };
             if decision == PlaylistMerge::Confirm {
                 self.playlist_target = Some(target.clone());
                 self.state.send_modify(|s| {
@@ -976,7 +1009,23 @@ impl Actor {
         }
         // A preflight applies only playlists: changes of other domains must still be fetched.
         if let Some(version) = version.filter(|_| !apply.playlist_preflight) {
-            self.cursor = self.cursor.max(version);
+            if let Some(only) = apply.domains {
+                // The snapshot can hold newer changes of the other domains, whose own notices are
+                // still to come.
+                for (domain, seen) in &mut self.ahead {
+                    let applied = match domain {
+                        SyncDomain::AppState => only.app_state,
+                        SyncDomain::Playlists => only.playlists,
+                        SyncDomain::ProviderConfiguration => only.provider_configuration,
+                        SyncDomain::Settings => only.settings,
+                    };
+                    if applied {
+                        *seen = version.max(*seen);
+                    }
+                }
+            } else {
+                self.cursor = self.cursor.max(version);
+            }
             let key = target.key();
             self.deps
                 .db
@@ -997,12 +1046,14 @@ impl Actor {
             Some(q.shuffle),
             repeat_name(q.repeat),
             &links,
+            local_current_index(&q),
         )
     }
     async fn apply_app(&mut self, data: &JsonElement, preserve_empty: bool) -> bool {
         let current = decode_track(field(data, "current_track"));
         let mut tracks = decode_queue(data);
         let mut links = queue_links::decode(data, &tracks);
+        let copy = remote_current_index(data, &tracks);
         if preserve_empty && current.is_none() && tracks.is_empty() {
             return false;
         }
@@ -1042,11 +1093,11 @@ impl Actor {
             });
             if !same_tracks
                 || links != local_links
+                || copy.is_some_and(|copy| local_current_index(&local) != Some(copy))
                 || local.current().map(|e| &e.track) != Some(current)
             {
-                let start = tracks
-                    .iter()
-                    .position(|t| t.same_track(current))
+                let start = copy
+                    .or_else(|| tracks.iter().position(|t| t.same_track(current)))
                     .and_then(|i| isize::try_from(i).ok())
                     .unwrap_or(0);
                 engine.set_queue_linked(tracks, links, start, ChangeOrigin::Sync, false);
@@ -1121,6 +1172,12 @@ impl Actor {
                     )?)?,
                 );
                 map.insert("queue_links".into(), queue_links::encode(&q));
+                if let Some(index) = local_current_index(&q) {
+                    map.insert(
+                        "current_queue_index".into(),
+                        JsonElement::Number(index.to_string()),
+                    );
+                }
             }
         }
         let signature = remote_signature(&payload);
@@ -1207,13 +1264,7 @@ impl Actor {
     /// Brings back the server's song pairs that an older version dropped, before an overwrite can
     /// erase them. A server that cannot be read does not hold up the overwrite.
     async fn restore_from_server(&self, target: &SyncTarget) -> Result<()> {
-        let key = target.key();
-        let marked = self
-            .deps
-            .db
-            .call(move |c| sync_state::pairs_restored(c, &key))
-            .await?;
-        if marked {
+        if self.pairs_restored(target).await? {
             return Ok(());
         }
         let Ok(Some(response)) = self.client.snapshot(target, None).await else {
@@ -1226,10 +1277,27 @@ impl Actor {
             .db
             .call(move |c| restore_pairs(c, &playlists, &key))
             .await;
-        if let Err(error) = restored {
-            self.import_status(format!("Sync import failed: {error}"));
+        match restored {
+            Ok(warnings) if warnings.is_empty() => {}
+            Ok(warnings) => {
+                let summary = ImportSummary {
+                    warnings,
+                    ..ImportSummary::default()
+                };
+                self.import_status(summary.format("Sync import"));
+            }
+            Err(error) => self.import_status(format!("Sync import failed: {error}")),
         }
         Ok(())
+    }
+
+    async fn pairs_restored(&self, target: &SyncTarget) -> Result<bool> {
+        let key = target.key();
+        Ok(self
+            .deps
+            .db
+            .call(move |c| sync_state::pairs_restored(c, &key))
+            .await?)
     }
 
     /// Uploads a domain whatever the server holds. For playlists that is only the user's explicit
@@ -1494,7 +1562,11 @@ impl Actor {
         let Some(target) = self.confirmed.clone() else {
             return Ok(());
         };
-        if event.version.is_some_and(|v| v < self.cursor) {
+        let domain = SyncDomain::ALL
+            .into_iter()
+            .find(|domain| domain.as_str() == event.namespace);
+        let seen = domain.map_or(self.cursor, |domain| self.seen(domain));
+        if event.version.is_some_and(|v| v < seen) {
             // Android SyncClient swallows transport failures: a missed event waits for the next one.
             if let Ok(Some(response)) = self.client.snapshot(&target, None).await {
                 self.apply_snapshot(
@@ -1510,7 +1582,7 @@ impl Actor {
             return Ok(());
         }
         if event.source_client_id.as_deref() == Some(&self.deps.settings.get().sync.client_id)
-            || event.version.is_some_and(|v| v <= self.cursor)
+            || event.version.is_some_and(|v| v <= seen)
         {
             return Ok(());
         }
@@ -1534,14 +1606,14 @@ impl Actor {
                 Ok(Some(response)) => Some(response),
                 _ => self
                     .client
-                    .snapshot(&target, Some(self.cursor))
+                    .snapshot(&target, Some(seen))
                     .await
                     .ok()
                     .flatten(),
             }
         } else {
             self.client
-                .snapshot(&target, Some(self.cursor))
+                .snapshot(&target, Some(seen))
                 .await
                 .ok()
                 .flatten()
@@ -1631,6 +1703,32 @@ fn decode_queue(value: &JsonElement) -> Vec<Track> {
         .filter_map(decode_track)
         .collect()
 }
+/// The position of the current song in `queue`, when the sender names one and it matters.
+fn remote_current_index(data: &JsonElement, queue: &[Track]) -> Option<usize> {
+    let current = decode_track(field(data, "current_track"))?;
+    let index = field(data, "current_queue_index").as_index()?;
+    copy_index(&current, queue.iter(), index)
+}
+/// `index` when `queue` holds `current` there and at least once more, so that the song alone does
+/// not tell the position.
+fn copy_index<'a>(
+    current: &Track,
+    queue: impl Iterator<Item = &'a Track>,
+    index: usize,
+) -> Option<usize> {
+    let (mut copies, mut found) = (0, false);
+    for (i, _) in queue.enumerate().filter(|(_, t)| t.same_track(current)) {
+        copies += 1;
+        found |= i == index;
+    }
+    (found && copies > 1).then_some(index)
+}
+/// The position of the current song to send with `queue`.
+fn local_current_index(queue: &ap_model::QueueState) -> Option<usize> {
+    let index = queue.order[queue.cursor_pos()?];
+    let tracks = queue.entries.iter().map(|e| &e.track);
+    copy_index(&queue.entries[index].track, tracks, index)
+}
 fn remote_repeat(data: &JsonElement) -> RepeatMode {
     match text(field(data, "repeat_mode")) {
         Some("one") => RepeatMode::One,
@@ -1657,6 +1755,7 @@ fn remote_signature(data: &JsonElement) -> String {
         boolean(field(data, "shuffle")),
         repeat_name(remote_repeat(data)),
         &links,
+        remote_current_index(data, &queue),
     )
 }
 fn domain_signature(domain: SyncDomain, data: &JsonElement) -> String {

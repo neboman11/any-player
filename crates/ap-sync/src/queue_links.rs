@@ -36,7 +36,7 @@ pub(crate) fn decode(data: &JsonElement, queue: &[Track]) -> Option<BTreeSet<usi
         items
             .iter()
             .filter_map(|item| {
-                let index = usize::try_from(field(item, "index").as_long_lenient()?).ok()?;
+                let index = field(item, "index").as_index()?;
                 let [first, second] = queue.get(index..)?.get(..2)? else {
                     return None;
                 };
