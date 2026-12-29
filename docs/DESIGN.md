@@ -167,6 +167,27 @@ These are Rust ports of Android `:core:model`. Serde shapes must match Android's
   - A one-song backward bounce keeps the furthest anchor.
 - `signatures` (§9.4) and the wire DTOs for sync, state transfer and config files (§10).
 
+### Paired songs
+
+A block is a maximal run of entries linked to the next entry. Its songs remain adjacent
+and in order in both insertion and play order. Playlist links use source and track id;
+duplicate occurrences match in order. Building a queue arranges blocks without changing
+the saved playlist order. Starting or jumping selects the block start, shuffle moves
+blocks, skip advances to the next block, previous from a later song returns to its
+start, and repeat one repeats the block. Play-next additions stack after the current
+block. AI DJ breaks fall at block boundaries and run windows do not split a block.
+
+SQLite migration 3 → 4 adds `playlist_song_links` and
+`queue_entries.linked_to_next`. Playlist sync and exports carry optional `pairs`,
+omitted when empty. A queue payload carries `queue_links` even when empty; its entries
+contain an index and both song keys, and mismatches are ignored. A missing list from an
+older sender can preserve links if the queue matches.
+
+Once per sync account (server and account), before playlist upload and the normal
+merge, the app copies missing pairs from the server snapshot into local playlists.
+The copy, any adjusted sync base, and the restore mark share one database transaction;
+unsynced edits remain for the normal merge.
+
 ## 6. Data layer
 
 ### 6.1 Paths (`ap-store::paths`)

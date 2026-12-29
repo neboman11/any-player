@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Play paired songs and chains from your Android playlists together, in order, including when shuffling or repeating. Pairs sync between devices and appear together in the queue.
+
 - Normal launch now assembles the real SQLite, keyring, provider, local/Spotify playback, library, transfer, DJ and sync services. `--demo` remains an independent offline mode.
 - Startup migrates legacy state in place, restores playback paused, bounds provider restoration, and offers per-step Retry and Continue without services. Logs rotate daily with seven retained files; fatal startup errors use a native dialog.
 - Artwork loads through a 100 MiB on-disk LRU; Jellyfin/Plex auth headers are attached per request and never stored in cache keys. Streams from servers marked self-signed accept invalid certificates in the local HTTP source.
