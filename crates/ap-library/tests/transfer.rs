@@ -1481,3 +1481,83 @@ async fn exports_leave_out_addresses_that_need_a_credential_and_imports_keep_the
         (&stored.url, &stored.image_url)
     );
 }
+#[tokio::test]
+async fn no_export_contains_a_password_in_an_unusual_spelling() {
+    let (_dir, db) = database().await;
+    let connections = Arc::new(Connections::default());
+    let service = TransferService::new(db, connections.clone());
+    let odd = |path: &str| Some(format!("http:\\\\me:FAKE-TOKEN@plex\\{path}"));
+    for (server, exported) in [
+        (odd("base").unwrap(), true),
+        ("me:FAKE-TOKEN@plex:1/base".into(), false),
+    ] {
+        let mut plex = StoredConnection::new(SourceType::Plex);
+        plex.server_url = Some(server);
+        connections.put(plex).await.unwrap();
+        let mut data = sample();
+        data.custom_playlists[0].image_url = odd("cover");
+        data.playlist_tracks[0].url = Some("rtsp://me:FAKE-TOKEN@cam/a".into());
+        data.playlist_tracks[0].image_url = Some("me:FAKE-TOKEN@plex/a.jpg".into());
+        service
+            .import_data(data, MergePolicy::ReplaceAll, false, "import", true)
+            .await
+            .unwrap();
+        let mut song = ap_model::Track::new("song", "Song", "Artist", SourceType::Plex);
+        song.url = odd("song");
+        song.image_url = odd("art");
+        let playback = PlaybackStatus {
+            state: PlaybackStateType::Paused,
+            shuffle: false,
+            repeat_mode: RepeatMode::Off,
+            volume: 50,
+            current_track: Some(song.clone()),
+            position: 0,
+            duration: 0,
+            queue: vec![song.clone()],
+            ordered_queue: vec![song],
+            error_message: None,
+        };
+        let state = service
+            .export_state(ExportMode::Portable, None, Some(playback), "test")
+            .await
+            .unwrap();
+        let config = service.export_config().await.unwrap();
+        let providers = service.export_provider_config_json().await.unwrap();
+        for output in [&state, &config, &providers.to_string()] {
+            assert!(!output.contains("FAKE-TOKEN"), "{output}");
+        }
+        assert_eq!(providers.to_string().contains("http://plex/base"), exported);
+        assert!(state.contains("http://plex/art"), "{state}");
+    }
+}
+#[tokio::test]
+async fn a_picture_that_comes_back_as_it_was_sent_keeps_its_address() {
+    let (_dir, db) = database().await;
+    let service = TransferService::new(db, Arc::new(Connections::default()));
+    for (known, received, kept) in [
+        (
+            "http://me:pw@h/a.jpg?w=1&foo=1",
+            Some("http://h/a.jpg?w=1"),
+            true,
+        ),
+        ("http://h/a.jpg?token=FAKE-TOKEN", None, true),
+        ("http://h/a.jpg?foo=1", Some("http://h/b.jpg"), false),
+        ("http://h/a.jpg?foo=1", None, false),
+    ] {
+        let import = async |url: Option<&str>| {
+            let mut data = sample();
+            data.custom_playlists[0].image_url = url.map(str::to_owned);
+            let import = service.import_data(data, MergePolicy::ReplaceAll, false, "import", true);
+            import.await.unwrap();
+            let stored = service.snapshot().await.unwrap().custom_playlists;
+            stored[0].image_url.clone()
+        };
+        let stored = import(Some(known)).await;
+        let expected = if kept {
+            stored
+        } else {
+            received.map(str::to_owned)
+        };
+        assert_eq!(import(received).await, expected, "{known}, {received:?}");
+    }
+}

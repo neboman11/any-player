@@ -15,11 +15,16 @@
 //! | Plays a song behind the last one, picked by the user | playback follows |
 //! | Plays a song behind the last one, reached by itself | pause the device, then end |
 //! | At the end: plays an unknown song (Autoplay), or reports nothing | pause the device, then end |
-//! | Plays the last song, and one that must not play follows on the device | with at most [`END_EARLY_MS`] left: pause the device, then end; the rest of the song is lost |
-//! | Plays the last song otherwise, however little is left | ask again; never an end |
+//! | Plays the last song, and in the list that this app sent one follows that must not play | with at most [`END_EARLY_MS`] left: pause the device, then end; the rest of the song is lost |
+//! | Plays the last song otherwise, however little is left, also in a list that this app did not send | ask again; never an end |
 //! | Before the end: plays an unknown song in two reports | end, without a pause: the user plays something else there |
 //! | The pause failed, or the request did in the last [`NEAR_END_MS`] | ask again after [`RECHECK`], from the fourth time on after twice as long as before, up to [`MAX_RETRY`] |
 //! | An earlier regular request failed | error: playback stops |
+//!
+//! A pause that failed leaves a pending hand-over ([`Actor::handover`]): the last song is over, whatever
+//! the calculated end says, and every failed request is only tried again. It ends the run once the
+//! device was paused or plays nothing. It is dropped when the device plays a song of the run again, and
+//! when a new run, a seek that was carried out, a pause or a resume replaces it.
 //!
 //! A command (new run, seek, pause, resume) that arrives while the device is asked wins: the answer is
 //! thrown away. One that arrives while the device is being paused is carried out after that, on a run
@@ -35,6 +40,13 @@
 //! | the song is still there | done | sent | done |
 //! | another song | dropped, and the song there is reported | the same | the same |
 //! | none | dropped | sent with the next report | done or dropped with the next report |
+//!
+//! # Equal songs after each other
+//!
+//! A report does not tell which copy plays. The next one has started when the song has reached its end
+//! and started over, unless the device is known to repeat it: "repeat one" counts only from when the
+//! device has accepted it ([`Actor::loops`]). When a report fits neither that nor the song playing on,
+//! nobody knows which copy plays. Then "repeat one" is not sent until another song or start settles it.
 use crate::backend::{BACKEND_EVENT_CAPACITY, Backend, BackendEvent, BackendRun, ItemKey, RunItem};
 use crate::state::ChangeOrigin;
 use ap_model::{BackendKind, normalize_spotify_track_id};
@@ -54,8 +66,8 @@ pub const POLL_PAUSED_MS: u64 = 5_000;
 pub const END_LEAD_MS: i64 = 300;
 /// A song that stopped with no more than this left has ended.
 pub const END_MARGIN_MS: i64 = 250;
-/// The last song of the run is stopped with this left when a song follows on the device that must
-/// not be heard.
+/// The last song of the run is stopped with this left when a song follows in the list that this app
+/// sent that must not be heard.
 const END_EARLY_MS: i64 = END_LEAD_MS + 100;
 /// The device is asked more often when a song has less than this left.
 const NEAR_END_MS: i64 = 5_000;
@@ -366,11 +378,15 @@ struct Actor {
     checks: u32,
     /// Failed questions and pauses at the end since the last success.
     failures: u32,
+    /// The run is over, but the device, which plays something else, could not be paused yet.
+    handover: bool,
     /// Another copy of the current song to switch to once the device is known to be still at it.
     copy: Option<(BackendRun, ItemKey)>,
     start_at: Instant,
-    /// What the device was told last.
+    /// The setting that the device has accepted; `None` after a failed request.
     repeat_sent: Option<bool>,
+    /// The next item is the same song, and the device can be at either.
+    unsure: bool,
     volume_dirty: bool,
 }
 impl Actor {
@@ -416,9 +432,11 @@ impl Actor {
             recheck_at: Instant::now(),
             checks: 0,
             failures: 0,
+            handover: false,
             copy: None,
             start_at: Instant::now(),
             repeat_sent: None,
+            unsure: false,
             volume_dirty: true,
         }
     }
@@ -495,16 +513,20 @@ impl Actor {
     /// next one once the song has started over by itself.
     fn reported_index(&self, s: &SpotifyPlayback) -> Option<usize> {
         let index = self.snapshot_index(s)?;
-        let next = self.items.get(index + 1);
         let started_over = index == self.index
-            && !self.repeats()
-            && next.is_some_and(|next| Self::matches(next, s))
+            && self.repeat_sent == Some(false)
+            && self.is_next_same(s)
             && self.started_over(s);
         Some(index + usize::from(started_over))
     }
 
-    /// Whether the current song has reached its end and started again since the last report.
-    /// Explicit seeks and every start clear `raw_position`.
+    fn is_next_same(&self, s: &SpotifyPlayback) -> bool {
+        let next = self.items.get(self.index + 1);
+        next.is_some_and(|next| Self::matches(next, s))
+    }
+
+    /// Whether the current song has reached its end and started again since the last report, start or
+    /// seek.
     fn started_over(&self, s: &SpotifyPlayback) -> bool {
         let since_progress =
             i64::try_from(self.progress_at.elapsed().as_millis()).unwrap_or(i64::MAX);
@@ -517,6 +539,26 @@ impl Actor {
             && s.position_ms <= window
     }
 
+    /// Whether `s`, a report of the current song, can as well be about the next item.
+    fn is_unsure(&self, s: &SpotifyPlayback) -> bool {
+        if self.loops() || !self.is_next_same(s) {
+            return false;
+        }
+        let elapsed = i64::try_from(self.exact.at.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let ahead = s.position_ms - self.exact.position;
+        let goes_on = (-DRIFT_TOLERANCE_MS..=elapsed.saturating_add(ADOPT_TOLERANCE_MS))
+            .contains(&ahead)
+            // In less time the next copy cannot have come this far.
+            && elapsed < s.duration_ms - MAX_CROSSFADE_MS.min(s.duration_ms / 2) - DRIFT_TOLERANCE_MS;
+        !goes_on
+    }
+
+    /// The device repeats the current song.
+    fn loops(&self) -> bool {
+        self.repeats() && self.repeat_sent == Some(true)
+    }
+
+    /// The current song is the one to repeat, whether or not the device knows that yet.
     fn repeats(&self) -> bool {
         self.repeat.is_some() && self.repeat == self.key()
     }
@@ -575,21 +617,25 @@ impl Actor {
         true
     }
 
-    /// The current song is the last one of the list this app sent, so nothing that must not play
-    /// follows it there.
-    fn at_list_end(&self) -> bool {
-        !self.adopted && self.index + 1 == self.items.len()
+    /// How long before its calculated end the last song of the run is looked at: only when a song
+    /// follows on the device that must not play. In a list that this app did not send nobody knows
+    /// what follows, if anything.
+    fn end_lead(&self) -> i64 {
+        if !self.adopted && self.index == self.stop && self.index + 1 < self.items.len() {
+            END_LEAD_MS
+        } else {
+            0
+        }
     }
 
     /// Whether the last song of the run must have ended, as far as the time since the last report
     /// tells.
     fn is_end_due(&self) -> bool {
-        let lead = if self.at_list_end() { 0 } else { END_LEAD_MS };
         self.intended
-            && !self.repeats()
+            && !self.loops()
             && self.index == self.stop
             && self.exact.duration > 0
-            && self.exact.position() >= self.exact.duration - lead - END_MARGIN_MS
+            && self.exact.position() >= self.exact.duration - self.end_lead() - END_MARGIN_MS
     }
 
     fn schedule_poll(&mut self) {
@@ -609,16 +655,15 @@ impl Actor {
     /// little earlier when a song follows on the device that must not be heard.
     fn boundary_at(&self) -> Option<Instant> {
         let a = self.exact;
-        let lead = if self.at_list_end() { 0 } else { END_LEAD_MS };
         (self.holding
             && self.started
             && self.intended
-            && !self.repeats()
+            && !self.loops()
             && self.index == self.stop
             && a.playing
             && a.duration > 0)
             .then(|| {
-                let left = u64::try_from(a.duration - a.position() - lead).unwrap_or(0);
+                let left = u64::try_from(a.duration - a.position() - self.end_lead()).unwrap_or(0);
                 (Instant::now() + Duration::from_millis(left)).max(self.recheck_at)
             })
     }
@@ -627,6 +672,7 @@ impl Actor {
         self.recheck_at = Instant::now();
         self.checks = 0;
         self.failures = 0;
+        self.handover = false;
     }
     fn check_again(&mut self) {
         self.checks += 1;
@@ -641,7 +687,7 @@ impl Actor {
     fn is_near_end(&self) -> bool {
         let a = self.exact;
         self.intended
-            && !self.repeats()
+            && !self.loops()
             && self.index == self.stop
             && a.duration > 0
             && a.duration - a.position() < NEAR_END_MS
@@ -707,6 +753,7 @@ impl Actor {
         });
         self.intended = false;
         self.started = false;
+        self.handover = false;
         self.poll_at = None;
         self.reload = None;
         let a = self.a();
@@ -719,7 +766,9 @@ impl Actor {
             return;
         }
         let repeat = self.repeats();
-        if self.repeat_sent != Some(repeat) {
+        if repeat && self.unsure {
+            tracing::debug!("Repeat one waits: Spotify can be at either of two equal songs");
+        } else if self.repeat_sent != Some(repeat) {
             let sent = self.api.repeat(repeat, &self.device).await;
             self.repeat_sent = sent.is_ok().then_some(repeat);
         }
@@ -783,14 +832,13 @@ impl Actor {
         self.intended = true;
         self.playing_seen = adopted;
         self.repeat_sent = None;
+        self.unsure = false;
         self.volume_dirty = true;
         self.volume_at = None;
         self.apply_settings().await;
         self.start_at = Instant::now();
         self.manual_pause_until = None;
         self.settle = Instant::now() + Duration::from_millis(SETTLE_WINDOW_MS);
-        self.raw_position = -1;
-        self.progress_at = Instant::now();
         self.stopped_count = 0;
         self.unknown_count = 0;
         let (position, duration) = if adopted {
@@ -799,6 +847,8 @@ impl Actor {
         } else {
             (position, self.duration())
         };
+        self.raw_position = position.max(0);
+        self.progress_at = Instant::now();
         self.anchor(position, duration, adopted);
         // The end of the song counts from here until the first report.
         self.exact.playing = true;
@@ -828,6 +878,7 @@ impl Actor {
                 self.poll_at = None;
                 self.reload = None;
                 self.copy = None;
+                self.handover = false;
                 self.recoveries = 0;
                 self.recovery_at = None;
                 self.anchor(position, self.duration(), false);
@@ -854,6 +905,7 @@ impl Actor {
                         self.start(position, ChangeOrigin::User, false).await?;
                     } else {
                         self.started = false;
+                        self.handover = false;
                         self.anchor(position, self.duration(), false);
                     }
                 }
@@ -877,6 +929,7 @@ impl Actor {
                 let a = self.a();
                 self.anchor(a.position(), a.duration, false);
                 self.intended = false;
+                self.handover = false;
                 self.manual_pause_until = Some(Instant::now() + Duration::from_millis(5_000));
                 self.report(false, false);
                 self.schedule_poll();
@@ -900,7 +953,8 @@ impl Actor {
                 self.anchor(position, a.duration, a.playing);
                 self.position_event();
                 self.settle = Instant::now() + Duration::from_millis(SETTLE_WINDOW_MS);
-                self.raw_position = -1;
+                self.raw_position = position.max(0);
+                self.progress_at = Instant::now();
                 self.reset_checks();
             }
             Command::Volume(value) => {
@@ -928,6 +982,7 @@ impl Actor {
                 self.holding = false;
                 self.started = false;
                 self.intended = false;
+                self.handover = false;
                 self.poll_at = None;
                 self.reload = None;
                 let a = self.a();
@@ -950,36 +1005,48 @@ impl Actor {
         let same = |a: &[RunItem], b: &[RunItem]| {
             a.len() <= b.len() && a.iter().zip(b).all(|(a, b)| a.is_same(b))
         };
-        // Only the current song is known to be the same: its block can have changed.
-        let extended = same(&old[1..], &new[1..]);
+        // Where the device has to go on at least.
+        let least = if keep || self.handover {
+            Some(index)
+        } else if let Some(end) = self.block_end_at(index) {
+            // A reload would restart a member of the playing block.
+            Some(end)
+        } else {
+            // The next block may start before a reload would be done. Only a report tells
+            // whether it has; see `keep_entered_block`.
+            let next = self.block_end_at(index + 1).filter(|_| self.intended);
+            next.map(|end| if self.index > index { end } else { index })
+        };
         if same(&new[1..], &old[1..]) && (keep || new[0].is_same(&old[0])) {
             self.stop = index + new.len() - 1;
             self.reload = None;
-        } else if keep {
-            self.stop = if extended {
-                self.items.len() - 1
-            } else {
-                index
-            };
-            self.reload = None;
-        } else if let Some(end) = self.block_end_at(index) {
-            // A reload would restart a member of the playing block.
-            self.stop = if extended { self.items.len() - 1 } else { end };
-            self.reload = None;
-        } else if let Some(end) = self.block_end_at(index + 1).filter(|_| self.intended) {
-            // The next block may start before a reload would be done. Only a report tells
-            // whether it has; see `keep_entered_block`.
-            self.stop = if extended {
-                self.items.len() - 1
-            } else if self.index > index {
-                end
-            } else {
-                index
-            };
+        } else if let Some(least) = least {
+            self.stop = self.take_over(index, new).max(least);
             self.reload = None;
         } else {
             self.reload = Some((Instant::now() + RELOAD_DEBOUNCE, run.items, current.clone()));
         }
+    }
+    /// Takes over the entries of `new`, which begins with the one at `index`, as far as the device
+    /// plays their songs anyway, and returns the last one. It does not go into a block that the
+    /// device would leave too early.
+    fn take_over(&mut self, index: usize, new: &[RunItem]) -> usize {
+        let songs = self.items[index..].iter().zip(new).skip(1);
+        let mut kept = songs
+            .take_while(|(old, new)| Self::id(old) == Self::id(new))
+            .count();
+        while kept > 0
+            && let Some(end) = new[kept].block_end_uid()
+            && new.get(kept + 1).and_then(RunItem::block_end_uid) == Some(end)
+        {
+            kept -= 1;
+        }
+        for (i, item) in new.iter().enumerate().take(kept + 1).skip(1) {
+            if index + i > self.index {
+                self.items[index + i].clone_from(item);
+            }
+        }
+        index + kept
     }
     /// Asks where the device is when it can have gone on from the current song without a report,
     /// which is possible near the end of a song.
@@ -987,7 +1054,7 @@ impl Actor {
         let a = self.exact;
         if !self.started
             || !self.intended
-            || a.duration - a.position() > MAX_CROSSFADE_MS.min(a.duration / 2)
+            || (!self.handover && a.duration - a.position() > MAX_CROSSFADE_MS.min(a.duration / 2))
         {
             return Ok(Place::AtSong);
         }
@@ -995,6 +1062,7 @@ impl Actor {
             return Ok(Place::Unknown);
         };
         if self.reported_index(&s) == Some(self.index) {
+            self.unsure |= self.is_unsure(&s);
             return Ok(Place::AtSong);
         }
         self.settle = Instant::now();
@@ -1043,7 +1111,7 @@ impl Actor {
                 self.settle_copy(snapshot.as_ref());
                 self.accept(snapshot).await?;
             }
-            Err(error) if self.is_near_end() => {
+            Err(error) if self.handover || self.is_near_end() => {
                 tracing::debug!(%error, "Spotify will be asked about the end again");
                 self.retry_end();
             }
@@ -1073,6 +1141,7 @@ impl Actor {
         }
         self.started = false;
         self.holding = false;
+        self.handover = false;
         self.poll_at = None;
         self.reload = None;
         let a = self.a();
@@ -1094,6 +1163,7 @@ impl Actor {
             );
             if !(nothing_plays && refused) {
                 tracing::debug!(%error, "Spotify will be paused again at the end");
+                self.handover = true;
                 self.retry_end();
                 return;
             }
@@ -1104,26 +1174,27 @@ impl Actor {
     /// Whether the run has ended, and if so whether the device must be paused first. `None` when the
     /// last song goes on or was paused, or another song needs a closer look.
     fn ending(&self, snapshot: Option<&SpotifyPlayback>) -> Option<Ending> {
-        if !self.intended || self.repeats() || self.index != self.stop {
+        let last = self.index == self.stop && !self.loops();
+        if !self.intended || !(last || self.handover) {
             return None;
         }
-        let due = self.is_end_due();
+        let due = self.handover || self.is_end_due();
         let Some(s) = snapshot else {
             return due.then_some(Ending::Unknown);
         };
         let left = s.duration_ms - s.position_ms;
         match self.reported_index(s) {
             Some(index) if index == self.index && s.is_playing => {
-                let next_would_play = !self.at_list_end() && left <= END_EARLY_MS;
-                next_would_play.then_some(Ending::Playing)
+                let next_would_play = self.end_lead() > 0 && left <= END_EARLY_MS;
+                (last && next_would_play).then_some(Ending::Playing)
             }
             Some(index) if index == self.index => (left <= END_MARGIN_MS
                 || (due && s.position_ms <= END_MARGIN_MS))
                 .then_some(Ending::Stopped),
             Some(index) if index > self.index => None,
-            Some(_) => (due && !s.is_playing).then_some(Ending::Stopped),
+            Some(_) if s.is_playing => self.handover.then_some(Ending::Playing),
             None if s.is_playing => due.then_some(Ending::Playing),
-            None => due.then_some(Ending::Stopped),
+            Some(_) | None => due.then_some(Ending::Stopped),
         }
     }
     /// The user has paused on the device.
@@ -1159,7 +1230,7 @@ impl Actor {
         {
             return Ok(());
         }
-        let settling = Instant::now() < self.settle && !self.is_end_due();
+        let settling = Instant::now() < self.settle && !self.handover && !self.is_end_due();
         if !settling {
             match self.ending(snapshot.as_ref()) {
                 Some(Ending::Stopped) => {
@@ -1234,8 +1305,14 @@ impl Actor {
             self.end();
             return Ok(());
         }
+        let left = s.duration_ms - s.position_ms;
+        if left > MAX_CROSSFADE_MS.min(s.duration_ms / 2) {
+            // The song is not about to end, so this is no old report.
+            self.handover = false;
+        }
         let changed = index != self.index;
         if changed {
+            self.unsure = false;
             self.index = index;
             self.playing_seen = false;
             self.raw_position = -1;
@@ -1245,6 +1322,8 @@ impl Actor {
                 load_id: self.load,
                 key: self.items[index].key(),
             });
+        } else {
+            self.unsure |= self.is_unsure(&s);
         }
         let duration = if s.duration_ms > 0 {
             s.duration_ms
@@ -1280,7 +1359,7 @@ impl Actor {
         }
         let a = self.a();
         // Connect provides snapshots, not repeat events.
-        let repeated = self.repeats() && !changed && self.started_over(&s);
+        let repeated = self.repeats() && !changed && !self.unsure && self.started_over(&s);
         let state_changed = a.playing != s.is_playing;
         if !s.is_playing && self.playing_seen && (duration == 0 || left > END_MARGIN_MS) {
             self.adopt_pause();

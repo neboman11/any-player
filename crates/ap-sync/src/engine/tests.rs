@@ -768,6 +768,11 @@ async fn realtime_playlist_confirmation_pauses_and_cancel_keeps_pause() {
     assert!(rig.actor.state.borrow().playlist_sync_paused);
     assert!(!rig.actor.state.borrow().playlist_confirmation_required);
     rig.answer(true).await;
+    assert!(rig.actor.state.borrow().playlist_sync_paused);
+    assert_eq!(rig.pushes("playlists"), [] as [JsonElement; 0]);
+    rig.snapshot(playlists_snapshot(1, json("[]")));
+    rig.actor.command(Command::Pull).await.unwrap();
+    rig.answer(true).await;
     assert!(!rig.actor.state.borrow().playlist_sync_paused);
     assert_eq!(rig.pushes("playlists").len(), 1);
 }
@@ -3318,4 +3323,236 @@ async fn no_request_contains_an_unknown_parameter_of_an_address() {
     assert_eq!(queue.current().unwrap().track, private("a"));
     let stored = rig.stored_addresses().await.pop().unwrap();
     assert_eq!(stored, (private("d").url, private("d").image_url));
+}
+
+#[tokio::test]
+async fn an_answered_or_dismissed_question_takes_no_other_answer() {
+    // The number stays on the screen until the window has drawn again.
+    for first in [None, Some(true), Some(false)] {
+        for second in [None, Some(true), Some(false)] {
+            let case = format!("{first:?}, then {second:?}");
+            let mut rig = Rig::in_conflict().await;
+            let shown = rig.question();
+            let click = |answer: Option<bool>| match answer {
+                Some(keep_local) => Command::Resolve(shown, keep_local),
+                None => Command::Dismiss(shown),
+            };
+            rig.actor.command(click(first)).await.unwrap();
+            let pushed = rig.pushed_playlists();
+            assert_eq!(pushed.len(), usize::from(first == Some(true)), "{case}");
+            let local = rig.local_playlists().await;
+            rig.actor.command(click(second)).await.unwrap();
+            assert_eq!(rig.pushed_playlists(), pushed, "{case}");
+            assert_eq!(rig.local_playlists().await, local, "{case}");
+            assert!(rig.actor.confirmed.is_some(), "{case}");
+            if first.is_some() {
+                continue;
+            }
+            // Asked again, only the new number counts.
+            rig.actor.command(Command::Pull).await.unwrap();
+            assert!(rig.asked(), "{case}");
+            assert_ne!(rig.question(), shown, "{case}");
+            rig.actor.command(click(second)).await.unwrap();
+            assert!(rig.asked(), "{case}");
+            assert_eq!(rig.pushed_playlists(), [], "{case}");
+            assert_eq!(rig.local_playlists().await, local, "{case}");
+            rig.answer(true).await;
+            assert_eq!(rig.pushed_playlists().len(), 1, "{case}");
+        }
+    }
+}
+#[tokio::test]
+async fn a_dismissed_question_stays_unanswerable_after_a_restart() {
+    let mut rig = Rig::in_conflict().await;
+    rig.dismiss().await;
+    rig.restart();
+    rig.start().await;
+    assert!(rig.actor.state.borrow().playlist_sync_paused);
+    for question in 0..=rig.question() {
+        rig.answer_to(question, true).await;
+        rig.answer_to(question, false).await;
+    }
+    assert_eq!(rig.pushed_playlists(), []);
+    assert_eq!(name_and_pairs(&rig.local_playlists().await).0, "Desktop");
+    // Two notices about the same playlists leave a question that is open again as it is.
+    rig.actor.command(Command::Pull).await.unwrap();
+    let shown = rig.question();
+    rig.actor.command(Command::Pull).await.unwrap();
+    assert_eq!(rig.question(), shown);
+}
+#[tokio::test]
+async fn a_cancelled_connection_takes_no_other_answer() {
+    let mut rig = Rig::playlists().await;
+    rig.sql_import(playlists_payload("Mine", &[])).await;
+    rig.snapshot(playlists_snapshot(4, playlists_payload("Theirs", &[])));
+    rig.actor.command(Command::Connect).await.unwrap();
+    let shown = rig.question();
+    rig.dismiss().await;
+    for keep_local in [true, false] {
+        rig.answer_to(shown, keep_local).await;
+        rig.answer(keep_local).await;
+    }
+    assert_eq!(rig.pushed_playlists(), []);
+    assert_eq!(name_and_pairs(&rig.local_playlists().await).0, "Mine");
+    // Connecting again asks anew.
+    rig.actor.command(Command::Connect).await.unwrap();
+    rig.answer_to(shown, true).await;
+    assert_eq!(rig.pushed_playlists(), []);
+    rig.answer(true).await;
+    assert_eq!(rig.pushed_playlists().len(), 1);
+}
+#[tokio::test]
+async fn an_answer_that_could_not_be_stored_is_asked_for_again() {
+    let mut rig = Rig::in_conflict().await;
+    let shown = rig.question();
+    rig.sql(
+        "CREATE TRIGGER refuse BEFORE INSERT ON sync_playlist_answer
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .await;
+    assert!(rig.actor.command(Command::Dismiss(shown)).await.is_err());
+    rig.sql("DROP TRIGGER refuse;").await;
+    assert!(rig.asked(), "the user has to choose again");
+    rig.answer_to(shown, true).await;
+    assert_eq!(rig.pushed_playlists(), []);
+    rig.answer(true).await;
+    assert_eq!(rig.pushed_playlists().len(), 1);
+}
+#[tokio::test]
+async fn songs_that_come_back_as_they_were_sent_keep_their_addresses() {
+    let mut rig = Rig::new(domains()).await;
+    let mut server = StoredConnection::new(SourceType::Jellyfin);
+    server.server_url = Some("http://home".into());
+    rig.connections.put(server).await.unwrap();
+    let full = |id: &str, copy: u8| Track {
+        url: Some(format!("http://home/{id}{copy}.mp3?static=true&proxy=S")),
+        image_url: Some(format!("http://home/{id}{copy}.jpg?w=1&proxy=S")),
+        ..song(id)
+    };
+    let queue = [full("a", 1), full("b", 1), full("a", 2)];
+    let state = |queue: &[Track]| {
+        let queue: Vec<_> = queue.iter().map(|t| t.for_sharing().into_owned()).collect();
+        json(&format!(
+            r#"{{"current_track":{},"queue":{},"state":"paused"}}"#,
+            serde_json::to_string(&queue[0]).unwrap(),
+            serde_json::to_string(&queue).unwrap()
+        ))
+    };
+    let engine = rig.actor.deps.engine.clone();
+    engine.set_queue(queue.to_vec(), 0, ChangeOrigin::User, false);
+    engine.flush().await;
+    let before = rig.queue_state();
+    for _ in 0..2 {
+        assert!(rig.actor.apply_app(&state(&queue), false).await.unwrap());
+        assert_eq!(rig.queue_state(), before);
+    }
+    // Another picture of the connected server is taken over, for that song only.
+    let mut changed = queue.clone();
+    changed[2].image_url = Some("http://home/new.jpg?w=1".into());
+    assert!(rig.actor.apply_app(&state(&changed), false).await.unwrap());
+    let tracks = |rig: &Rig| -> Vec<Track> {
+        let queue = rig.queue_state();
+        queue.entries.iter().map(|e| e.track.clone()).collect()
+    };
+    assert_eq!(tracks(&rig), changed);
+    // Songs that were added or moved before them.
+    let longer = [full("b", 1), full("a", 1), full("a", 2), full("a", 3)];
+    let mut sent = longer.clone();
+    sent[3].url = None;
+    assert!(rig.actor.apply_app(&state(&sent), false).await.unwrap());
+    let now = tracks(&rig);
+    assert_eq!(now[..2], longer[..2]);
+    assert_eq!(now[2].url, longer[2].url);
+}
+#[tokio::test]
+async fn copies_of_a_song_keep_their_own_picture() {
+    // Without a connected server.
+    let mut rig = Rig::new(domains()).await;
+    let with = |id: &str, image: Option<&str>| Track {
+        image_url: image.map(str::to_owned),
+        ..song(id)
+    };
+    let one = Some("http://one/a.jpg");
+    let two = Some("http://two/a.jpg");
+    for queue in [
+        [with("a", one), with("a", two)],
+        [with("a", two), with("a", one)],
+        [with("a", None), with("a", two)],
+        [with("a", one), with("a", None)],
+    ] {
+        let engine = rig.actor.deps.engine.clone();
+        engine.set_queue(queue.to_vec(), 0, ChangeOrigin::User, false);
+        engine.flush().await;
+        let before = rig.queue_state();
+        let received = json(&format!(
+            r#"{{"current_track":{},"queue":{},"state":"paused"}}"#,
+            serde_json::to_string(&queue[0]).unwrap(),
+            serde_json::to_string(&queue).unwrap()
+        ));
+        assert!(rig.actor.apply_app(&received, false).await.unwrap());
+        assert_eq!(rig.queue_state(), before);
+    }
+}
+#[tokio::test]
+async fn playlists_that_come_back_as_they_were_sent_keep_their_addresses() {
+    let mut rig = Rig::synced_playlists().await;
+    let mut server = StoredConnection::new(SourceType::Jellyfin);
+    server.server_url = Some("http://home".into());
+    rig.connections.put(server).await.unwrap();
+    rig.sql(
+        "UPDATE playlist_tracks SET url='http://home/' || track_id || '?proxy=S',
+                                    image_url='http://home/' || track_id || '.jpg?w=1&proxy=S';
+         UPDATE custom_playlists SET image_url='http://home/p.jpg?w=1&proxy=S';",
+    )
+    .await;
+    let before = rig.stored_addresses().await;
+    rig.upload_playlists().await;
+    // The phone renames the playlist that it has got from here.
+    let sent = rig.pushes("playlists").pop().expect("an upload");
+    let sent = field(&sent, "data").to_string();
+    assert!(!sent.contains("proxy"), "{sent}");
+    let renamed = sent.replace(r#""name":"Base""#, r#""name":"Phone""#);
+    assert_ne!(renamed, sent);
+    rig.snapshot(playlists_snapshot(9, json(&renamed)));
+    rig.receive_playlists(9).await;
+    assert_eq!(name_and_pairs(&rig.local_playlists().await).0, "Phone");
+    assert_eq!(rig.stored_addresses().await, before);
+    let data = rig.actor.deps.transfer.snapshot().await.unwrap();
+    let cover = data.custom_playlists[0].image_url.as_deref();
+    assert_eq!(cover, Some("http://home/p.jpg?w=1&proxy=S"));
+}
+#[tokio::test]
+async fn no_request_contains_a_password_in_an_unusual_spelling() {
+    let mut rig = Rig::synced_playlists().await;
+    let store = rig.actor.deps.settings.clone();
+    store
+        .update(|s| {
+            s.sync.domains.app_state = true;
+            s.sync.domains.provider_configuration = true;
+        })
+        .await
+        .unwrap();
+    let mut server = StoredConnection::new(SourceType::Jellyfin);
+    server.server_url = Some(format!("http:\\\\me:{TOKEN}@home"));
+    rig.connections.put(server).await.unwrap();
+    let private = |id: &str| Track {
+        url: Some(format!("http:/me:{TOKEN}@home/{id}.mp3")),
+        image_url: Some(format!("rtsp://me:{TOKEN}@home/{id}.jpg")),
+        ..song(id)
+    };
+    let engine = rig.actor.deps.engine.clone();
+    engine.set_queue(vec![private("a")], 0, ChangeOrigin::User, false);
+    engine.flush().await;
+    rig.actor.observed.store(true, Ordering::SeqCst);
+    let playlists = rig.actor.deps.playlists.clone();
+    playlists.add_tracks("p", vec![private("d")]).await.unwrap();
+    rig.push_queue().await;
+    rig.upload_playlists().await;
+    let target = rig.target.clone();
+    assert!(rig.actor.push_domain(2, &target, None).await.unwrap());
+    for namespace in ["app-state", "playlists", "provider-configuration"] {
+        let sent = rig.pushes(namespace).last().unwrap().to_string();
+        assert!(!sent.contains(TOKEN), "{namespace}: {sent}");
+        assert!(sent.contains("//home"), "{namespace}: {sent}");
+    }
 }

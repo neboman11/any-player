@@ -7,6 +7,7 @@ use crate::{
     },
 };
 use ap_model::{QueueState, RepeatMode, SourceType, Track};
+use ap_playback::ItemKey;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -38,6 +39,14 @@ struct Context {
     library_render: u64,
     playback_render: u64,
     search_task: Option<tokio::task::AbortHandle>,
+}
+/// What the position slider is about: the item and its length.
+#[derive(Default)]
+struct PositionSlider {
+    /// What it shows, which can have ended since.
+    shown: (Option<ItemKey>, i64),
+    /// What it showed when the user took hold of it. It stands still for the user until released.
+    held: Option<(Option<ItemKey>, i64)>,
 }
 #[derive(Clone)]
 struct Bridge {
@@ -974,14 +983,25 @@ pub fn attach(ui: &MainWindow, services: Services) {
             }
         });
     }
+    let slider = Rc::new(RefCell::new(PositionSlider::default()));
+    {
+        let slider = slider.clone();
+        ui.on_seek_start(move || {
+            let mut slider = slider.borrow_mut();
+            slider.held = Some(slider.shown.clone());
+        });
+    }
+    {
+        let slider = slider.clone();
+        ui.on_seek_cancel(move || slider.borrow_mut().held = None);
+    }
     {
         let b = bridge.clone();
+        let slider = slider.clone();
         ui.on_seek(move |percent| {
-            let ports = b.ports.clone();
             let (item, duration) = {
-                let state = ports.playback.subscribe();
-                let state = state.borrow();
-                (state.item(), state.duration().unwrap_or_default())
+                let mut slider = slider.borrow_mut();
+                slider.held.take().unwrap_or_else(|| slider.shown.clone())
             };
             let Some(item) = item else {
                 return;
@@ -992,6 +1012,7 @@ pub fn attach(ui: &MainWindow, services: Services) {
                     .as_millis(),
             )
             .unwrap_or(i64::MAX);
+            let ports = b.ports.clone();
             b.launch(async move {
                 ports
                     .playback
@@ -1038,26 +1059,28 @@ pub fn attach(ui: &MainWindow, services: Services) {
     {
         let weak = ui.as_weak();
         let receiver = bridge.ports.playback.subscribe();
-        position_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(250),
-            move || {
-                if let Some(ui) = weak.upgrade() {
-                    let state = receiver.borrow();
-                    let position = state.position();
-                    let total = state.duration().unwrap_or_default();
+        let show = move || {
+            if let Some(ui) = weak.upgrade() {
+                let state = receiver.borrow();
+                let position = state.position();
+                let total = state.duration().unwrap_or_default();
+                let mut slider = slider.borrow_mut();
+                if slider.held.is_none() {
                     ui.set_progress(if total > 0 {
                         milliseconds(position).as_secs_f32() / milliseconds(total).as_secs_f32()
                             * 100.0
                     } else {
                         0.0
                     });
-                    ui.set_position_text(
-                        format!("{} / {}", duration(position), duration(total)).into(),
-                    );
+                    slider.shown = (state.item(), total);
                 }
-            },
-        );
+                ui.set_position_text(
+                    format!("{} / {}", duration(position), duration(total)).into(),
+                );
+            }
+        };
+        show();
+        position_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), show);
     }
     // Keep timers alive through a callback owned by the component, not a leaked global.
     ui.on_navigate(move |_| {
@@ -1469,53 +1492,243 @@ mod tests {
         ui
     }
 
-    #[test]
-    fn seeking_uses_the_length_and_the_name_of_what_plays() {
-        use ap_playback::{ItemKey, state::ActiveBreak};
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _guard = runtime.enter();
-        let demo = Arc::new(crate::fake::DemoServices::new());
-        let mut state = demo.ports().playback.subscribe().borrow().clone();
-        state.queue = queue(
-            vec![song("A", "x", Some(180)), song("B", "x", None)],
-            &[],
-            0,
-        );
-        let playing = Arc::new(Playing(
-            tokio::sync::watch::channel(state).0,
-            Mutex::default(),
-        ));
-        let ui = window();
-        attach(
-            &ui,
-            Services {
-                playback: playing.clone(),
-                ..demo.ports()
-            },
-        );
-        let seek = |percent| {
-            ui.invoke_seek(percent);
-            for _ in 0..1000 {
-                if let Some(command) = playing.1.lock().unwrap().pop() {
-                    let PlaybackCommand::Seek(item, position) = command else {
-                        panic!("{command:?}");
-                    };
-                    return (item, position);
+    /// The window while song A (uid 1, 3 min) plays, followed by B (uid 2, 2 min).
+    struct SeekRig {
+        ui: MainWindow,
+        playing: Arc<Playing>,
+        runtime: tokio::runtime::Runtime,
+    }
+    impl SeekRig {
+        fn new(page: i32) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let demo = Arc::new(crate::fake::DemoServices::new());
+            let mut state = demo.ports().playback.subscribe().borrow().clone();
+            state.queue = queue(
+                vec![song("A", "x", Some(180)), song("B", "x", Some(120))],
+                &[],
+                0,
+            );
+            state.playing = false;
+            state.position_ms = 0;
+            let playing = Arc::new(Playing(
+                tokio::sync::watch::channel(state).0,
+                Mutex::default(),
+            ));
+            let ui = window();
+            ui.set_page(page);
+            {
+                let _guard = runtime.enter();
+                attach(
+                    &ui,
+                    Services {
+                        playback: playing.clone(),
+                        ..demo.ports()
+                    },
+                );
+            }
+            Self {
+                ui,
+                playing,
+                runtime,
+            }
+        }
+        /// The DJ speaks for 15 s, of which `position_ms` are over.
+        fn dj_speaks(&self, position_ms: i64) {
+            self.playing.0.send_modify(|s| {
+                s.active_break = Some(ap_playback::state::ActiveBreak {
+                    break_id: "dj".into(),
+                    duration_ms: 15_000,
+                });
+                s.position_ms = position_ms;
+            });
+        }
+        fn song_starts(&self, cursor: isize) {
+            self.playing.0.send_modify(|s| {
+                s.active_break = None;
+                s.queue.cursor = cursor;
+                s.position_ms = 0;
+            });
+        }
+        fn nothing_sent(&self) -> bool {
+            std::thread::sleep(Duration::from_millis(50));
+            self.playing.1.lock().unwrap().is_empty()
+        }
+        /// The next command to the engine.
+        fn sent(&self) -> Option<(ItemKey, i64)> {
+            // Every command is sent by a task of its own.
+            for _ in 0..1_000 {
+                if !self.playing.1.lock().unwrap().is_empty() {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            panic!("nothing was sent");
-        };
-        assert_eq!(seek(50.0), (ItemKey::Song(1), 90_000));
-        playing.0.send_modify(|s| {
-            s.active_break = Some(ActiveBreak {
-                break_id: "dj".into(),
-                duration_ms: 15_000,
+            let command = self.playing.1.lock().unwrap().pop()?;
+            let PlaybackCommand::Seek(item, position) = command else {
+                panic!("{command:?}");
+            };
+            Some((item, position))
+        }
+        fn pointer(&self, percent: f32) -> slint::LogicalPosition {
+            let mut sliders = i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+                &self.ui,
+                "Playback position",
+            );
+            let slider = sliders.next().unwrap();
+            let (at, size) = (slider.absolute_position(), slider.size());
+            slint::LogicalPosition::new(
+                at.x + size.width * percent / 100.0,
+                at.y + size.height / 2.0,
+            )
+        }
+        fn press(&self, percent: f32) {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let position = self.pointer(percent);
+            let button = PointerEventButton::Left;
+            let window = self.ui.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        }
+        fn drag(&self, percent: f32) {
+            let position = self.pointer(percent);
+            let event = slint::platform::WindowEvent::PointerMoved { position };
+            self.ui.window().dispatch_event(event);
+        }
+        fn release(&self, percent: f32) {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let position = self.pointer(percent);
+            let button = PointerEventButton::Left;
+            let event = WindowEvent::PointerReleased { position, button };
+            self.ui.window().dispatch_event(event);
+        }
+        fn key(&self, key: slint::platform::Key, down: bool) {
+            use slint::platform::WindowEvent;
+            let text = slint::SharedString::from(key);
+            self.ui.window().dispatch_event(if down {
+                WindowEvent::KeyPressed { text }
+            } else {
+                WindowEvent::KeyReleased { text }
             });
-            s.position_ms = 20_000;
-        });
-        assert_eq!(seek(50.0), (ItemKey::Break("dj".into()), 7_500));
-        assert_eq!(playing.0.borrow().position(), 15_000);
+        }
+    }
+    /// The window shows the present state.
+    fn draw() {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    }
+    fn near(sent: Option<(ItemKey, i64)>, item: &ItemKey, ms: i64) {
+        let (key, position) = sent.expect("a seek");
+        assert_eq!(&key, item);
+        assert!((position - ms).abs() <= ms / 20, "{position} for {ms}");
+    }
+
+    #[test]
+    fn seeking_uses_the_length_and_the_name_of_what_the_slider_shows() {
+        let r = SeekRig::new(0);
+        let _guard = r.runtime.enter();
+        let seek = |percent| {
+            r.ui.invoke_seek(percent);
+            r.sent()
+        };
+        assert_eq!(seek(50.0), Some((ItemKey::Song(1), 90_000)));
+        r.dj_speaks(20_000);
+        draw();
+        assert_eq!(seek(50.0), Some((ItemKey::Break("dj".into()), 7_500)));
+        assert_eq!(r.playing.0.borrow().position(), 15_000);
+        // The song has begun, but the window does not show it yet.
+        r.song_starts(1);
+        assert_eq!(seek(50.0), Some((ItemKey::Break("dj".into()), 7_500)));
+        draw();
+        assert_eq!(seek(50.0), Some((ItemKey::Song(2), 60_000)));
+    }
+
+    #[test]
+    fn a_drag_belongs_to_what_was_shown_when_it_began() {
+        check_drags(0);
+    }
+    #[test]
+    fn a_drag_in_the_bar_belongs_to_what_was_shown_when_it_began() {
+        check_drags(1);
+    }
+    fn check_drags(page: i32) {
+        let dj = ItemKey::Break("dj".into());
+        let r = SeekRig::new(page);
+        let _guard = r.runtime.enter();
+        // Within one song and one break; the slider follows playback again afterwards.
+        for _ in 0..2 {
+            r.press(50.0);
+            draw();
+            r.drag(25.0);
+            draw();
+            r.release(25.0);
+            near(r.sent(), &ItemKey::Song(1), 45_000);
+            draw();
+            assert!(r.ui.get_progress() < 0.1, "{}", r.ui.get_progress());
+        }
+        r.dj_speaks(0);
+        draw();
+        r.press(80.0);
+        r.release(80.0);
+        near(r.sent(), &dj, 12_000);
+        // The break ends while the slider is held, moved or not, before or after the end.
+        for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+            r.dj_speaks(12_000);
+            draw();
+            r.press(80.0);
+            if before {
+                r.drag(60.0);
+            }
+            r.song_starts(1);
+            draw();
+            draw();
+            if after {
+                r.drag(60.0);
+            }
+            r.release(60.0);
+            let percent = if before || after { 60 } else { 80 };
+            near(r.sent(), &dj, 150 * percent);
+            draw();
+            r.press(50.0);
+            r.release(50.0);
+            near(r.sent(), &ItemKey::Song(2), 60_000);
+        }
+        // The other way round: the DJ begins to speak.
+        r.song_starts(0);
+        draw();
+        r.press(50.0);
+        r.dj_speaks(0);
+        draw();
+        r.release(50.0);
+        near(r.sent(), &ItemKey::Song(1), 90_000);
+        assert!(r.nothing_sent());
+    }
+
+    #[test]
+    fn a_held_key_belongs_to_what_was_shown_when_it_was_pressed() {
+        use slint::platform::Key;
+        let r = SeekRig::new(0);
+        let _guard = r.runtime.enter();
+        r.press(50.0);
+        r.release(50.0);
+        near(r.sent(), &ItemKey::Song(1), 90_000);
+        r.dj_speaks(7_500);
+        draw();
+        r.key(Key::RightArrow, true);
+        r.song_starts(1);
+        draw();
+        r.key(Key::RightArrow, true);
+        r.key(Key::RightArrow, false);
+        near(r.sent(), &ItemKey::Break("dj".into()), 7_800);
+        draw();
+        r.key(Key::End, true);
+        r.key(Key::End, false);
+        near(r.sent(), &ItemKey::Song(2), 120_000);
+        // Leaving the page or the slider gives up what is held.
+        draw();
+        r.press(50.0);
+        r.ui.set_page(1);
+        draw();
+        draw();
+        assert!(r.ui.get_progress() < 0.1);
+        assert!(r.nothing_sent());
     }
 
     #[test]

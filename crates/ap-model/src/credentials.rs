@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use url::{ParseError, Url};
 
 use crate::enums::SourceType;
 use crate::models::Track;
@@ -111,11 +112,15 @@ const HARMLESS_PARAMS: [&str; 40] = [
 
 /// `url` as it may leave this device: without `user:password@`, fragment and every parameter that
 /// is not known to be harmless. `None` when a credential was removed that the receiver cannot add
-/// again. It can for a `media_server`, where it signs in with its own connection.
+/// again, or when nobody can tell whether the address holds one. The receiver can add those of a
+/// `media_server`, where it signs in with its own connection.
 #[must_use]
 pub fn shareable_url(url: &str, media_server: bool) -> Option<Cow<'_, str>> {
     let address = &url[..url.find('#').unwrap_or(url.len())];
     let (path, query) = address.split_once('?').unwrap_or((address, ""));
+    if !is_clear(path) {
+        return None;
+    }
     let base = strip_user_info(path);
     if matches!(base, Cow::Owned(_)) && !media_server {
         return None;
@@ -135,7 +140,8 @@ pub fn shareable_url(url: &str, media_server: bool) -> Option<Cow<'_, str>> {
             continue;
         }
         let decoded = percent_decode_str(value).decode_utf8_lossy();
-        if decoded.contains('%') {
+        let address = &decoded[..decoded.find(['?', '#']).unwrap_or(decoded.len())];
+        if decoded.contains('%') || !is_clear(address) {
             // Whatever is still encoded in it cannot be checked.
             continue;
         }
@@ -155,6 +161,21 @@ pub fn shareable_url(url: &str, media_server: bool) -> Option<Cow<'_, str>> {
     } else {
         Cow::Owned(clean)
     })
+}
+
+/// Whether the parser for requests finds the user name of `address`, which ends before the query, if
+/// there is one.
+fn is_clear(address: &str) -> bool {
+    match Url::parse(address) {
+        Ok(url) => url.has_host() || url.scheme() == "file" || !address.contains('@'),
+        // Relative to a server that is not known here.
+        Err(ParseError::RelativeUrlWithoutBase) => {
+            let start = address.trim_start_matches(|c| matches!(c, '/' | '\\' | '\0'..=' '));
+            let mut parts = start.split(['/', '\\']);
+            parts.next().is_none_or(|first| !first.contains('@'))
+        }
+        Err(_) => false,
+    }
 }
 
 /// Whether an address needs the parameter `name`, in lower case, to be let in.
@@ -200,6 +221,14 @@ fn is_at_server(url: &str, server: &str) -> bool {
         && below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Whether `received` is what this version, or an older one, sends for the address `known` of a media
+/// server or a picture.
+#[must_use]
+pub fn is_sent_form(received: Option<&str>, known: &str) -> bool {
+    received == shareable_url(known, true).as_deref()
+        || received == Some(&*strip_url_credentials(known))
+}
+
 /// Keeps the address `known` that this device uses, unless the `received` one leads to the
 /// connected `server` too. Received addresses can lack what this device needs, and come from
 /// another network.
@@ -208,8 +237,7 @@ pub fn keep_usable(received: &mut Option<String>, known: Option<&str>, server: O
         return;
     };
     let better = received.as_deref().is_some_and(|new| {
-        server.is_some_and(|server| is_at_server(new, server))
-            && strip_url_credentials(known) != new
+        server.is_some_and(|server| is_at_server(new, server)) && !is_sent_form(Some(new), known)
     });
     if !better {
         *received = Some(known.to_owned());
@@ -222,13 +250,35 @@ pub fn strip_server_credentials(url: &str) -> Cow<'_, str> {
     strip_user_info(&url[..url.find(['?', '#']).unwrap_or(url.len())])
 }
 
+/// The address of a server as it may leave this device; `None` when nobody can tell whether it
+/// holds a user name.
+#[must_use]
+pub fn shareable_server(url: &str) -> Option<Cow<'_, str>> {
+    let address = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+    is_clear(address).then(|| strip_user_info(address))
+}
+
+/// `address` ends before the query.
 fn strip_user_info(address: &str) -> Cow<'_, str> {
+    if !address.contains('@') {
+        return Cow::Borrowed(address);
+    }
     let start = address.find("://").map_or(0, |scheme| scheme + 3);
     let rest = &address[start..];
     let authority = &rest[..rest.find(['/', '\\']).unwrap_or(rest.len())];
-    match authority.rfind('@').filter(|_| start > 0) {
+    let clean = match authority.rfind('@').filter(|_| start > 0) {
         Some(at) => Cow::Owned(format!("{}{}", &address[..start], &rest[at + 1..])),
         None => Cow::Borrowed(address),
+    };
+    // The parser for requests takes other spellings, too: `http:\\me:pw@host`.
+    match Url::parse(&clean) {
+        Ok(mut url) if !url.username().is_empty() || url.password().is_some() => {
+            // Neither fails for an address that has them.
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            Cow::Owned(url.into())
+        }
+        _ => clean,
     }
 }
 
@@ -393,6 +443,96 @@ mod tests {
         }
     }
 
+    /// The spellings that the parser for requests takes for `http://me:S@h/a`.
+    const SPELLINGS: [&str; 8] = [
+        "http:\\\\me:S@h/a",
+        "http:/me:S@h/a",
+        "http:me:S@h/a",
+        "http:///me:S@h/a",
+        "http:/\\me:S@h\\a",
+        "\u{1}http:\\\\me:S@h/a ",
+        "http:/\n/me:S@h/a",
+        "hTTp:me@S:S@h/a",
+    ];
+    #[test]
+    fn no_spelling_of_an_address_keeps_its_user_name() {
+        for address in SPELLINGS {
+            assert_eq!(strip_url_credentials(address), "http://h/a", "{address:?}");
+            assert_eq!(strip_server_credentials(address), "http://h/a");
+            let shared = shareable_url(address, true);
+            assert_eq!(shared.as_deref(), Some("http://h/a"), "{address:?}");
+            assert_eq!(shareable_url(address, false), None, "{address:?}");
+            // The same as the value of a parameter.
+            let nested = utf8_percent_encode(address, VALUE);
+            let nested = format!("http://s/photo?w=1&url={nested}");
+            assert_eq!(
+                shareable_url(&nested, true).as_deref(),
+                Some("http://s/photo?w=1&url=http%3A%2F%2Fh%2Fa")
+            );
+            assert_eq!(shareable_url(&nested, false), None, "{nested}");
+        }
+        for (address, of_server) in [
+            (" http://me:S@h/a", Some(" http://h/a")),
+            ("ht\ttp://me:S@h/a", Some("ht\ttp://h/a")),
+            ("rtsp://me:S@h/a", Some("rtsp://h/a")),
+            ("rtsp://me:p\\S@h/a", Some("rtsp://h/a")),
+            ("ftp:/me:S@h/a", Some("ftp://h/a")),
+            ("smb://S@h/a?token=S", None),
+            // Nobody can tell what these mean.
+            ("rtsp:/me:S@h/a", None),
+            ("me:S@h/a", None),
+            ("S@h/a", None),
+            ("//me:S@h/a", None),
+            ("\\/me:S@h/a", None),
+            ("blob:http:me:S@h/a", None),
+            ("blob:http://me:S@h/a", None),
+            ("http://me:S@h:99999/a", None),
+            ("http://me%3AS%40h/a", None),
+            ("http://me:S@/a", None),
+        ] {
+            assert_eq!(shareable_url(address, true).as_deref(), of_server);
+            assert_eq!(shareable_url(address, false), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn addresses_without_a_user_name_are_shared_as_written() {
+        for address in [
+            "",
+            "/thumb/1?w=1",
+            "art.jpg",
+            "spotify:image:1",
+            "file:///music/me@home.jpg",
+            "HTTP://H:80/a b/@me?tag=a:b",
+            "http:\\\\h\\a",
+            "rtsp://h:1/a",
+            "data:image/png;base64,AA==",
+        ] {
+            for media_server in [true, false] {
+                let shared = shareable_url(address, media_server);
+                assert!(matches!(shared, Some(Cow::Borrowed(s)) if s == address));
+            }
+            assert!(matches!(strip_url_credentials(address), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn a_shared_copy_of_an_address_does_not_replace_it() {
+        let server = Some("http://h/jf");
+        let known = "http://me:S@h/jf/a?w=1&proxy=S&api_key=S#S";
+        for (received, expected) in [
+            // As this device sends it, and as an older version did.
+            ("http://h/jf/a?w=1", known),
+            ("http://h/jf/a?w=1&proxy=S#S", known),
+            ("http://h/jf/a?w=2", "http://h/jf/a?w=2"),
+            ("http://h/jf/b?w=1", "http://h/jf/b?w=1"),
+        ] {
+            let mut address = Some(received.to_owned());
+            keep_usable(&mut address, Some(known), server);
+            assert_eq!(address.as_deref(), Some(expected), "{received}");
+        }
+    }
+
     #[test]
     fn a_usable_address_gives_way_only_to_one_of_the_connected_server() {
         let known = "http://10.0.0.2/art";
@@ -425,6 +565,13 @@ mod tests {
 
     #[test]
     fn server_address_keeps_only_origin_and_path() {
+        let shared = |url| shareable_server(url).map(Cow::into_owned);
+        assert_eq!(
+            shared("http:\\\\me:S@h:1\\plex?token=S").as_deref(),
+            Some("http://h:1/plex")
+        );
+        assert_eq!(shared("http://h/").as_deref(), Some("http://h/"));
+        assert_eq!(shared("me:S@h:1/plex"), None);
         assert_eq!(
             strip_server_credentials("https://me:S@h:1/plex?token=S#S"),
             "https://h:1/plex"

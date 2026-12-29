@@ -925,8 +925,10 @@ impl SyncPort for DemoServices {
                 s.overwrite = true;
                 s.status = "Confirm playlist overwrite".into();
             }
-            SyncCommand::Resolve { question, .. } if question != s.question => {}
+            SyncCommand::Resolve { question, .. }
+                if question != s.question || !(s.conflict || s.overwrite) => {}
             SyncCommand::Resolve { choice, .. } => {
+                s.question += 1;
                 s.conflict = false;
                 s.overwrite = false;
                 s.connected = !matches!(choice, SyncChoice::Cancel);

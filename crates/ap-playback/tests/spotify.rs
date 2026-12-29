@@ -324,18 +324,29 @@ async fn same_track_wrap_is_repeat_but_seek_to_start_is_not() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn end_lead_pauses_before_run_end() {
+async fn the_last_song_of_an_adopted_list_plays_to_its_end() {
     let (api, _, _, backend) = rig();
     api.state(Some(state(ID, 59_000, true)));
     let mut events = backend.subscribe();
     backend
         .load(8, run(&[ID]), 0, 59_000, true, ChangeOrigin::User)
         .await;
-    api.state(Some(state(ID, 59_700, true)));
-    tick(700).await;
-    let events = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
-    assert!(api.calls.lock().unwrap().contains(&"pause".into()));
-    assert!(events.contains(&BackendEvent::RunEnded { load_id: 8 }));
+    assert!(api.plays.lock().unwrap().is_empty(), "adopted");
+    let mut ended = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| e == BackendEvent::RunEnded { load_id: 8 })
+    };
+    let paused = || api.calls.lock().unwrap().contains(&"pause".into());
+    // Nobody knows what follows there, if anything.
+    for position in [59_700, 59_800, 59_990] {
+        api.state(Some(state(ID, position, true)));
+        tick(500).await;
+        assert!(!ended() && !paused(), "cut at {position}");
+    }
+    // It is another song, which must not play.
+    api.state(Some(state("other", 100, true)));
+    tick(1_000).await;
+    assert!(ended() && paused());
 }
 #[tokio::test(start_paused = true)]
 async fn external_pause_is_adopted() {
@@ -680,6 +691,10 @@ struct EngineRig {
 }
 impl EngineRig {
     async fn new(saved: QueueState) -> Self {
+        Self::with(saved, vec![]).await
+    }
+    /// With other backends next to the one of Spotify.
+    async fn with(saved: QueueState, others: Vec<Arc<dyn Backend>>) -> Self {
         let device = Arc::new(SimulatedDevice::default());
         let launcher = Arc::new(Launcher {
             calls: AtomicUsize::new(0),
@@ -689,8 +704,9 @@ impl EngineRig {
         let devices = Arc::new(SpotifyDeviceResolver::new(device.clone(), launcher));
         let memory = Arc::new(Memory::default());
         *memory.queue.lock().unwrap() = saved;
+        let spotify: Arc<dyn Backend> = Arc::new(SpotifyBackend::new(device.clone(), devices));
         let engine = Engine::spawn(EngineDeps {
-            backends: vec![Arc::new(SpotifyBackend::new(device.clone(), devices))],
+            backends: std::iter::once(spotify).chain(others).collect(),
             persistence: memory,
             gate: Gate::new(),
         });
@@ -1577,13 +1593,7 @@ async fn commands_near_the_end_reach_a_song_that_still_plays() {
 #[tokio::test(start_paused = true)]
 async fn another_copy_never_stops_the_song_that_has_started() {
     // The fourth song is another copy of the first one, and becomes the current one.
-    let copy = || {
-        let mut run = run(&[ID, NEXT]);
-        if let RunItem::Song { uid, .. } = &mut run.items[1] {
-            *uid = 5;
-        }
-        run
-    };
+    let copy = || blocks(&[(1, ID, None), (5, FOURTH, None)]);
     for asked in [true, false] {
         let (api, backend, mut events) = near_the_end_of_a_song().await;
         api.state(Some(state(NEXT, 200, true)));
@@ -1638,4 +1648,661 @@ async fn a_copy_that_comes_too_late_leaves_the_queue_as_it_was() {
         assert_eq!(r.engine.queue().borrow().cursor, 3);
         assert_eq!(r.starts(), 1);
     }
+}
+
+/// Items with these uids and songs; those with the same block end uid are a block.
+fn blocks(items: &[(u64, &str, Option<u64>)]) -> BackendRun {
+    BackendRun {
+        kind: BackendKind::Spotify,
+        items: items
+            .iter()
+            .map(|&(uid, id, block_end_uid)| RunItem::Song {
+                uid,
+                track: track(id, SourceType::Spotify),
+                block_end_uid,
+            })
+            .collect(),
+    }
+}
+const FOURTH: &str = "4123456789012345678901";
+#[tokio::test(start_paused = true)]
+async fn a_song_is_cut_only_before_one_that_must_not_play() {
+    let pair = Some(2);
+    let a = (1, ID, pair);
+    let b = (2, NEXT, pair);
+    let list = [a, b, (3, THIRD, None), (4, FOURTH, None)];
+    let pair_c = Some(9);
+    for (name, change, next) in [
+        ("another song follows", vec![a, b, (9, ID, None)], None),
+        ("nothing is left", vec![a, b], None),
+        (
+            "a later song changed",
+            vec![a, b, (3, THIRD, None), (9, ID, None)],
+            Some(3),
+        ),
+        (
+            "the next one is another entry with the same song",
+            vec![a, b, (8, THIRD, None), (9, ID, None)],
+            Some(8),
+        ),
+        ("only the last one is gone", vec![a, b, list[2]], Some(3)),
+        (
+            "all the same, and more",
+            vec![a, b, list[2], list[3], (9, ID, None)],
+            Some(3),
+        ),
+        (
+            "the next one is paired with a song that is not there",
+            vec![a, b, (3, THIRD, pair_c), (9, ID, pair_c)],
+            None,
+        ),
+    ] {
+        let (api, _, _, backend) = rig();
+        let user = ChangeOrigin::User;
+        backend.load(1, blocks(&list), 1, 50_000, true, user).await;
+        api.state(Some(state(NEXT, 51_000, true)));
+        tick(4_000).await;
+        backend
+            .update_upcoming(1, blocks(&change), ItemKey::Song(2))
+            .await;
+        api.state(Some(state(NEXT, 59_000, true)));
+        tick(4_000).await;
+        tick(2_000).await;
+        let mut events = backend.subscribe();
+        api.calls.lock().unwrap().clear();
+        api.state(Some(state(NEXT, 59_700, true)));
+        tick(700).await;
+        tick(300).await;
+        let paused = api.calls.lock().unwrap().contains(&"pause".into());
+        assert_eq!(paused, next.is_none(), "{name}");
+        if let Some(uid) = next {
+            api.state(Some(state(THIRD, 100, true)));
+            tick(1_000).await;
+            assert_eq!(started(&mut events), [ItemKey::Song(uid)], "{name}");
+        } else {
+            let mut events = std::iter::from_fn(|| events.try_recv().ok());
+            assert!(events.any(|e| e == BackendEvent::RunEnded { load_id: 1 }));
+        }
+        assert_eq!(api.plays.lock().unwrap().len(), 1, "{name}");
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_shortened_adopted_list_is_not_cut() {
+    let (api, _, _, backend) = rig();
+    let mut events = backend.subscribe();
+    api.state(Some(state(ID, 58_000, true)));
+    let user = ChangeOrigin::User;
+    backend
+        .load(1, run(&[ID, NEXT]), 0, 58_000, true, user)
+        .await;
+    backend
+        .update_upcoming(1, run(&[ID]), ItemKey::Song(1))
+        .await;
+    for position in [59_000, 59_700, 59_950] {
+        api.state(Some(state(ID, position, true)));
+        tick(1_000).await;
+        assert_eq!(started(&mut events).len(), usize::from(position == 59_000));
+        assert!(!api.calls.lock().unwrap().contains(&"pause".into()));
+    }
+    // What the old list goes on with is stopped at once.
+    api.state(Some(state(NEXT, 50, true)));
+    tick(300).await;
+    assert!(api.calls.lock().unwrap().contains(&"pause".into()));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| e == BackendEvent::RunEnded { load_id: 1 })
+    );
+}
+#[tokio::test(start_paused = true)]
+async fn another_copy_is_not_cut_before_the_same_song() {
+    // Both copies are followed by NEXT.
+    let (api, _, _, backend) = rig();
+    let list = blocks(&[
+        (1, ID, None),
+        (2, NEXT, None),
+        (3, ID, None),
+        (4, NEXT, None),
+    ]);
+    let user = ChangeOrigin::User;
+    backend.load(1, list, 0, 50_000, true, user).await;
+    api.state(Some(state(ID, 51_000, true)));
+    tick(1_000).await;
+    let moved = blocks(&[(1, ID, None), (4, NEXT, None)]);
+    backend.switch_copy(1, moved, ItemKey::Song(1)).await;
+    let mut events = backend.subscribe();
+    api.state(Some(state(ID, 59_700, true)));
+    tick(8_700).await;
+    tick(300).await;
+    assert!(!api.calls.lock().unwrap().contains(&"pause".into()));
+    api.state(Some(state(NEXT, 100, true)));
+    tick(1_000).await;
+    assert_eq!(started(&mut events), [ItemKey::Song(4)]);
+}
+
+impl AtEndRig {
+    /// Song ID with 9 s left as far as this app knows, followed on the device by NEXT and THIRD,
+    /// which must not play. The device has gone on to NEXT and could not be paused.
+    async fn handing_over_early() -> Self {
+        let (api, _, _, backend) = rig();
+        let user = ChangeOrigin::User;
+        let list = run(&[ID, NEXT, THIRD]);
+        backend.load(1, list, 0, 40_000, true, user).await;
+        backend
+            .update_upcoming(1, run(&[ID]), ItemKey::Song(1))
+            .await;
+        api.state(Some(state(ID, 49_000, true)));
+        tick(4_000).await;
+        api.failed_pauses.store(1, Ordering::Relaxed);
+        api.state(Some(state(NEXT, 100, true)));
+        let mut rig = Self {
+            events: backend.subscribe(),
+            api,
+            backend,
+        };
+        tick(2_000).await;
+        assert_eq!(rig.api.failed_pauses.load(Ordering::Relaxed), 0);
+        assert_eq!(rig.hand_overs(), (0, 0, false));
+        rig
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_hand_over_waits_for_the_end_of_an_outage() {
+    // What the device reports once it can be asked again.
+    for report in [
+        Some(state(NEXT, 30_000, true)),
+        Some(state(THIRD, 100, true)),
+        Some(state("other", 100, true)),
+        Some(state(NEXT, 30_000, false)),
+        Some(state("other", 0, false)),
+        Some(state(ID, 0, false)),
+        None,
+    ] {
+        for (reports, pauses) in [(1, 0), (2, 1), (12, 0), (3, 9), (0, 5)] {
+            let mut r = AtEndRig::handing_over_early().await;
+            r.api.failed_reports.store(reports, Ordering::Relaxed);
+            r.api.failed_pauses.store(pauses, Ordering::Relaxed);
+            r.api.state(report.clone());
+            let (mut ends, mut paused) = (0, 0);
+            for _ in 0..800 {
+                tick(250).await;
+                let (ended, pause, failed) = r.hand_overs();
+                assert!(!failed, "{report:?}, {reports}, {pauses}");
+                ends += ended;
+                paused += pause;
+            }
+            assert_eq!(ends, 1, "{report:?}, {reports}, {pauses}");
+            assert!(paused <= 1);
+            let plays = report.as_ref().is_some_and(|s| s.is_playing);
+            assert!(!plays || paused == 1, "{report:?} goes on");
+            assert_eq!(r.api.plays.lock().unwrap().len(), 1, "nothing restarted");
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn an_outage_during_a_hand_over_is_not_polled_fast() {
+    let mut r = AtEndRig::handing_over_early().await;
+    let many = 1_000;
+    r.api.failed_reports.store(many, Ordering::Relaxed);
+    for _ in 0..3_000 {
+        tick(100).await;
+    }
+    let asked = many - r.api.failed_reports.load(Ordering::Relaxed);
+    // 250 ms three times, doubling to 30 s, in five minutes.
+    assert!((10..=20).contains(&asked), "{asked} questions");
+    assert_eq!(r.hand_overs(), (0, 0, false));
+    r.api.failed_reports.store(0, Ordering::Relaxed);
+    for _ in 0..301 {
+        tick(100).await;
+    }
+    assert_eq!(r.hand_overs(), (1, 1, false));
+}
+#[tokio::test(start_paused = true)]
+async fn a_command_replaces_a_pending_hand_over() {
+    for command in ["load", "item", "pause", "stop", "seek"] {
+        let mut r = AtEndRig::handing_over_early().await;
+        // The user has gone back to the song, which a seek needs.
+        r.api.state(Some(state(
+            ID,
+            10_000,
+            command != "pause" && command != "stop",
+        )));
+        let user = ChangeOrigin::User;
+        match command {
+            "load" => r.backend.load(1, run(&[ID]), 0, 10_000, true, user).await,
+            "item" => r.backend.seek_to_item(ItemKey::Song(1), 10_000).await,
+            "pause" => r.backend.pause().await,
+            "stop" => r.backend.stop().await,
+            _ => r.backend.seek_to(ItemKey::Song(1), 10_000).await,
+        }
+        r.hand_overs();
+        for position in [11_000, 12_000, 13_000] {
+            if matches!(command, "load" | "item" | "seek") {
+                r.api.state(Some(state(ID, position, true)));
+            }
+            tick(2_000).await;
+        }
+        assert_eq!(r.hand_overs(), (0, 0, false), "{command}");
+        // A poll that fails now is an ordinary one again.
+        if matches!(command, "load" | "item" | "seek") {
+            r.api.failed_reports.store(1, Ordering::Relaxed);
+            tick(2_000).await;
+            assert!(r.hand_overs().2, "{command}");
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_pending_hand_over_outlives_an_old_report_and_an_edit() {
+    // Spotify can still report the song that has ended.
+    let mut r = AtEndRig::handing_over_early().await;
+    r.api.state(Some(state(ID, 52_000, true)));
+    tick(250).await;
+    r.api.failed_reports.store(2, Ordering::Relaxed);
+    tick(1_000).await;
+    tick(1_000).await;
+    r.api.state(Some(state(NEXT, 9_000, true)));
+    for _ in 0..20 {
+        tick(250).await;
+    }
+    assert_eq!(r.hand_overs(), (1, 1, false));
+
+    // Without a connection an edit must not start the song again, which would fail.
+    let mut r = AtEndRig::handing_over_early().await;
+    r.api.failed_reports.store(4, Ordering::Relaxed);
+    let edited = run(&[ID, FOURTH]);
+    r.backend.update_upcoming(1, edited, ItemKey::Song(1)).await;
+    for _ in 0..40 {
+        tick(250).await;
+    }
+    assert_eq!(r.hand_overs(), (1, 1, false));
+    assert_eq!(r.api.plays.lock().unwrap().len(), 1);
+
+    // Here the song that has started is the right one again.
+    let mut r = AtEndRig::handing_over_early().await;
+    let edited = run(&[ID, NEXT, THIRD]);
+    r.backend.update_upcoming(1, edited, ItemKey::Song(1)).await;
+    for position in [3_000, 5_000, 7_000] {
+        r.api.state(Some(state(NEXT, position, true)));
+        tick(2_000).await;
+    }
+    assert_eq!(started(&mut r.events), [ItemKey::Song(2)]);
+}
+
+/// Song ID twice in a row and then NEXT, at 59 s of the first copy. A question from now on fails.
+async fn near_the_end_of_a_copy() -> (
+    Arc<Api>,
+    SpotifyBackend,
+    tokio::sync::broadcast::Receiver<BackendEvent>,
+) {
+    let (api, _, _, backend) = rig();
+    let user = ChangeOrigin::User;
+    backend
+        .load(1, run(&[ID, ID, NEXT]), 0, 58_000, true, user)
+        .await;
+    api.state(Some(state(ID, 59_000, true)));
+    tick(1_000).await;
+    let events = backend.subscribe();
+    api.calls.lock().unwrap().clear();
+    api.failed_reports.store(1, Ordering::Relaxed);
+    (api, backend, events)
+}
+fn repeats_sent(api: &Api) -> Vec<String> {
+    let calls = std::mem::take(&mut *api.calls.lock().unwrap());
+    let repeats = calls.into_iter().filter(|c| c.starts_with("repeat"));
+    repeats.collect()
+}
+#[tokio::test(start_paused = true)]
+async fn a_waiting_repeat_never_reaches_the_next_copy() {
+    let first = || Some(ItemKey::Song(1));
+    let (api, backend, mut events) = near_the_end_of_a_copy().await;
+    backend.set_repeat_one(first()).await;
+    api.state(Some(state(ID, 500, true)));
+    tick(1_000).await;
+    assert_eq!(started(&mut events), [ItemKey::Song(2)]);
+    api.state(Some(state(ID, 2_500, true)));
+    tick(2_000).await;
+    assert_eq!(repeats_sent(&api), [] as [&str; 0]);
+    // The engine asks for the present copy then.
+    backend.set_repeat_one(Some(ItemKey::Song(2))).await;
+    assert_eq!(repeats_sent(&api), ["repeat:true"]);
+    for position in [59_500, 500] {
+        api.state(Some(state(ID, position, true)));
+        tick(if position > 1_000 { 57_000 } else { 1_000 }).await;
+    }
+    assert_eq!(started(&mut events), [], "it repeats");
+
+    // The first copy still plays: that is the one to repeat, from then on without end.
+    let (api, backend, mut events) = near_the_end_of_a_copy().await;
+    backend.set_repeat_one(first()).await;
+    api.state(Some(state(ID, 59_900, true)));
+    tick(1_000).await;
+    assert_eq!(repeats_sent(&api), ["repeat:true"]);
+    api.state(Some(state(ID, 900, true)));
+    tick(1_000).await;
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(events.contains(&BackendEvent::ItemRepeated { load_id: 1 }));
+
+    // Repeat One was switched off again before it was sent.
+    let (api, backend, mut events) = near_the_end_of_a_copy().await;
+    backend.set_repeat_one(first()).await;
+    backend.set_repeat_one(None).await;
+    api.state(Some(state(ID, 500, true)));
+    tick(1_000).await;
+    assert_eq!(started(&mut events), [ItemKey::Song(2)]);
+    assert_eq!(repeats_sent(&api), [] as [&str; 0]);
+}
+#[tokio::test(start_paused = true)]
+async fn a_repeat_waits_while_nobody_knows_which_copy_plays() {
+    let first = || Some(ItemKey::Song(1));
+    // Neither the end of the first copy nor the time since the last report explains this.
+    let (api, backend, mut events) = near_the_end_of_a_copy().await;
+    backend.set_repeat_one(first()).await;
+    for position in [30_000, 32_000, 34_000] {
+        api.state(Some(state(ID, position, true)));
+        tick(2_000).await;
+    }
+    assert_eq!(repeats_sent(&api), [] as [&str; 0]);
+    assert_eq!(started(&mut events), []);
+    // The next song settles it.
+    api.state(Some(state(NEXT, 100, true)));
+    tick(2_000).await;
+    assert_eq!(started(&mut events), [ItemKey::Song(3)]);
+    backend.set_repeat_one(Some(ItemKey::Song(3))).await;
+    assert_eq!(repeats_sent(&api), ["repeat:true"]);
+
+    // The device can be asked, but its answer does not tell.
+    let (api, backend, _events) = near_the_end_of_a_copy().await;
+    api.failed_reports.store(0, Ordering::Relaxed);
+    api.state(Some(state(ID, 30_000, true)));
+    backend.set_repeat_one(first()).await;
+    tick(1_000).await;
+    assert_eq!(repeats_sent(&api), [] as [&str; 0]);
+
+    // The setting was refused, so the device may or may not repeat.
+    let (api, backend, mut events) = near_the_end_of_a_copy().await;
+    api.failed_reports.store(0, Ordering::Relaxed);
+    api.settings_failures.store(1, Ordering::Relaxed);
+    backend.set_repeat_one(first()).await;
+    assert_eq!(repeats_sent(&api), ["repeat:true"]);
+    for position in [500, 2_500] {
+        api.state(Some(state(ID, position, true)));
+        tick(1_000).await;
+    }
+    assert_eq!(repeats_sent(&api), [] as [&str; 0]);
+    assert_eq!(started(&mut events), []);
+}
+#[tokio::test(start_paused = true)]
+async fn a_seek_does_not_hide_the_start_of_the_next_copy() {
+    for asked in [true, false] {
+        let (api, backend, mut events) = near_the_end_of_a_copy().await;
+        api.failed_reports.store(0, Ordering::Relaxed);
+        backend.seek_to(ItemKey::Song(1), 58_500).await;
+        tick(1_600).await;
+        // The second copy has begun.
+        api.state(Some(state(ID, 100, true)));
+        api.failed_reports
+            .store(usize::from(!asked), Ordering::Relaxed);
+        backend.set_repeat_one(Some(ItemKey::Song(1))).await;
+        for position in [1_100, 2_100, 3_100] {
+            api.state(Some(state(ID, position, true)));
+            tick(1_000).await;
+        }
+        assert_eq!(repeats_sent(&api), [] as [&str; 0], "asked: {asked}");
+        assert_eq!(started(&mut events), [ItemKey::Song(2)], "asked: {asked}");
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_repeat_that_was_not_sent_in_time_ends_the_run() {
+    // The engine then starts the song again.
+    let mut r = AtEndRig::new(false).await;
+    r.api.failed_reports.store(1, Ordering::Relaxed);
+    r.backend.set_repeat_one(Some(ItemKey::Song(1))).await;
+    r.api.state(Some(state(ID, 60_000, false)));
+    tick(1_000).await;
+    tick(1_000).await;
+    assert_eq!(r.hand_overs(), (1, 0, false));
+}
+
+/// Plays the items of a run one after the other, without sound: songs of [`SONG_MS`], breaks of 3 s.
+struct SilentPlayer {
+    events: tokio::sync::broadcast::Sender<BackendEvent>,
+    load: Arc<AtomicU64>,
+    /// What has started, and when.
+    started: Arc<Mutex<Vec<(ItemKey, tokio::time::Instant)>>>,
+}
+impl SilentPlayer {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: tokio::sync::broadcast::channel(64).0,
+            load: Arc::default(),
+            started: Arc::default(),
+        })
+    }
+}
+#[async_trait]
+impl Backend for SilentPlayer {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Local
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<BackendEvent> {
+        self.events.subscribe()
+    }
+    async fn load(
+        &self,
+        load_id: u64,
+        run: BackendRun,
+        index: usize,
+        _: i64,
+        play: bool,
+        _: ChangeOrigin,
+    ) {
+        self.load.store(load_id, Ordering::Relaxed);
+        if !play {
+            return;
+        }
+        let (events, load) = (self.events.clone(), self.load.clone());
+        let started = self.started.clone();
+        tokio::spawn(async move {
+            for item in &run.items[index..] {
+                if load.load(Ordering::Relaxed) != load_id {
+                    return;
+                }
+                let key = item.key();
+                started
+                    .lock()
+                    .unwrap()
+                    .push((key.clone(), tokio::time::Instant::now()));
+                let _ = events.send(BackendEvent::ItemStarted { load_id, key });
+                let _ = events.send(BackendEvent::PlayingChanged {
+                    load_id,
+                    is_playing: true,
+                    buffering: false,
+                    by_player: false,
+                });
+                let length = match item {
+                    RunItem::Song { .. } => u64::try_from(SONG_MS).unwrap(),
+                    RunItem::Break { .. } => 3_000,
+                };
+                tokio::time::sleep(Duration::from_millis(length)).await;
+            }
+            if load.load(Ordering::Relaxed) == load_id {
+                let _ = events.send(BackendEvent::RunEnded { load_id });
+            }
+        });
+    }
+    async fn update_upcoming(&self, _: u64, _: BackendRun, _: ItemKey) {}
+    async fn switch_copy(&self, _: u64, _: BackendRun, _: ItemKey) {}
+    async fn seek_to_item(&self, _: ItemKey, _: i64) {}
+    async fn play(&self, _: ChangeOrigin) {}
+    async fn pause(&self) {}
+    async fn seek_to(&self, _: ItemKey, _: i64) {}
+    async fn set_volume(&self, _: i32) {}
+    async fn set_repeat_one(&self, _: Option<ItemKey>) {}
+    async fn stop(&self) {
+        self.load.store(0, Ordering::Relaxed);
+    }
+    fn position_ms(&self) -> i64 {
+        0
+    }
+    fn duration_ms(&self) -> i64 {
+        SONG_MS
+    }
+}
+impl EngineRig {
+    /// Plays Spotify songs, and then `other` ones of Plex, from the first one.
+    async fn mixed(names: &[&str], other: usize, repeat: RepeatMode) -> (Self, Arc<SilentPlayer>) {
+        let local = SilentPlayer::new();
+        let r = Self::with(QueueState::default(), vec![local.clone()]).await;
+        let mut tracks: Vec<_> = names.iter().flat_map(|n| spotify_songs([*n])).collect();
+        tracks.extend((0..other).map(|i| Track {
+            duration_ms: Some(SONG_MS),
+            ..track(&format!("plex{i}"), SourceType::Plex)
+        }));
+        r.engine.set_repeat(repeat, ChangeOrigin::User);
+        r.engine
+            .set_queue_linked(tracks, [].into(), 0, ChangeOrigin::User, false);
+        settle().await;
+        let first = r.engine.queue().borrow().entries[0].uid;
+        r.engine.jump_to_uid(first);
+        settle().await;
+        (r, local)
+    }
+    fn cursor(&self) -> isize {
+        self.engine.queue().borrow().cursor
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_song_that_comes_back_later_is_told_from_the_first_one() {
+    let (r, _) = EngineRig::mixed(&["a", "b", "a", "c"], 0, RepeatMode::Off).await;
+    for cursor in 0..4 {
+        play_for(1_000).await;
+        // The song has just begun; the next poll shows it.
+        play_for(2_000).await;
+        assert_eq!(r.cursor(), cursor);
+        if cursor == 2 {
+            // A seek there, and one near the end, stay in it.
+            for position in [2_000, 9_000] {
+                r.engine.seek(position, ChangeOrigin::User);
+                settle().await;
+                assert_eq!(r.cursor(), 2);
+                let position_shown = r.engine.position_ms();
+                assert_eq!(position_shown, position);
+                let device = r.device.current_playback().await.unwrap().unwrap();
+                assert_eq!((device.id, device.position_ms), (spotify_id("a"), position));
+            }
+            play_for(1_000).await;
+        } else {
+            play_for(7_000).await;
+        }
+    }
+    assert_eq!(r.starts(), 1);
+}
+#[tokio::test(start_paused = true)]
+async fn a_song_of_another_source_follows_repeated_spotify_songs() {
+    for names in [&["a", "b", "a"][..], &["a", "a"], &["b", "a", "a"]] {
+        for at_end in AT_END {
+            let (r, local) = EngineRig::mixed(names, 1, RepeatMode::Off).await;
+            *r.device.at_end.lock().unwrap() = at_end;
+            let begin = tokio::time::Instant::now();
+            let length = u64::try_from(song_start(names.len())).unwrap();
+            play_for(length - 100).await;
+            assert_eq!(r.cursor(), isize::try_from(names.len()).unwrap() - 1);
+            assert!(r.device_plays().await, "{names:?} was cut");
+            play_for(1_000).await;
+            assert_eq!(r.cursor(), isize::try_from(names.len()).unwrap());
+            assert!(!r.device_plays().await);
+            assert_eq!(r.starts(), 1);
+            let started = local.started.lock().unwrap();
+            let after = (started[0].1 - begin).as_millis();
+            let end = u128::from(length);
+            assert!((end..=end + 500).contains(&after), "{names:?}: {after}");
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn repeated_spotify_songs_go_round_with_repeat_all() {
+    for (names, other) in [
+        (&["a", "b", "a"][..], 0),
+        (&["a", "a"], 0),
+        (&["a", "b", "a"], 1),
+        (&["a", "a"], 1),
+    ] {
+        for at_end in AT_END {
+            let (r, local) = EngineRig::mixed(names, other, RepeatMode::All).await;
+            *r.device.at_end.lock().unwrap() = at_end;
+            for round in 1..=3 {
+                for cursor in 0..names.len() + other {
+                    play_for(5_000).await;
+                    let expected = isize::try_from(cursor).unwrap();
+                    assert_eq!(r.cursor(), expected, "{names:?}, {other}, round {round}");
+                    play_for(5_000).await;
+                }
+                assert_eq!(local.started.lock().unwrap().len(), other * round);
+            }
+            assert!(r.engine.player().borrow().play_requested);
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_queue_that_ends_with_its_first_song_ends() {
+    for names in [&["a", "b", "a"][..], &["a", "a"]] {
+        for at_end in AT_END {
+            let (r, _) = EngineRig::mixed(names, 0, RepeatMode::Off).await;
+            *r.device.at_end.lock().unwrap() = at_end;
+            let length = u64::try_from(song_start(names.len())).unwrap();
+            play_for(length - 100).await;
+            assert!(r.device_plays().await, "{names:?} was cut");
+            assert!(r.engine.player().borrow().play_requested);
+            play_for(1_000).await;
+            assert!(!r.engine.player().borrow().play_requested, "{names:?}");
+            assert!(!r.device_plays().await, "{names:?}");
+            assert_eq!(r.cursor(), isize::try_from(names.len()).unwrap() - 1);
+            assert_eq!(r.starts(), 1);
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_dj_break_after_a_repeated_song_starts_on_time() {
+    for names in [&["a", "b", "a", "c"][..], &["b", "a", "a", "c"]] {
+        // Scheduled long before, and while that song plays.
+        for scheduled_at in [5_000, 23_000] {
+            let (r, local) = EngineRig::mixed(names, 0, RepeatMode::Off).await;
+            let begin = tokio::time::Instant::now();
+            play_for(scheduled_at).await;
+            let before_uid = r.engine.queue().borrow().entries[3].uid;
+            r.engine.set_pending_break(Some(ap_model::PendingBreak {
+                before_uid,
+                break_id: "dj".into(),
+                path: "/dj.wav".into(),
+            }));
+            play_for(32_000 - scheduled_at).await;
+            let started = local.started.lock().unwrap().clone();
+            assert_eq!(started.len(), 1, "{names:?}, {scheduled_at}");
+            assert_eq!(started[0].0, ItemKey::Break("dj".into()));
+            // C would follow on the device, so the end can be cut by 400 ms.
+            let at = (started[0].1 - begin).as_millis();
+            assert!((29_600..=30_300).contains(&at), "{names:?}: {at}");
+            assert!(!r.device_plays().await);
+            play_for(4_000).await;
+            assert_eq!((r.cursor(), r.last_started()), (3, spotify_id("c")));
+            assert!(r.device_plays().await);
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn repeat_one_does_not_wait_for_a_copy_that_cannot_be_reached() {
+    // Another copy is in the list, but not next.
+    let (api, _, _, backend) = rig();
+    let user = ChangeOrigin::User;
+    let list = run(&[ID, NEXT, ID, THIRD]);
+    backend.load(1, list, 2, 58_000, true, user).await;
+    api.state(Some(state(ID, 59_000, true)));
+    tick(1_000).await;
+    repeats_sent(&api);
+    api.failed_reports.store(1, Ordering::Relaxed);
+    backend.set_repeat_one(Some(ItemKey::Song(3))).await;
+    assert_eq!(repeats_sent(&api), [] as [&str; 0]);
+    // Even a position that nothing explains can only be in this copy.
+    api.state(Some(state(ID, 30_000, true)));
+    tick(1_000).await;
+    assert_eq!(repeats_sent(&api), ["repeat:true"]);
 }

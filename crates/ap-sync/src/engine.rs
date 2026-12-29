@@ -58,8 +58,8 @@ pub struct SyncUiState {
     pub conflict_pending: bool,
     pub playlist_confirmation_required: bool,
     pub playlist_sync_paused: bool,
-    /// Which question is open. It has another number once it is about something else, and only the
-    /// answer to the present one counts.
+    /// Which question is open. Only the first answer to it counts: a question has another number once
+    /// it is about something else, and when it is asked again.
     pub question: u64,
     pub confirmed: bool,
     pub in_progress: bool,
@@ -141,8 +141,8 @@ impl SyncEngine {
     pub fn pull(&self) {
         let _ = self.commands.send(Command::Pull);
     }
-    /// Answers the question with the number [`SyncUiState::question`]. An answer to an earlier one
-    /// changes nothing.
+    /// Answers the question with the number [`SyncUiState::question`]. An answer to an earlier one,
+    /// or to one that was answered or dismissed, changes nothing.
     pub fn resolve_conflict(&self, question: u64, use_local: bool) {
         let _ = self.commands.send(Command::Resolve(question, use_local));
     }
@@ -429,11 +429,16 @@ impl Actor {
                     self.pull_now(&target, false).await?;
                 }
             }
-            Command::Resolve(question, _) | Command::Dismiss(question)
-                if question != self.state.borrow().question
-                    || (self.conflict.is_none() && self.question.is_none()) => {}
-            Command::Resolve(_, keep_local) => self.resolve(keep_local).await?,
-            Command::Dismiss(_) => self.dismiss().await?,
+            Command::Resolve(question, keep_local) => {
+                if self.take_question(question) {
+                    self.resolve(keep_local).await?;
+                }
+            }
+            Command::Dismiss(question) => {
+                if self.take_question(question) {
+                    self.dismiss().await?;
+                }
+            }
             Command::Local => {
                 if self.can_app() && self.selected().app_state {
                     self.app_due = Some(
@@ -492,7 +497,11 @@ impl Actor {
             self.ask_about_all(Conflict { target, playlists });
         } else {
             self.conflict = None;
-            self.state.send_modify(|s| s.conflict_pending = false);
+            self.state.send_modify(|s| {
+                if std::mem::take(&mut s.conflict_pending) {
+                    s.question += 1;
+                }
+            });
             let success = self.push_local(&target, &snapshot, true).await;
             self.status(if success {
                 "Connected. Pushed local data to server."
@@ -502,14 +511,26 @@ impl Actor {
         }
         Ok(())
     }
-    /// Answers to earlier questions do not count any more.
-    fn new_question(&self) {
-        self.state.send_modify(|s| s.question += 1);
+    /// Takes the open question off the screen for an answer to the one with the number `question`,
+    /// which counts only once. False when that one is not open.
+    fn take_question(&self, question: u64) -> bool {
+        self.state.send_if_modified(|s| {
+            let open =
+                s.question == question && (s.conflict_pending || s.playlist_confirmation_required);
+            if open {
+                s.question += 1;
+                s.conflict_pending = false;
+                s.playlist_confirmation_required = false;
+            }
+            open
+        })
     }
     fn ask_about_all(&mut self, conflict: Conflict) {
         self.conflict = Some(conflict);
-        self.new_question();
-        self.state.send_modify(|s| s.conflict_pending = true);
+        self.state.send_modify(|s| {
+            s.question += 1;
+            s.conflict_pending = true;
+        });
         self.status(CONFLICT);
     }
     /// What a question about the playlists of an account is about; `None` when both sides hold the
@@ -576,14 +597,12 @@ impl Actor {
         Ok(false)
     }
     async fn dismiss(&mut self) -> Result<()> {
-        if !self.state.borrow().conflict_pending && self.state.borrow().playlist_sync_paused {
-            self.store_answer(PlaylistAnswer::Dismissed).await?;
-            self.state
-                .send_modify(|s| s.playlist_confirmation_required = false);
-            self.status(PAUSED);
+        if self.conflict.is_some() {
+            self.cancel_connection();
             return Ok(());
         }
-        self.cancel_connection();
+        self.store_answer(PlaylistAnswer::Dismissed).await?;
+        self.status(PAUSED);
         Ok(())
     }
     fn cancel_connection(&mut self) {
@@ -591,7 +610,6 @@ impl Actor {
         self.startup_due = None;
         self.set_confirmed(None);
         self.conflict = None;
-        self.new_question();
         self.choice = None;
         self.close_socket();
         self.socket_due = None;
@@ -599,14 +617,24 @@ impl Actor {
         self.state.send_modify(|s| s.conflict_pending = false);
         self.status("Sync connect cancelled.");
     }
-    /// Stores the answer to the present question. It belongs to exactly these playlists.
+    /// Stores the answer to the present question. It belongs to exactly these playlists. Without it
+    /// the question is asked again.
     async fn store_answer(&self, answer: PlaylistAnswer) -> Result<()> {
         if let Some((target, about)) = self.question.clone() {
             let key = target.key();
-            self.deps
+            let stored = self
+                .deps
                 .db
                 .call(move |c| sync_state::set_playlist_answer(c, &key, &about, answer))
-                .await?;
+                .await;
+            if stored.is_err() {
+                self.state.send_modify(|s| {
+                    s.question += 1;
+                    s.conflict_pending = self.conflict.is_some();
+                    s.playlist_confirmation_required = self.conflict.is_none();
+                });
+            }
+            stored?;
         }
         Ok(())
     }
@@ -649,7 +677,6 @@ impl Actor {
         }
         self.close_question();
         self.conflict = None;
-        self.state.send_modify(|s| s.conflict_pending = false);
         self.choice = Some(Choice {
             target,
             keep_local,
@@ -1083,11 +1110,13 @@ impl Actor {
         let ask = decision.step == Step::Ask || (decision.step == Step::Paused && apply.explicit);
         if ask || decision.step == Step::Paused {
             let about = Some((target.clone(), decision.compared));
-            if self.question != about {
-                self.question = about;
-                self.new_question();
-            }
+            let new = self.question != about;
+            self.question = about;
             self.state.send_modify(|s| {
+                // A dismissed question that is asked again must not take an old answer.
+                if new || (ask && !s.playlist_confirmation_required) {
+                    s.question += 1;
+                }
                 s.playlist_confirmation_required = ask;
                 s.playlist_sync_paused = true;
             });
@@ -1881,28 +1910,31 @@ impl ReceivedQueue {
     }
 }
 /// Received addresses can lack what this device needs, and come from another network. For songs that
-/// are here already the usable local ones stay, unless the others are of a connected server.
+/// are here already the usable local ones stay, unless the others are of a connected server. Copies
+/// of a song are matched in order.
 fn keep_local_addresses(
     tracks: &mut [Track],
     local: &ap_model::QueueState,
     servers: &[(SourceType, String)],
 ) {
-    let (mut streams, mut images) = (HashMap::new(), HashMap::new());
+    let mut known: HashMap<_, Vec<_>> = HashMap::new();
     for entry in &*local.entries {
-        let key = SongKey::of(&entry.track);
-        if let Some(url) = &entry.track.url {
-            streams.insert(key.clone(), url.as_str());
-        }
-        if let Some(url) = &entry.track.image_url {
-            images.insert(key, url.as_str());
-        }
+        let copies = known.entry(SongKey::of(&entry.track)).or_default();
+        copies.push(&entry.track);
     }
+    let mut occurrences = HashMap::<_, usize>::new();
     for track in tracks {
         let key = SongKey::of(track);
+        let Some(copies) = known.get(&key) else {
+            continue;
+        };
+        let occurrence = occurrences.entry(key).or_default();
+        let known = copies.get(*occurrence).unwrap_or(&copies[0]);
+        *occurrence += 1;
         let server = servers.iter().find(|(source, _)| *source == track.source);
         let server = server.map(|(_, address)| address.as_str());
-        keep_usable(&mut track.url, streams.get(&key).copied(), server);
-        keep_usable(&mut track.image_url, images.get(&key).copied(), server);
+        keep_usable(&mut track.url, known.url.as_deref(), server);
+        keep_usable(&mut track.image_url, known.image_url.as_deref(), server);
     }
 }
 /// `index` when `queue` holds `current` there and at least once more, so that the song alone does

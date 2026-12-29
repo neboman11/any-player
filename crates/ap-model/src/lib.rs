@@ -20,7 +20,9 @@ pub mod volume_normalization;
 pub mod wire;
 
 pub use break_schedule::{BreakSchedule, ScheduleEvent};
-pub use credentials::{shareable_url, strip_server_credentials, strip_url_credentials};
+pub use credentials::{
+    shareable_server, shareable_url, strip_server_credentials, strip_url_credentials,
+};
 pub use enums::{PlaybackStateType, PlaylistType, RepeatMode, SourceType};
 pub use ids::{
     is_valid_spotify_track_id, name_uuid_from_bytes, normalize_playlist_id,

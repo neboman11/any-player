@@ -194,6 +194,10 @@ async fn stored_plays_are_checked_for_credentials_before_the_upload() {
             Some("https://art.invalid/a?w=1"),
         ),
         ("4", "https://art.invalid/a", Some("https://art.invalid/a")),
+        ("5", "https:\\\\me:S@art.invalid/a", None),
+        ("6", "https:me:S@art.invalid/a", None),
+        ("7", "rtsp://me:S@art.invalid/a", None),
+        ("8", "me:S@art.invalid/a", None),
     ];
     for (id, image, _) in rows {
         let row = Play {
@@ -213,7 +217,7 @@ async fn stored_plays_are_checked_for_credentials_before_the_upload() {
         "/v1/plays",
         post(move |Json(body): Json<Value>| {
             sent.send(body).unwrap();
-            async { Json(json!({"accepted": 4})) }
+            async { Json(json!({"accepted": 8})) }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

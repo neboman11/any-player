@@ -13,7 +13,10 @@ use ap_model::json::JsonElement;
 use ap_model::{
     ColumnPreferences, CustomPlaylist, PlaybackStatus, PlaylistTrack, PlaylistType, RepeatMode,
     SongKey, SongLink, SourceType, UnionPlaylistSource,
-    credentials::{keep_usable, share_in_place, strip_in_place, strip_server_credentials},
+    credentials::{
+        is_sent_form, keep_usable, share_in_place, shareable_server, strip_in_place,
+        strip_server_credentials,
+    },
     ids::name_uuid_from_bytes,
     song_links,
     text::cmp_utf16,
@@ -460,9 +463,9 @@ impl TransferService {
             } else {
                 None
             };
-            let server_url = c.server_url.map(|url| match mode {
-                ExportMode::Portable => strip_server_credentials(&url).into_owned(),
-                ExportMode::Private => url,
+            let server_url = c.server_url.and_then(|url| match mode {
+                ExportMode::Portable => shareable_server(&url).map(Cow::into_owned),
+                ExportMode::Private => Some(url),
             });
             data.connections.insert(
                 source,
@@ -900,7 +903,8 @@ fn share_addresses(data: &mut AnyPlayerStateData) {
     }
 }
 
-/// Keeps the usable addresses that the same songs have in the same playlists here.
+/// Keeps the usable addresses that the same songs have in the same playlists here, and pictures of
+/// playlists that come back as this device sends them.
 fn keep_local_addresses(
     data: &mut AnyPlayerStateData,
     existing: &AnyPlayerStateData,
@@ -910,6 +914,16 @@ fn keep_local_addresses(
     let mut known: HashMap<_, Vec<_>> = HashMap::new();
     for track in &existing.playlist_tracks {
         known.entry(key(track)).or_default().push(track);
+    }
+    for playlist in &mut data.custom_playlists {
+        let known = existing.custom_playlists.iter();
+        let known = known.filter(|p| p.id == playlist.id).find_map(|p| {
+            let url = p.image_url.as_ref()?;
+            is_sent_form(playlist.image_url.as_deref(), url).then_some(url)
+        });
+        if let Some(known) = known {
+            playlist.image_url = Some(known.clone());
+        }
     }
     let mut occurrences = HashMap::<_, usize>::new();
     for track in &mut data.playlist_tracks {
@@ -1154,8 +1168,9 @@ pub fn export_provider_config_json_conn(
             .get(&source)
             .and_then(|c| c.server_url.as_ref())
             .filter(|s| !s.trim().is_empty())
+            .and_then(|s| shareable_server(s))
             .map(|s| ConfigServer {
-                base_url: Some(strip_server_credentials(s).into_owned()),
+                base_url: Some(s.into_owned()),
             })
     };
     exact_json(&ConfigProviderConfigs {

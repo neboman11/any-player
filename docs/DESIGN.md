@@ -498,21 +498,27 @@ This is a port of Android `SpotifyBackend`, `SpotifyPlayerApi` and `SpotifyDevic
     - A request that fails in the last 5 s, or a pause that fails at the end, is repeated after 250 ms, from the fourth
       time on after twice as long as before, up to 30 s, until it succeeds or a new command replaces it. The run ends
       once. An earlier poll that fails stops playback with an error.
+    - After a failed pause the hand-over stays pending, however much of the song seems to be left. Failed polls are then
+      repeated in the same way, and an edit does not send the old song again. It is dropped when the device plays a song
+      of the run that is not about to end.
   - A new run, seek, pause or resume makes a running question void.
-  - Only when a song follows on the device that must not play (after an edit, or in an adopted list), the device is
-    asked 300 ms (`END_LEAD_MS`) before the end. If it reports at most 400 ms left, it is paused and the run has ended.
-    That costs up to the last 400 ms of the song.
+  - Only when a song follows in the list that this app sent that must not play, the device is asked 300 ms
+    (`END_LEAD_MS`) before the end. If it reports at most 400 ms left, it is paused and the run has ended. That costs up
+    to the last 400 ms of the song. It does not happen when nothing follows, when the same song comes next in the queue,
+    or in an adopted list, where nobody knows what follows; there the next song can be audible until the device was asked.
   - Near the end of a song (the last 12 s, or its second half if that is shorter) the device can have gone on without a
     report. A seek, Repeat ONE and a switch to another copy ask it first. If it is at another song, that one is reported
     and the command is dropped. Without an answer a seek is dropped, and the others wait for the next report. Between
     the answer and the command the device can still go on.
   - Changes inside the loaded prefix trigger a run reload debounced by 300 ms, except while a block plays or is next:
-    then the run ends before the change. Volume writes are debounced by 300 ms.
+    then the run ends where the lists begin to differ, but not within a block. Volume writes are debounced by 300 ms.
   - A song of the list picked on the device behind that boundary is followed. The device got there by itself when no
     more time was skipped than crossfades explain: for each song change half the song and at most 12 s, plus 1 s in
     total. Then the queue decides. With crossfade the song that must not play can be audible until the next report.
   - An edit waits for a paired block only when the device has really entered it.
-  - Equal songs after each other are told apart by counting the starts. When sync only moves to another copy of the
+  - Equal songs after each other are told apart by counting the starts. Only a Repeat ONE that the device has accepted
+    makes a new start a repeat. When a report fits neither a new start nor the song playing on, nobody knows which copy
+    plays, and Repeat ONE is not sent before the next song. When sync only moves to another copy of the
     song that plays, the device is not touched.
 - **Position:** re-anchor from polls only on drift > 750 ms, a play-state change, or a track change.
 - **Device resolution** (single-flight; a resolved id is cached for its TTL):
@@ -596,7 +602,8 @@ HttpSource (range reads + read-ahead + disk cache) → symphonia FormatReader/De
 - A replaced output is switched off for good before the next one starts. If its callback is still running after 100 ms,
   the next one stays silent until that has returned or the stream is closed. Pause, seek and stop work meanwhile.
 - On Windows, opening a device and reading its format is one step.
-- Seek and Repeat ONE name the song they were meant for, and are dropped when it has ended.
+- Seek and Repeat ONE name the song they were meant for, and are dropped when it has ended. The position slider names
+  what it showed, with its length, when the user took hold of it.
 - An "Output device" picker lives in Settings → General.
 
 ### 8.4 Per-track loudness gain (desktop-only extra)
@@ -691,8 +698,8 @@ The behavior follows Android §5.5 point by point:
       pairs are copied back first. Until then nothing is uploaded, and the status says that the choice waits.
   - Provider configuration is pushed on Connect and whenever a provider's URL changes.
 - **Questions:** every question has a number (`SyncUiState::question`), and another one as soon as it is about other
-  data. The window sends the number of the question it shows with the answer. The sync engine ignores an answer with
-  another number. A question on the screen stays until it is answered; if another one has replaced it, that one is then
+  data or is asked again. The window sends the number of the question it shows with the answer. The sync engine ignores
+  an answer with another number, and the first answer or Cancel uses the number up. A question on the screen stays until it is answered; if another one has replaced it, that one is then
   shown with a note, and its buttons work after one second, so that a double click does not answer it.
 - **Realtime events:**
   - `app_state` events fetch `/v1/state/app-state`, falling back to the snapshot.
@@ -710,7 +717,8 @@ The behavior follows Android §5.5 point by point:
 - `queue` is insertion order and is omitted when empty. `current_track` is omitted when there is none.
 - Tracks use the Android JSON shape (§5), without credentials in `url` and `imageUrl` (§9.6). The usable
   addresses of the same songs in the local queue stay, unless the received one leads to the connected server of that
-  source. Other details of the same songs restart nothing.
+  source and is not just the address that this device sends for its own (§9.6). Copies of a song are matched in order.
+  Other details of the same songs restart nothing.
 - `queue_links` goes with `queue`, also when empty: `[{index, first_source, first_track_id, second_source,
   second_track_id}]`, where `index` is the first song's place in `queue`. Items that do not match the queue are ignored,
   also when an id is not a string or `index` is not a whole number in plain digits.
@@ -770,8 +778,9 @@ seek when |Δ| > 2500 ms → play/pause.
     after Pull in Settings.
   - "Use server" for playlists imports playlists only.
   - An import keeps the stream and artwork addresses that the same songs have in the same playlist here, unless the
-    received one leads to the connected server. This also holds for imported files. The picture of the playlist itself
-    is taken as received.
+    received one leads to the connected server and is not just the address that this device sends for its own. This also
+    holds for imported files. The picture of the playlist itself is taken as received, unless it is what this device
+    sends for its own.
   - While a question is open, playlist sync pauses with the status "Playlist sync paused: confirm in Settings". Other
     data goes on.
 
@@ -789,6 +798,10 @@ ones (sizes, formats and what Jellyfin and Plex need to find a stream or picture
 the receiver cannot add itself, such as `token` or a signature, the address is left out. The receiver can add those of
 Jellyfin and Plex for songs of these sources and for pictures of playlists. Stored plays are checked again when they are
 uploaded. Server addresses lose their whole query and fragment.
+
+User names and passwords are found with the parser that also reads the address for a request, so `http:\\me:pw@host`
+and other schemes than HTTP are covered. An address that it cannot read, or that has an `@` where the parser sees no user
+name (`me:pw@host`), is left out.
 
 Artwork and streams are requested with the credentials of the connected provider. Data that is already on the server
 is replaced by the next normal upload, not by one of its own.
