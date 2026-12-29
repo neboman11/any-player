@@ -346,6 +346,29 @@ fn moving_back_inside_the_anchor_block_changes_nothing() {
 }
 
 #[test]
+fn going_back_over_a_dj_filler_into_a_block_restarts_the_count_there() {
+    let ids = ["x", "a", "b", "c", "filler", "y", "z", "w", "v"];
+    let q = map_tracks(&paired_queue(&ids, &[1, 2]), |i, e| Track {
+        is_dj_filler: i == 4,
+        ..e.track.clone()
+    });
+    let s = paired_schedule(&q, 2, 5);
+    assert_eq!(s.target_uid, Some(q.entry_at(8).uid));
+    // The filler is a step of its own on the way back, so going back to it changes nothing.
+    let filler = moved(&s, &q, 4);
+    assert_eq!((filler.anchor_order_pos, filler.songs_until_break), (5, 2));
+    // From inside the block, y and z are the two blocks before the break.
+    let back = moved(&filler, &q, 3);
+    assert_eq!((back.anchor_order_pos, back.songs_until_break), (3, 2));
+    assert_eq!(back.target_uid, Some(q.entry_at(7).uid));
+    assert_eq!(back.songs_away(&at(&q, 3)), Some(2));
+    // The rest of the way counts y once and the filler never.
+    let again = moved(&moved(&back, &q, 4), &q, 5);
+    assert_eq!(again.songs_until_break, 1);
+    assert_eq!(again.target_uid, Some(q.entry_at(7).uid));
+}
+
+#[test]
 fn dj_filler_adjacent_to_block_never_counts_or_becomes_target() {
     let q = paired_queue(&["x", "a", "b", "c", "filler", "y", "z"], &[1, 2]);
     let q = map_tracks(&q, |i, e| Track {

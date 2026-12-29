@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ap_model::queue::PREVIOUS_RESTART_THRESHOLD_MS;
 use ap_model::{Previous, QueueEntry, QueueOps, QueueState, RepeatMode, Track};
 use common::{dead, ids, jf, play_order_ids, rng};
+use rand::Rng;
 
 fn tracks() -> Vec<Track> {
     ["a", "b", "c", "d", "e"].into_iter().map(jf).collect()
@@ -426,4 +427,46 @@ fn previous_restarts_past_threshold_and_skips_unplayable() {
     );
     let first = QueueOps::jump_to_uid(&s, s.entries[0].uid);
     assert_eq!(QueueOps::previous(&first, 0), Previous::SeekToStart);
+}
+
+/// `(seed, play order, cursor, next draw)` for a random start and for turning shuffle on at the
+/// third of eight songs, as recorded on `bc5ec48`, the last commit without song pairs.
+type Draws = (u64, [usize; 8], isize, u32);
+const RANDOM_START: [Draws; 6] = [
+    (1, [6, 3, 7, 1, 5, 2, 0, 4], 0, 3_423_430_986),
+    (2, [0, 2, 3, 5, 4, 1, 7, 6], 0, 3_967_593_022),
+    (3, [5, 3, 1, 2, 4, 7, 0, 6], 0, 4_211_637_060),
+    (4, [5, 4, 2, 6, 3, 7, 0, 1], 0, 359_126_271),
+    (5, [1, 2, 4, 5, 3, 7, 6, 0], 0, 772_588_023),
+    (6, [0, 7, 1, 5, 6, 4, 2, 3], 0, 3_139_164_573),
+];
+const SHUFFLE_ON: [Draws; 6] = [
+    (1, [0, 1, 2, 3, 6, 5, 4, 7], 2, 4_184_349_284),
+    (2, [0, 1, 2, 3, 6, 4, 5, 7], 2, 3_967_593_022),
+    (3, [0, 1, 2, 5, 7, 4, 6, 3], 2, 408_920_382),
+    (4, [0, 1, 2, 7, 4, 3, 5, 6], 2, 2_289_231_270),
+    (5, [0, 1, 2, 4, 5, 7, 3, 6], 2, 1_469_422_089),
+    (6, [0, 1, 2, 4, 5, 3, 7, 6], 2, 1_437_534_388),
+];
+
+#[test]
+fn unpaired_shuffles_draw_as_before_song_pairs() {
+    let songs = || ["a", "b", "c", "d", "e", "f", "g", "h"].map(jf).to_vec();
+    for (seed, order, cursor, after) in RANDOM_START {
+        let shuffled = QueueState {
+            shuffle: true,
+            ..QueueState::default()
+        };
+        let mut random = rng(seed);
+        let s = QueueOps::replace(&shuffled, songs(), 0, &mut random, true);
+        assert_eq!((&*s.order, s.cursor), (&order[..], cursor), "seed {seed}");
+        assert_eq!(random.random::<u32>(), after, "seed {seed}");
+    }
+    for (seed, order, cursor, after) in SHUFFLE_ON {
+        let mut random = rng(seed);
+        let s = QueueOps::replace(&QueueState::default(), songs(), 2, &mut random, false);
+        let s = QueueOps::set_shuffle(&s, true, &mut random);
+        assert_eq!((&*s.order, s.cursor), (&order[..], cursor), "seed {seed}");
+        assert_eq!(random.random::<u32>(), after, "seed {seed}");
+    }
 }

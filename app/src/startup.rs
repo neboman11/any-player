@@ -3,6 +3,7 @@ use crate::{
     services::ProductionServices,
     vm::{Result, ServiceError},
 };
+use ap_playback::AudioSink;
 use ap_store::{paths::Paths, secrets::Secrets};
 use std::sync::Arc;
 #[derive(Clone, Debug, Default)]
@@ -10,11 +11,13 @@ pub struct StartupStatus {
     pub warnings: Vec<String>,
     pub sync_migration_banner: bool,
 }
+/// `output` plays the local songs; tests pass one without a device.
 pub async fn boot(
     paths: &Paths,
     secrets: Arc<Secrets>,
+    output: Arc<dyn AudioSink>,
 ) -> Result<(Arc<ProductionServices>, StartupStatus)> {
-    let services = ProductionServices::build(paths, secrets).await?;
+    let services = ProductionServices::build(paths, secrets, output).await?;
     let engine = services.engine.clone();
     let providers = services.providers.clone();
     let (restored, warnings) = tokio::join!(
@@ -106,6 +109,7 @@ pub fn tracing(paths: &Paths) -> Result<tracing_appender::non_blocking::WorkerGu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::tests::no_audio;
     use ap_playback::ports::ConnectionGate;
     #[tokio::test]
     async fn real_graph_boots_migrates_restores_paused_and_gates_unconfigured_providers() {
@@ -114,7 +118,7 @@ mod tests {
         let secrets = Arc::new(Secrets::new(Arc::new(
             ap_store::secrets::MemoryBackend::new(),
         )));
-        let (services, status) = boot(&paths, secrets).await.unwrap();
+        let (services, status) = boot(&paths, secrets, no_audio()).await.unwrap();
         assert_eq!(status.warnings, [] as [std::string::String; 0]);
         assert!(
             !status.sync_migration_banner,
@@ -152,7 +156,7 @@ mod tests {
         services.engine.flush().await;
         assert_eq!(services.settings_store.get().player.volume, 37);
         drop(services);
-        let (_, status) = boot(&paths, memory_secrets()).await.unwrap();
+        let (_, status) = boot(&paths, memory_secrets(), no_audio()).await.unwrap();
         assert!(
             !status.sync_migration_banner,
             "a current-schema restart is not a legacy upgrade"
@@ -180,15 +184,15 @@ mod tests {
             )
             .unwrap();
         }
-        let (services, status) = boot(&paths, memory_secrets()).await.unwrap();
+        let (services, status) = boot(&paths, memory_secrets(), no_audio()).await.unwrap();
         assert!(status.sync_migration_banner);
         drop(services);
         // Still pending on the next start: only dismissal (or a sync target) clears it.
-        let (services, status) = boot(&paths, memory_secrets()).await.unwrap();
+        let (services, status) = boot(&paths, memory_secrets(), no_audio()).await.unwrap();
         assert!(status.sync_migration_banner);
         dismiss_sync_banner(&services.db).await.unwrap();
         drop(services);
-        let (_, status) = boot(&paths, memory_secrets()).await.unwrap();
+        let (_, status) = boot(&paths, memory_secrets(), no_audio()).await.unwrap();
         assert!(!status.sync_migration_banner);
     }
     #[tokio::test]
@@ -197,7 +201,7 @@ mod tests {
         let paths = Paths::rooted(temp.path());
         paths.ensure_dirs().unwrap();
         std::fs::write(paths.legacy_playback_state(), r#"{"volume": 40}"#).unwrap();
-        let (services, status) = boot(&paths, memory_secrets()).await.unwrap();
+        let (services, status) = boot(&paths, memory_secrets(), no_audio()).await.unwrap();
         assert!(status.sync_migration_banner);
         services
             .db
@@ -211,7 +215,7 @@ mod tests {
             .await
             .unwrap();
         drop(services);
-        let (_, status) = boot(&paths, memory_secrets()).await.unwrap();
+        let (_, status) = boot(&paths, memory_secrets(), no_audio()).await.unwrap();
         assert!(!status.sync_migration_banner);
     }
 }

@@ -28,7 +28,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard, PoisonError, TryLockError,
     atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -73,6 +73,25 @@ pub trait AudioSink: Send + Sync + 'static {
     fn default_device_name(&self) -> Option<String> {
         None
     }
+    /// [`LocalBackend`] holds this while it lists, checks, opens or closes devices, so that no two
+    /// of these overlap: native audio plugins are not safe to use from several threads at once.
+    /// Sinks share one for the whole process unless they use no real device.
+    fn device_access(&self) -> &Mutex<()> {
+        static ACCESS: Mutex<()> = Mutex::new(());
+        &ACCESS
+    }
+}
+/// `None` while another thread uses the devices, for example to list them, which can take long.
+fn try_device_access(sink: &dyn AudioSink) -> Option<MutexGuard<'_, ()>> {
+    match sink.device_access().try_lock() {
+        Ok(access) => Some(access),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+fn device_access(sink: &dyn AudioSink) -> MutexGuard<'_, ()> {
+    let access = sink.device_access().lock();
+    access.unwrap_or_else(PoisonError::into_inner)
 }
 /// CPAL output, default device when selection is None; device loss requests a rebuild.
 #[cfg(not(windows))]
@@ -198,6 +217,7 @@ struct CaptureState {
 pub struct CaptureSink {
     format: OutputFormat,
     state: Arc<Mutex<CaptureState>>,
+    access: Arc<Mutex<()>>,
 }
 impl CaptureSink {
     pub fn new(sample_rate: u32, channels: u16) -> Self {
@@ -211,6 +231,7 @@ impl CaptureSink {
                 samples: vec![],
                 generation: 0,
             })),
+            access: Arc::default(),
         }
     }
     pub fn pump(&self, frames: usize) -> Vec<f32> {
@@ -247,6 +268,9 @@ impl Drop for CaptureStream {
     }
 }
 impl AudioSink for CaptureSink {
+    fn device_access(&self) -> &Mutex<()> {
+        &self.access
+    }
     fn devices(&self) -> Result<Vec<String>, LocalError> {
         Ok(vec!["Capture".into()])
     }
@@ -270,6 +294,8 @@ impl AudioSink for CaptureSink {
 }
 struct Shared {
     playing: AtomicBool,
+    /// An audio callback is running. See [`Worker::halt`].
+    in_callback: AtomicBool,
     rendering: AtomicBool,
     normalization: AtomicBool,
     volume: AtomicI32,
@@ -286,6 +312,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             playing: AtomicBool::new(false),
+            in_callback: AtomicBool::new(false),
             rendering: AtomicBool::new(false),
             normalization: AtomicBool::new(false),
             volume: AtomicI32::new(100),
@@ -312,8 +339,21 @@ enum Message {
         /// Number of the opened item that ends here.
         item: u64,
         event: BackendEvent,
+        /// The run was cut before the item, so it ends normally whatever `event` says.
+        cut: bool,
     },
     Position(BackendEvent),
+}
+/// An event on its way from the audio callback to the async forwarder. The callback must not free
+/// memory, so it passes an event that no longer applies on with `cut` set instead of replacing it.
+struct Rendered {
+    event: BackendEvent,
+    cut: bool,
+}
+impl From<BackendEvent> for Rendered {
+    fn from(event: BackendEvent) -> Self {
+        Self { event, cut: false }
+    }
 }
 enum Command {
     Load(u64, BackendRun, usize, i64, bool),
@@ -378,6 +418,9 @@ impl LocalBackend {
                     next_default_check: std::time::Instant::now(),
                     default_name: None,
                     audible: None,
+                    loaded: VecDeque::new(),
+                    waiting: None,
+                    retired: vec![],
                 };
                 worker.run(&rx);
             })?;
@@ -394,7 +437,10 @@ impl LocalBackend {
             let _ = wait.await;
         }
     }
+    /// Lists the output devices. This can take long and waits for other uses of the devices, so it
+    /// must run on a blocking thread. Playback commands do not wait for it.
     pub fn output_devices(&self) -> Result<Vec<String>, LocalError> {
+        let _access = device_access(&*self.sink);
         self.sink.devices()
     }
     pub async fn select_output_device(&self, name: Option<String>) {
@@ -467,19 +513,21 @@ impl Backend for LocalBackend {
 fn render(
     mut consumer: Consumer<Message>,
     shared: Arc<Shared>,
-    events: mpsc::Sender<BackendEvent>,
+    events: mpsc::Sender<Rendered>,
     format: OutputFormat,
     load_id: u64,
 ) -> Render {
+    let callback = shared.clone();
     let mut gain = 1.0_f32;
     let mut applied = 0.0_f32;
     let mut target = 0.0_f32;
     let mut ramp = 0_u32;
     let mut channel = 0_u16;
+    // Holds what could not be sent. Dropping it here would free memory in the callback.
     let mut pending = None;
-    Box::new(move |output| {
+    let mut render = move |output: &mut [f32]| {
         output.fill(0.0);
-        if !shared.playing.load(Ordering::Acquire) {
+        if !shared.playing.load(Ordering::SeqCst) {
             return;
         }
         let mut rendering = shared.rendering.load(Ordering::Acquire);
@@ -491,26 +539,28 @@ fn render(
                     shared.started.store(*item, Ordering::SeqCst);
                 }
                 let message = match message {
-                    Some(Message::Boundary { item, .. } | Message::End { item, .. })
-                        if item >= shared.cut.load(Ordering::SeqCst) =>
-                    {
-                        Some(Message::End {
-                            item,
-                            event: BackendEvent::RunEnded { load_id },
-                        })
-                    }
+                    Some(
+                        Message::Boundary { item, event, .. } | Message::End { item, event, .. },
+                    ) if item >= shared.cut.load(Ordering::SeqCst) => Some(Message::End {
+                        item,
+                        event,
+                        cut: true,
+                    }),
                     message => message,
                 };
                 match message {
                     Some(Message::Sample(value)) => {
                         if !rendering
                             && events
-                                .try_send(BackendEvent::PlayingChanged {
-                                    load_id,
-                                    is_playing: true,
-                                    buffering: false,
-                                    by_player: false,
-                                })
+                                .try_send(
+                                    BackendEvent::PlayingChanged {
+                                        load_id,
+                                        is_playing: true,
+                                        buffering: false,
+                                        by_player: false,
+                                    }
+                                    .into(),
+                                )
                                 .is_ok()
                         {
                             rendering = true;
@@ -551,58 +601,49 @@ fn render(
                     }) => {
                         shared.position.store(position, Ordering::Release);
                         shared.duration.store(duration, Ordering::Release);
-                        match events.try_send(event) {
-                            Ok(()) => {
-                                gain = next_gain;
-                                channel = 0;
-                            }
-                            Err(mpsc::error::TrySendError::Full(event)) => {
-                                pending = Some(Message::Boundary {
-                                    item,
-                                    event,
-                                    position,
-                                    duration,
-                                    gain: next_gain,
-                                });
-                                return;
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        if let Err(e) = events.try_send(event.into()) {
+                            pending = Some(Message::Boundary {
+                                item,
+                                event: e.into_inner().event,
+                                position,
+                                duration,
+                                gain: next_gain,
+                            });
+                            return;
                         }
+                        gain = next_gain;
+                        channel = 0;
                     }
                     Some(Message::Position(event)) => {
                         if let BackendEvent::PositionDiscontinuity { duration_ms, .. } = &event {
                             shared.duration.store(*duration_ms, Ordering::Release);
                         }
-                        match events.try_send(event) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(event)) => {
-                                pending = Some(Message::Position(event));
-                                return;
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        if let Err(e) = events.try_send(event.into()) {
+                            pending = Some(Message::Position(e.into_inner().event));
+                            return;
                         }
                     }
-                    Some(Message::End { item, event }) => {
-                        match events.try_send(event) {
-                            Ok(()) => {
-                                shared.playing.store(false, Ordering::Release);
-                            }
-                            Err(mpsc::error::TrySendError::Full(event)) => {
-                                pending = Some(Message::End { item, event });
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    Some(Message::End { item, event, cut }) => {
+                        if let Err(e) = events.try_send(Rendered { event, cut }) {
+                            let Rendered { event, cut } = e.into_inner();
+                            pending = Some(Message::End { item, event, cut });
+                        } else {
+                            shared.playing.store(false, Ordering::Release);
                         }
                         return;
                     }
                     None => {
                         if rendering
                             && events
-                                .try_send(BackendEvent::PlayingChanged {
-                                    load_id,
-                                    is_playing: false,
-                                    buffering: true,
-                                    by_player: false,
-                                })
+                                .try_send(
+                                    BackendEvent::PlayingChanged {
+                                        load_id,
+                                        is_playing: false,
+                                        buffering: true,
+                                        by_player: false,
+                                    }
+                                    .into(),
+                                )
                                 .is_ok()
                         {
                             shared.rendering.store(false, Ordering::Release);
@@ -612,6 +653,11 @@ fn render(
                 }
             }
         }
+    };
+    Box::new(move |output| {
+        callback.in_callback.store(true, Ordering::SeqCst);
+        render(output);
+        callback.in_callback.store(false, Ordering::SeqCst);
     })
 }
 struct Decoded {
@@ -847,6 +893,13 @@ impl Decoded {
         }
     }
 }
+/// An output that is still to be opened, at `Worker::index`.
+struct Waiting {
+    position: i64,
+    play: bool,
+    /// Report the position once open: the engine knows it for a new run, not for a rebuilt output.
+    report: bool,
+}
 struct Worker {
     resolver: Arc<dyn StreamResolver>,
     persistence: Arc<dyn PlaybackPersistence>,
@@ -858,7 +911,7 @@ struct Worker {
     load: u64,
     run: Vec<RunItem>,
     index: usize,
-    /// How many items were opened so far, which numbers them for [`Shared::cut`].
+    /// How many items were opened so far, which numbers them for [`Shared::cut`] and `loaded`.
     opened: u64,
     decoder: Option<Decoded>,
     producer: Option<Producer<Message>>,
@@ -871,38 +924,72 @@ struct Worker {
     prefetch: Option<ItemKey>,
     next_default_check: std::time::Instant,
     default_name: Option<String>,
+    /// The item whose start was reported last, which is all that the engine can know. `None` once
+    /// nothing may be reported any more.
     audible: Option<Arc<Mutex<Option<ItemKey>>>>,
+    /// The items opened for the present output that can still be heard, with their numbers.
+    loaded: VecDeque<(u64, ItemKey)>,
+    /// Set until the devices are free for a new output. Commands apply to it meanwhile.
+    waiting: Option<Waiting>,
+    /// Silent outputs to close as soon as the devices are free.
+    retired: Vec<Box<dyn SinkStream>>,
 }
 impl Worker {
     fn emit(&self, event: BackendEvent) {
         let _ = self.events.send(event);
     }
-    fn stop_output(&mut self) {
-        if let Some(audible) = self.audible.take() {
-            *audible.lock().expect("audible item poisoned") = None;
+    /// Silences the output, stops its events and closes it. Afterwards no callback is running, so
+    /// what the last one published stays as it is. Returns the item reported last and whether the
+    /// output was playing.
+    fn halt(&mut self) -> (Option<ItemKey>, bool) {
+        let playing = self.shared.playing.swap(false, Ordering::SeqCst);
+        let playing = self.waiting.as_ref().map_or(playing, |w| w.play);
+        // A callback that starts now sees that nothing plays. One that runs already takes far less
+        // than this; the limit is for a callback that died with its device.
+        let limit = std::time::Instant::now() + Duration::from_millis(100);
+        while self.shared.in_callback.load(Ordering::SeqCst) && std::time::Instant::now() < limit {
+            std::thread::yield_now();
         }
-        self.stream = None;
+        let audible = self.audible.take();
+        let known = audible.and_then(|a| a.lock().expect("audible item poisoned").take());
+        self.retired.extend(self.stream.take());
+        self.close_retired();
+        (known, playing)
+    }
+    fn close_retired(&mut self) {
+        if !self.retired.is_empty()
+            && let Some(_access) = try_device_access(&*self.sink)
+        {
+            self.retired.clear();
+        }
     }
     fn stop(&mut self) {
-        self.shared.playing.store(false, Ordering::Release);
-        self.stop_output();
+        self.halt();
+        self.waiting = None;
         self.producer = None;
         self.decoder = None;
         self.messages.clear();
     }
-    fn audible_index(&self) -> Option<usize> {
-        let key = self
-            .audible
-            .as_ref()?
-            .lock()
-            .expect("audible item poisoned")
-            .clone()?;
-        self.loaded_index(&key)
+    /// The position in the run of the item that is really playing, and its playback position. The
+    /// engine can still name the item before it. Call this after [`halt`](Self::halt).
+    fn heard(&self) -> (usize, i64) {
+        if let Some(waiting) = &self.waiting {
+            return (self.index, waiting.position);
+        }
+        // Items after a cut are never heard, although the output has met them.
+        let number = self.shared.started.load(Ordering::SeqCst).min(self.opened);
+        let item = self.loaded.iter().find(|(n, _)| *n == number);
+        let index = item
+            .or_else(|| self.loaded.front())
+            .and_then(|(_, key)| self.loaded_index(key))
+            .unwrap_or_else(|| self.last_opened());
+        (index, self.position())
     }
     fn start_stream(&mut self) -> Result<(), LocalError> {
         self.shared.rendering.store(false, Ordering::Release);
         self.shared.cut.store(u64::MAX, Ordering::SeqCst);
         self.shared.started.store(self.opened, Ordering::SeqCst);
+        self.loaded.clear();
         self.format = self.sink.format(self.device.as_deref())?;
         self.shared
             .sample_rate
@@ -910,13 +997,19 @@ impl Worker {
         let (producer, consumer) = RingBuffer::new(
             self.format.sample_rate as usize * usize::from(self.format.channels) / 2,
         );
-        let (tx, mut rx) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel::<Rendered>(64);
+        let load_id = self.load;
         let audible = Arc::new(Mutex::new(self.run.get(self.index).map(RunItem::key)));
         self.audible = Some(audible.clone());
         let events = self.events.clone();
         // A decoder blocked on I/O must not delay notification that its audio buffer ran dry.
         self.runtime.spawn(async move {
-            while let Some(event) = rx.recv().await {
+            while let Some(Rendered { event, cut }) = rx.recv().await {
+                let event = if cut {
+                    BackendEvent::RunEnded { load_id }
+                } else {
+                    event
+                };
                 let mut key = audible.lock().expect("audible item poisoned");
                 if key.is_none() {
                     break;
@@ -986,6 +1079,16 @@ impl Worker {
                 key: item.key(),
             }
         };
+        if self.loaded.is_empty() {
+            // Until the output reaches the first item, this is where it stands.
+            let position = decoded.start_position;
+            self.shared.position.store(position, Ordering::Release);
+            let duration = decoded.duration;
+            self.shared.duration.store(duration, Ordering::Release);
+        }
+        let started = self.shared.started.load(Ordering::SeqCst);
+        self.loaded.retain(|(number, _)| *number >= started);
+        self.loaded.push_back((self.opened, item.key()));
         self.messages.push_back(Message::Boundary {
             item: self.opened,
             event,
@@ -1017,10 +1120,34 @@ impl Worker {
             )?))
         }
     }
+    /// Rebuilds the output at the item at `index`.
     fn restart(&mut self, position: i64) -> Result<(), LocalError> {
-        let playing = self.shared.playing.swap(false, Ordering::AcqRel);
-        self.stop_output();
-        if playing {
+        let (_, playing) = self.halt();
+        self.reopen(position, playing)
+    }
+    /// Rebuilds the output at the song that is really playing and, unless the user `seek`s, at its
+    /// position. The engine may not know this song yet. A seek was meant for the song before it
+    /// then, which is over, so the new song just plays on.
+    fn rebuild(&mut self, seek: Option<i64>) -> Result<(), LocalError> {
+        let (known, playing) = self.halt();
+        let (index, heard) = self.heard();
+        self.index = index;
+        let unreported = self
+            .run
+            .get(index)
+            .map(RunItem::key)
+            .filter(|key| known.is_some_and(|known| known != *key));
+        let seek = seek.filter(|_| unreported.is_none());
+        if let Some(key) = unreported {
+            self.emit(BackendEvent::ItemStarted {
+                load_id: self.load,
+                key,
+            });
+        }
+        self.reopen(seek.unwrap_or(heard), playing)
+    }
+    fn reopen(&mut self, position: i64, play: bool) -> Result<(), LocalError> {
+        if play {
             self.emit(BackendEvent::PlayingChanged {
                 load_id: self.load,
                 is_playing: false,
@@ -1028,15 +1155,46 @@ impl Worker {
                 by_player: false,
             });
         }
+        self.start(Waiting {
+            position,
+            play,
+            report: true,
+        })
+    }
+    /// Opens a new output now or, if another thread uses the devices, once they are free.
+    fn start(&mut self, waiting: Waiting) -> Result<(), LocalError> {
+        self.producer = None;
+        self.decoder = None;
         self.messages.clear();
+        let rate = self.shared.sample_rate.load(Ordering::Acquire);
+        let position = u64::try_from(waiting.position).unwrap_or(0) * rate / 1000;
+        self.shared.position.store(position, Ordering::Release);
+        self.waiting = Some(waiting);
+        self.open_waiting()
+    }
+    fn open_waiting(&mut self) -> Result<(), LocalError> {
+        let sink = self.sink.clone();
+        if self.waiting.is_none() {
+            return Ok(());
+        }
+        let Some(access) = try_device_access(&*sink) else {
+            return Ok(());
+        };
+        let Some(waiting) = self.waiting.take() else {
+            return Ok(());
+        };
+        self.retired.clear();
         self.start_stream()?;
-        self.open(position, false)?;
-        self.shared.playing.store(playing, Ordering::Release);
-        self.emit(BackendEvent::PositionDiscontinuity {
-            load_id: self.load,
-            position_ms: position,
-            duration_ms: self.decoder.as_ref().map_or(0, |d| d.duration),
-        });
+        drop(access);
+        self.open(waiting.position, false)?;
+        self.shared.playing.store(waiting.play, Ordering::Release);
+        if waiting.report {
+            self.emit(BackendEvent::PositionDiscontinuity {
+                load_id: self.load,
+                position_ms: waiting.position,
+                duration_ms: self.decoder.as_ref().map_or(0, |d| d.duration),
+            });
+        }
         Ok(())
     }
     /// Replaces the run while a block of two or more songs plays, without restarting the output.
@@ -1045,9 +1203,11 @@ impl Worker {
     /// follows.
     fn update_inside_block(&mut self, mut old: usize, mut items: Vec<RunItem>, mut new: usize) {
         loop {
-            let same = self.run[old..]
+            // The song at `old` and `new` is the same one, whatever else is known about it now. So
+            // the first change is after it, and each round starts at a later song than the last.
+            let same = 1 + self.run[old + 1..]
                 .iter()
-                .zip(&items[new..])
+                .zip(&items[new + 1..])
                 .take_while(|(a, b)| a == b)
                 .count();
             let change = old + same;
@@ -1071,6 +1231,7 @@ impl Worker {
                 self.messages.push_back(Message::End {
                     item: self.opened,
                     event: BackendEvent::RunEnded { load_id: self.load },
+                    cut: false,
                 });
             }
             self.index = new + (self.index - old).min(same);
@@ -1084,7 +1245,7 @@ impl Worker {
     }
     /// The position in the run of the item opened last.
     fn last_opened(&self) -> usize {
-        self.index.min(self.run.len() - 1)
+        self.index.min(self.run.len().saturating_sub(1))
     }
     /// The number of the opened item at `index` in the run.
     fn number_at(&self, index: usize) -> u64 {
@@ -1115,7 +1276,11 @@ impl Worker {
     fn handle(&mut self, command: Command) -> Result<(), LocalError> {
         match command {
             Command::Transport(playing) => {
-                self.shared.playing.store(playing, Ordering::Release);
+                if let Some(waiting) = &mut self.waiting {
+                    waiting.play = playing;
+                } else {
+                    self.shared.playing.store(playing, Ordering::Release);
+                }
                 if !playing {
                     self.shared.rendering.store(false, Ordering::Release);
                     self.emit(BackendEvent::PlayingChanged {
@@ -1132,9 +1297,19 @@ impl Worker {
                 self.run = run.items;
                 self.index = index;
                 self.prefetch = None;
-                self.start_stream()?;
-                self.open(position, false)?;
-                self.shared.playing.store(play, Ordering::Release);
+                self.start(Waiting {
+                    position,
+                    play,
+                    report: false,
+                })?;
+            }
+            Command::Upcoming(id, run, _) if id == self.load && self.waiting.is_some() => {
+                // Nothing is decoded yet.
+                let key = self.run.get(self.index).map(RunItem::key);
+                if let Some(index) = run.items.iter().position(|i| Some(i.key()) == key) {
+                    self.index = index;
+                    self.run = run.items;
+                }
             }
             Command::Upcoming(id, run, current) if id == self.load => {
                 // Already-decoded look-ahead can contain removed items. Rebuild from consumed
@@ -1177,11 +1352,7 @@ impl Worker {
                 }
             }
             Command::Seek(position) => {
-                // Resolve current audible item, not the decoder's preloaded next item.
-                if let Some(index) = self.audible_index() {
-                    self.index = index;
-                }
-                self.restart(position.max(0))?;
+                self.rebuild(Some(position.max(0)))?;
             }
             Command::Stop => {
                 self.stop();
@@ -1190,10 +1361,7 @@ impl Worker {
             Command::Device(name) => {
                 self.device = name;
                 if !self.run.is_empty() {
-                    if let Some(index) = self.audible_index() {
-                        self.index = index;
-                    }
-                    self.restart(self.position())?;
+                    self.rebuild(None)?;
                 }
             }
         }
@@ -1263,6 +1431,7 @@ impl Worker {
                     self.messages.push_back(Message::End {
                         item: self.opened,
                         event: BackendEvent::RunEnded { load_id: self.load },
+                        cut: false,
                     });
                 }
             }
@@ -1337,6 +1506,10 @@ impl Worker {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
+            self.close_retired();
+            if let Err(error) = self.open_waiting() {
+                self.error(&error);
+            }
             if self.stream.is_some() {
                 if self.lost.swap(false, Ordering::AcqRel) {
                     self.shared.playing.store(false, Ordering::Release);
@@ -1346,23 +1519,18 @@ impl Worker {
                         buffering: false,
                         by_player: true,
                     });
-                    if let Some(index) = self.audible_index() {
-                        self.index = index;
-                    }
-                    if let Err(error) = self.restart(self.position()) {
+                    if let Err(error) = self.rebuild(None) {
                         self.error(&error);
                     }
                 }
                 if self.device.is_none() && self.next_default_check <= std::time::Instant::now() {
                     self.next_default_check = std::time::Instant::now() + Duration::from_secs(1);
-                    let name = self.sink.default_device_name();
-                    if name != self.default_name {
-                        if let Some(index) = self.audible_index() {
-                            self.index = index;
-                        }
-                        if let Err(error) = self.restart(self.position()) {
-                            self.error(&error);
-                        }
+                    let name = try_device_access(&*self.sink)
+                        .map(|_access| self.sink.default_device_name());
+                    if name.is_some_and(|name| name != self.default_name)
+                        && let Err(error) = self.rebuild(None)
+                    {
+                        self.error(&error);
                     }
                 }
                 self.prefetch();
@@ -1376,10 +1544,13 @@ impl Worker {
                             key: self.run.get(self.index).map(RunItem::key),
                             message: error.to_string(),
                         },
+                        cut: false,
                     });
                 }
             }
         }
         self.stop();
+        let _access = device_access(&*self.sink);
+        self.retired.clear();
     }
 }

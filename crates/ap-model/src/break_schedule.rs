@@ -3,7 +3,7 @@
 use rand::Rng;
 
 use crate::planning::BackendKind;
-use crate::queue::QueueState;
+use crate::queue::{QueueState, to_isize};
 
 /// Interval drawn after a reset: uniformly in `3..=5` blocks.
 pub const INTERVAL_RANGE: std::ops::RangeInclusive<i32> = 3..=5;
@@ -49,10 +49,6 @@ pub enum ScheduleEvent {
 
 fn version(queue: &QueueState) -> i64 {
     i64::try_from(queue.content_version).unwrap_or(i64::MAX)
-}
-
-fn to_isize(pos: usize) -> isize {
-    isize::try_from(pos).unwrap_or(isize::MAX)
 }
 
 /// Non-filler blocks that start at play-order positions `from..to` (exclusive).

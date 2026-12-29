@@ -7,8 +7,10 @@ mod support;
 use ap_model::{BackendKind, SourceType};
 use ap_playback::StreamRequest;
 use ap_playback::local::http::{AudioCache, HttpSource, RANGE_BYTES};
+use ap_playback::local::{LocalError, OutputFormat, Render, SinkStream};
 use ap_playback::{
-    Backend, BackendEvent, BackendRun, CaptureSink, ChangeOrigin, ItemKey, LocalBackend, RunItem,
+    AudioSink, Backend, BackendEvent, BackendRun, CaptureSink, ChangeOrigin, ItemKey, LocalBackend,
+    RunItem,
 };
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
@@ -948,4 +950,242 @@ async fn gain_analysis_uses_first_six_seconds_even_when_restoring_a_seek() {
     assert!((samples[799] - 0.965).abs() < 0.001);
     assert_eq!(backend.position_ms(), 7100);
     backend.stop().await;
+}
+
+/// Writes `bytes` to a file and returns its URL. Reading it needs no async worker.
+fn file_url(bytes: &[u8]) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ap-audio-file-{}-{}.wav",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    reqwest::Url::from_file_path(path).unwrap().into()
+}
+/// Song 1 (1200 samples of 0.1) has just ended and 40 samples of song 2 (8000 of 0.2) have played,
+/// but the only async worker is busy, so nobody knows that yet. Sending through the returned channel
+/// frees the worker.
+async fn unreported_start_of_song_2() -> (LocalBackend, CaptureSink, std::sync::mpsc::Sender<()>) {
+    let songs =
+        [(1200, 3277), (8000, 6554)].map(|(frames, value)| file_url(&wav(frames, 8000, value)));
+    let (backend, sink, _) = setup();
+    let loaded = run(&[&songs[0], &songs[1]]);
+    backend
+        .load(1, loaded, 0, 0, true, ChangeOrigin::User)
+        .await;
+    wait_buffered(&backend).await;
+    let (free, wait_free) = std::sync::mpsc::channel();
+    let (busy, wait_busy) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        busy.send(()).unwrap();
+        let _ = wait_free.recv();
+    });
+    wait_busy.await.unwrap();
+    let samples = sink.pump(1240);
+    assert_samples(&samples[1200..], 0.2);
+    (backend, sink, free)
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn output_switch_as_a_song_starts_keeps_that_song_and_its_position() {
+    let (backend, sink, free) = unreported_start_of_song_2().await;
+    let mut events = backend.subscribe();
+    backend.select_output_device(Some("other".into())).await;
+    assert_eq!(backend.position_ms(), 5);
+    let reported = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(started_songs(&reported), [2], "the engine must learn it");
+    free.send(()).unwrap();
+    wait_buffered(&backend).await;
+    let samples = sink.pump(800);
+    assert_samples(&samples[80..], 0.2);
+    assert_eq!(backend.position_ms(), 105);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn seek_as_the_next_song_starts_does_not_reopen_the_old_song() {
+    let (backend, sink, free) = unreported_start_of_song_2().await;
+    backend.seek_to(100).await;
+    free.send(()).unwrap();
+    wait_buffered(&backend).await;
+    let samples = sink.pump(800);
+    assert_samples(&samples[80..], 0.2);
+    assert_eq!(backend.position_ms(), 105);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_switch_before_the_first_sample_keeps_the_loaded_position() {
+    let song = file_url(&wav(16_000, 8000, 3277));
+    let (backend, sink, _) = setup();
+    for (load_id, position) in [(1, 0), (2, 500)] {
+        backend
+            .load(
+                load_id,
+                run(&[&song]),
+                0,
+                position,
+                true,
+                ChangeOrigin::User,
+            )
+            .await;
+        if load_id == 1 {
+            wait_buffered(&backend).await;
+            sink.pump(80);
+        }
+    }
+    backend.select_output_device(Some("other".into())).await;
+    wait_buffered(&backend).await;
+    sink.pump(80);
+    assert_eq!(backend.position_ms(), 510);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_with_changed_song_details_ends() {
+    let servers = [(1200, 3277), (1200, 6554), (8000, 9830)]
+        .map(|(frames, value)| Server::new(wav(frames, 8000, value), true));
+    let urls: Vec<_> = servers.iter().map(|s| s.url.as_str()).collect();
+    let songs = run(&urls);
+    // While song 2 or already song 3 plays, the title of the playing song changes.
+    for (heard, renamed, level) in [(1240, 1, 0.2), (2440, 2, 0.3)] {
+        let (backend, sink, _) = setup();
+        backend
+            .load(
+                1,
+                paired(&songs, &[1, 2, 3]),
+                0,
+                0,
+                true,
+                ChangeOrigin::User,
+            )
+            .await;
+        wait_buffered(&backend).await;
+        sink.pump(heard);
+        let mut edited = paired(&songs, &[1, 2, 3]);
+        if let RunItem::Song { track, .. } = &mut edited.items[renamed] {
+            track.title = "Renamed".into();
+        }
+        let update = backend.update_upcoming(1, edited, ItemKey::Song(2));
+        tokio::time::timeout(Duration::from_secs(5), update)
+            .await
+            .expect("the update must end");
+        assert_samples(&sink.pump(400), level);
+        backend.stop().await;
+    }
+}
+/// A sink whose device list takes until it is released. Notes when two uses of the devices overlap.
+#[derive(Clone)]
+struct SlowDevices {
+    output: CaptureSink,
+    state: Arc<SlowState>,
+}
+#[derive(Default)]
+struct SlowState {
+    uses: std::sync::atomic::AtomicUsize,
+    overlapped: AtomicBool,
+    listing: AtomicBool,
+    released: AtomicBool,
+}
+impl SlowState {
+    fn using<T>(&self, action: impl FnOnce() -> T) -> T {
+        if self.uses.fetch_add(1, Ordering::SeqCst) > 0 {
+            self.overlapped.store(true, Ordering::SeqCst);
+        }
+        let result = action();
+        self.uses.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+/// Lets the list finish when the test ends, also when it fails.
+struct Release(Arc<SlowState>);
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.released.store(true, Ordering::SeqCst);
+    }
+}
+struct SlowStream(Option<Box<dyn SinkStream>>, Arc<SlowState>);
+impl SinkStream for SlowStream {}
+impl Drop for SlowStream {
+    fn drop(&mut self) {
+        self.1.using(|| self.0 = None);
+    }
+}
+impl AudioSink for SlowDevices {
+    fn devices(&self) -> Result<Vec<String>, LocalError> {
+        self.state.using(|| {
+            self.state.listing.store(true, Ordering::SeqCst);
+            while !self.state.released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.output.devices()
+        })
+    }
+    fn format(&self, device: Option<&str>) -> Result<OutputFormat, LocalError> {
+        self.state.using(|| self.output.format(device))
+    }
+    fn start(
+        &self,
+        device: Option<&str>,
+        render: Render,
+        lost: Arc<AtomicBool>,
+    ) -> Result<Box<dyn SinkStream>, LocalError> {
+        let stream = self
+            .state
+            .using(|| self.output.start(device, render, lost))?;
+        Ok(Box::new(SlowStream(Some(stream), self.state.clone())))
+    }
+    fn default_device_name(&self) -> Option<String> {
+        self.state.using(|| None)
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_device_list_overlaps_nothing_and_blocks_no_playback_command() {
+    let songs = [3277, 6554].map(|value| file_url(&wav(16_000, 8000, value)));
+    let songs = run(&[&songs[0], &songs[1]]);
+    let slow = SlowDevices {
+        output: CaptureSink::new(8000, 1),
+        state: Arc::default(),
+    };
+    let backend = LocalBackend::new(
+        Arc::new(Resolver),
+        Arc::new(Memory::default()),
+        cache(),
+        Arc::new(slow.clone()),
+    );
+    let backend = Arc::new(backend.unwrap());
+    let release = Release(slow.state.clone());
+    let overlapped = || slow.state.overlapped.load(Ordering::SeqCst);
+    let user = ChangeOrigin::User;
+    backend.load(1, songs.clone(), 0, 0, true, user).await;
+    wait_buffered(&backend).await;
+    slow.output.pump(800);
+    let lister = backend.clone();
+    let list = tokio::task::spawn_blocking(move || lister.output_devices());
+    while !slow.state.listing.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        backend.pause().await;
+        backend.play(user).await;
+        // Long enough for a check of the default output, which is due every second.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!overlapped(), "the default output must not be checked now");
+        // These need a new output, which has to wait. What comes later still counts.
+        backend.seek_to(1000).await;
+        assert!(!overlapped(), "no output may be opened or closed now");
+        assert_eq!(backend.position_ms(), 1000);
+        assert_samples(&slow.output.pump(80), 0.0);
+        backend.pause().await;
+        backend.load(2, songs.clone(), 1, 0, false, user).await;
+        backend.seek_to(500).await;
+        backend.update_upcoming(2, songs, ItemKey::Song(2)).await;
+        backend.play(user).await;
+    })
+    .await
+    .expect("the device list must not hold up playback commands");
+    assert!(!list.is_finished());
+    drop(release);
+    assert_eq!(list.await.unwrap().unwrap(), ["Capture"]);
+    wait_worker().await;
+    wait_buffered(&backend).await;
+    let samples = slow.output.pump(800);
+    assert_samples(&samples[80..], 0.2);
+    assert_eq!(backend.position_ms(), 600);
+    backend.stop().await;
+    assert!(!overlapped());
 }

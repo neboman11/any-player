@@ -110,6 +110,7 @@ impl LegacyPlaybackState {
             content_version: 1,
             next_uid: n as u64 + 1,
             disconnected: Vec::new(),
+            connected: Vec::new(),
         })
     }
 }

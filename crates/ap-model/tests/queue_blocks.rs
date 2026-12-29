@@ -400,3 +400,20 @@ fn block_overtaking_an_edit_leaves_the_queue_as_if_it_started_first() {
         assert_eq!(current(&overtaken), current(&started_first));
     }
 }
+
+#[test]
+fn previous_from_a_dj_filler_goes_to_the_first_song_of_the_block_before_it() {
+    let mut tracks = tracks();
+    tracks[4].is_dj_filler = true;
+    let start = Start {
+        index: 5,
+        random: false,
+        at_block_head: false,
+    };
+    let links = BTreeSet::from([1, 2]);
+    let empty = QueueState::default();
+    let at_z = Q::replace_linked(&empty, tracks, &links, start, &mut rng(7));
+    assert_eq!(Q::previous(&at_z, 0), Previous::MoveTo(4));
+    let at_filler = Q::move_cursor(&at_z, 4);
+    assert_eq!(Q::previous(&at_filler, 0), Previous::MoveTo(1));
+}

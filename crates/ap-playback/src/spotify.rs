@@ -17,6 +17,10 @@ pub const END_LEAD_MS: i64 = 300;
 pub const END_TOLERANCE_MS: i64 = 700;
 /// A song this close to its end can be over by the next poll.
 const END_WINDOW_MS: i64 = 1_500;
+/// A report this close to the calculated end of the list counts as the end.
+const END_MARGIN_MS: i64 = 100;
+/// With Spotify's crossfade the next song starts up to 12 s before the end of the last one.
+const MAX_CROSSFADE_MS: i64 = 13_000;
 pub const DRIFT_TOLERANCE_MS: i64 = 750;
 pub const STALL_MS: u64 = 10_000;
 pub const STOPPED_AT_END_POLLS: usize = 2;
@@ -256,6 +260,8 @@ struct Actor {
     devices: Arc<SpotifyDeviceResolver>,
     events: broadcast::Sender<BackendEvent>,
     anchor: Arc<RwLock<Anchor>>,
+    /// Like `anchor`, but follows every report, also where the published position need not change.
+    exact: Anchor,
     items: Vec<RunItem>,
     index: usize,
     stop: usize,
@@ -265,6 +271,8 @@ struct Actor {
     started: bool,
     /// The device plays a list this app did not send, so any song can follow in it.
     adopted: bool,
+    /// The run holds, or held, songs of a pair.
+    paired: bool,
     intended: bool,
     repeat: bool,
     volume: i32,
@@ -282,6 +290,10 @@ struct Actor {
     reload: Option<(Instant, Vec<RunItem>, ItemKey)>,
     volume_at: Option<Instant>,
     manual_pause_until: Option<Instant>,
+    /// The end of the last song was already corrected once after its timer fired.
+    end_corrected: bool,
+    /// The boundary is not checked again before this.
+    boundary_after: Instant,
     start_at: Instant,
     repeat_dirty: bool,
     volume_dirty: bool,
@@ -293,11 +305,13 @@ impl Actor {
         events: broadcast::Sender<BackendEvent>,
         anchor: Arc<RwLock<Anchor>>,
     ) -> Self {
+        let exact = *anchor.read().expect("anchor poisoned");
         Self {
             api,
             devices,
             events,
             anchor,
+            exact,
             items: vec![],
             index: 0,
             stop: 0,
@@ -306,6 +320,7 @@ impl Actor {
             holding: false,
             started: false,
             adopted: false,
+            paired: false,
             intended: false,
             repeat: false,
             volume: 50,
@@ -323,6 +338,8 @@ impl Actor {
             reload: None,
             volume_at: None,
             manual_pause_until: None,
+            end_corrected: false,
+            boundary_after: Instant::now(),
             start_at: Instant::now(),
             repeat_dirty: true,
             volume_dirty: true,
@@ -334,8 +351,12 @@ impl Actor {
     fn a(&self) -> Anchor {
         *self.anchor.read().expect("anchor poisoned")
     }
-    fn anchor(&self, position: i64, duration: i64, playing: bool) {
-        *self.anchor.write().expect("anchor poisoned") = Anchor {
+    fn anchor(&mut self, position: i64, duration: i64, playing: bool) {
+        self.note_position(position, duration, playing);
+        *self.anchor.write().expect("anchor poisoned") = self.exact;
+    }
+    fn note_position(&mut self, position: i64, duration: i64, playing: bool) {
+        self.exact = Anchor {
             position: position.max(0),
             duration,
             playing,
@@ -362,10 +383,16 @@ impl Actor {
         self.items.get(self.index).map(RunItem::key)
     }
     fn duration(&self) -> i64 {
-        match self.items.get(self.index) {
-            Some(RunItem::Song { track, .. }) => track.duration_ms.unwrap_or(0),
-            _ => 0,
+        self.items.get(self.index).map_or(0, Self::duration_of)
+    }
+    fn duration_of(item: &RunItem) -> i64 {
+        match item {
+            RunItem::Song { track, .. } => track.duration_ms.unwrap_or(0),
+            RunItem::Break { .. } => 0,
         }
+    }
+    fn has_pairs(items: &[RunItem]) -> bool {
+        items.iter().any(|i| i.block_end_uid().is_some())
     }
     fn id(item: &RunItem) -> &str {
         match item {
@@ -415,16 +442,47 @@ impl Actor {
         false
     }
 
+    /// The user picked the song at `index`, behind the item where the device should stop, on the
+    /// device: it is too far or too early for the device to have got there by itself. Playback
+    /// follows such a pick when the run has pairs, as it always does inside the run.
+    fn follow_pick(&mut self, index: usize) -> bool {
+        if !self.paired || index <= self.stop {
+            return false;
+        }
+        let between = &self.items[(self.index + 1).min(self.stop + 1)..=self.stop];
+        let between: i64 = between.iter().map(Self::duration_of).sum();
+        let left = self.exact.duration - self.exact.position() + between;
+        if index == self.stop + 1 && left <= MAX_CROSSFADE_MS {
+            return false;
+        }
+        self.stop = self.items.len() - 1;
+        self.reload = None;
+        true
+    }
+
+    /// The current song is the last one of the list this app sent, so nothing that must not play
+    /// follows it there.
+    fn at_list_end(&self) -> bool {
+        !self.adopted && self.index + 1 == self.items.len()
+    }
+
     /// Whether the last song of the list has played to within `margin` of its end, as far as the
     /// time since the last poll tells.
     fn last_song_over(&self, margin: i64) -> bool {
-        let a = self.a();
         self.intended
             && self.playing_seen
             && !self.repeat
             && self.index + 1 == self.items.len()
-            && a.duration > 0
-            && a.position() >= a.duration - margin
+            && self.exact.duration > 0
+            && self.exact.position() >= self.exact.duration - margin
+    }
+
+    /// Whether a device that does not play stands where Spotify stops after its list: at the end,
+    /// or back at the start of the list or song.
+    fn stopped_at_edge(&self, s: &SpotifyPlayback) -> bool {
+        self.snapshot_index(s) != Some(self.index)
+            || s.position_ms <= END_TOLERANCE_MS
+            || s.position_ms >= s.duration_ms - END_TOLERANCE_MS
     }
 
     fn schedule_poll(&mut self) {
@@ -440,23 +498,22 @@ impl Actor {
             Instant::now() + Duration::from_millis(wait)
         });
     }
+    /// When the current song must end the run: at its calculated end when it is the last one of the
+    /// list, else a little earlier, so that the next song of the list is not heard.
     fn boundary_at(&self) -> Option<Instant> {
-        let a = self.a();
+        let a = self.exact;
+        let lead = if self.at_list_end() { 0 } else { END_LEAD_MS };
         (self.holding
             && self.started
-            && self.playing_seen
+            && (self.playing_seen || self.at_list_end())
             && self.intended
             && !self.repeat
             && self.index == self.stop
-            && (self.adopted || self.stop + 1 < self.items.len())
             && a.playing
             && a.duration > 0)
             .then(|| {
-                Instant::now()
-                    + Duration::from_millis(
-                        u64::try_from((a.duration - a.position() - END_LEAD_MS).max(0))
-                            .unwrap_or(0),
-                    )
+                let left = u64::try_from(a.duration - a.position() - lead).unwrap_or(0);
+                (Instant::now() + Duration::from_millis(left)).max(self.boundary_after)
             })
     }
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Envelope>) {
@@ -534,7 +591,7 @@ impl Actor {
             self.api.shuffle(false, &self.device).await?;
         }
         let adopted = adopt
-            && !self.items.iter().any(|i| i.block_end_uid().is_some())
+            && !Self::has_pairs(&self.items)
             && snapshot.as_ref().is_some_and(|s| {
                 s.is_playing
                     && Self::matches(&self.items[self.index], s)
@@ -588,6 +645,10 @@ impl Actor {
             (position, self.duration())
         };
         self.anchor(position, duration, adopted);
+        // The end of the song counts from here until the first report.
+        self.exact.playing = true;
+        self.end_corrected = false;
+        self.boundary_after = Instant::now();
         if let Some(key) = self.key() {
             self.emit(BackendEvent::ItemStarted {
                 load_id: self.load,
@@ -604,6 +665,7 @@ impl Actor {
             Command::Load(id, run, index, position, play, origin) => {
                 self.load = id;
                 self.items = run.items;
+                self.paired = Self::has_pairs(&self.items);
                 self.index = index;
                 self.stop = self.items.len().saturating_sub(1);
                 self.holding = !self.items.is_empty() && index < self.items.len();
@@ -619,6 +681,7 @@ impl Actor {
                 }
             }
             Command::Upcoming(id, run, current) if id == self.load => {
+                self.paired |= Self::has_pairs(&run.items);
                 let Some(index) = self.items.iter().position(|i| i.key() == current) else {
                     return Ok(());
                 };
@@ -699,6 +762,8 @@ impl Actor {
                 self.position_event();
                 self.settle = Instant::now() + Duration::from_millis(SETTLE_WINDOW_MS);
                 self.raw_position = -1;
+                self.end_corrected = false;
+                self.boundary_after = Instant::now();
             }
             Command::Volume(value) => {
                 self.volume = value.clamp(0, 100);
@@ -746,24 +811,60 @@ impl Actor {
         }
         if boundary.is_some_and(|t| t <= now) {
             let snapshot = self.api.current_playback().await?;
-            if let Some(s) = &snapshot
-                && s.is_playing
-                && ((Self::matches(&self.items[self.index], s)
-                    && s.duration_ms - s.position_ms > END_LEAD_MS + END_TOLERANCE_MS)
-                    || self
-                        .snapshot_index(s)
-                        .is_some_and(|index| self.keep_entered_block(index)))
-            {
-                self.accept(snapshot).await?;
-                return Ok(());
-            }
-            self.finish_boundary().await?;
+            self.check_boundary(snapshot).await?;
         } else if self.poll_at.is_some_and(|t| t <= now) {
             let snapshot = self.api.current_playback().await?;
             self.accept(snapshot).await?;
             self.schedule_poll();
         }
         Ok(())
+    }
+    /// The time calculated by [`boundary_at`](Self::boundary_at) has come: ends the run unless the
+    /// device says that the song goes on.
+    async fn check_boundary(
+        &mut self,
+        snapshot: Option<SpotifyPlayback>,
+    ) -> Result<(), SpotifyError> {
+        self.boundary_after = Instant::now() + Duration::from_millis(POLL_NEAR_END_MS);
+        let at_list_end = self.at_list_end();
+        if at_list_end {
+            // It can be over before the first poll, after resuming or seeking close to the end.
+            self.playing_seen = true;
+        }
+        let Some(s) = snapshot.as_ref().filter(|s| s.is_playing) else {
+            if !at_list_end {
+                return self.finish_boundary().await;
+            }
+            if snapshot.as_ref().is_none_or(|s| self.stopped_at_edge(s)) {
+                self.end();
+                return Ok(());
+            }
+            self.accept(snapshot).await?;
+            if self.holding && self.intended && !self.exact.playing {
+                // Paused on the device in the last moments of the song.
+                self.intended = false;
+                self.report(false, true);
+            }
+            return Ok(());
+        };
+        if Self::matches(&self.items[self.index], s) {
+            let left = s.duration_ms - s.position_ms;
+            if left > END_LEAD_MS + END_TOLERANCE_MS {
+                return self.accept(snapshot).await;
+            }
+            if at_list_end && left >= END_MARGIN_MS && !self.end_corrected {
+                self.end_corrected = true;
+                self.boundary_after = Instant::now();
+                self.note_position(s.position_ms, s.duration_ms, true);
+                return Ok(());
+            }
+        } else if self
+            .snapshot_index(s)
+            .is_some_and(|index| self.keep_entered_block(index) || self.follow_pick(index))
+        {
+            return self.accept(snapshot).await;
+        }
+        self.finish_boundary().await
     }
     fn end(&mut self) {
         if !self.playing_seen || !self.holding {
@@ -850,9 +951,7 @@ impl Actor {
         if self.last_song_over(END_WINDOW_MS) {
             // Spotify stops at the end of its list, often back at the start of it, or goes on
             // with songs of its own choice.
-            let at_edge = s.position_ms <= END_TOLERANCE_MS
-                || s.position_ms >= s.duration_ms - END_TOLERANCE_MS;
-            if !s.is_playing && (mapped != Some(self.index) || at_edge) {
+            if !s.is_playing && self.stopped_at_edge(&s) {
                 self.end();
                 return Ok(());
             }
@@ -888,7 +987,10 @@ impl Actor {
             }
             return Ok(());
         }
-        if index > self.stop && !self.keep_entered_block(index) {
+        if index > self.stop
+            && !self.keep_entered_block(index)
+            && !(s.is_playing && self.follow_pick(index))
+        {
             return self.finish_boundary().await;
         }
         let changed = index != self.index;
@@ -897,6 +999,8 @@ impl Actor {
             self.playing_seen = false;
             self.raw_position = -1;
             self.stopped_count = 0;
+            self.end_corrected = false;
+            self.boundary_after = Instant::now();
             self.emit(BackendEvent::ItemStarted {
                 load_id: self.load,
                 key: self.items[index].key(),
@@ -989,6 +1093,8 @@ impl Actor {
                 self.emit(BackendEvent::ItemRepeated { load_id: self.load });
             }
             self.position_event();
+        } else {
+            self.note_position(s.position_ms, duration, s.is_playing);
         }
         Ok(())
     }

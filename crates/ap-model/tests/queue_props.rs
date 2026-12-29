@@ -163,7 +163,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
     #[test]
-    fn random_operations_keep_blocks_intact(ops in proptest::collection::vec(op(), 40), seed in any::<u64>()) {
+    fn random_operations_keep_blocks_intact(ops in proptest::collection::vec(op(), 1..=40), seed in any::<u64>()) {
         let mut s = QueueState::default();
         for (i, op) in ops.iter().enumerate() {
             let next = apply(&s, op, seed.wrapping_add(i as u64));

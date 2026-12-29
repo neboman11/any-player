@@ -40,6 +40,9 @@ pub struct QueueState {
     pub next_uid: u64,
     /// Sources whose server is not connected now; not saved. See [`QueueState::backend_at`].
     pub disconnected: Vec<SourceType>,
+    /// Sources whose server is connected now and can tell where a song without an address is; not
+    /// saved.
+    pub connected: Vec<SourceType>,
 }
 
 impl Default for QueueState {
@@ -54,6 +57,7 @@ impl Default for QueueState {
             content_version: 0,
             next_uid: 1,
             disconnected: Vec::new(),
+            connected: Vec::new(),
         }
     }
 }
@@ -89,12 +93,27 @@ impl QueueState {
             let block = first_of_block(&self.entries, index)..=last_of_block(&self.entries, index);
             if self.entries[block].iter().any(|e| {
                 !self.disconnected.contains(&e.track.source)
-                    && backend_for(&e.track) != BackendKind::Unplayable
+                    && self.backend_of(&e.track) != BackendKind::Unplayable
             }) {
                 return BackendKind::Unplayable;
             }
         }
-        backend_for(track)
+        self.backend_of(track)
+    }
+
+    /// Synced and imported songs of a server have no stream address: the local player asks the
+    /// server for it.
+    fn backend_of(&self, track: &Track) -> BackendKind {
+        match backend_for(track) {
+            BackendKind::Unplayable if self.connected.contains(&track.source) => BackendKind::Local,
+            kind => kind,
+        }
+    }
+
+    /// The first position in `positions` whose track can be played.
+    #[must_use]
+    pub fn first_playable(&self, mut positions: Range<usize>) -> Option<usize> {
+        positions.find(|&pos| self.backend_at(pos) != BackendKind::Unplayable)
     }
 
     /// First play-order position of the block at `pos`; `pos` itself when out of range.
@@ -181,7 +200,7 @@ pub enum Previous {
 /// Positions beyond this restart the current item instead of moving back.
 pub const PREVIOUS_RESTART_THRESHOLD_MS: i64 = 3_000;
 
-fn to_isize(v: usize) -> isize {
+pub(crate) fn to_isize(v: usize) -> isize {
     isize::try_from(v).expect("queue length fits isize")
 }
 
@@ -202,11 +221,6 @@ fn push_blocks(order: &mut Vec<usize>, entries: &[QueueEntry], heads: &[usize]) 
     for &head in heads {
         order.extend(head..=last_of_block(entries, head));
     }
-}
-
-/// The first position in `positions` whose track can be played.
-fn first_playable(s: &QueueState, mut positions: Range<usize>) -> Option<usize> {
-    positions.find(|&pos| s.backend_at(pos) != BackendKind::Unplayable)
 }
 
 /// Pure queue transitions. Every function returns a new state; `None` means "no move".
@@ -307,6 +321,26 @@ impl QueueOps {
     /// entry.
     #[must_use]
     pub fn play_next(s: &QueueState, track: Track) -> QueueState {
+        QueueState {
+            play_next_offset: if s.entries.is_empty() {
+                0
+            } else {
+                s.play_next_offset + 1
+            },
+            ..Self::insert_after(s, s.cursor_pos(), s.play_next_offset, track)
+        }
+    }
+
+    /// Inserts `track` after the block at play-order position `pos` (at the front without one) and
+    /// the `offset` songs that were inserted there before it, in insertion and in play order. Does
+    /// not count as "play next" stacking after the current block.
+    #[must_use]
+    pub fn insert_after(
+        s: &QueueState,
+        pos: Option<usize>,
+        offset: usize,
+        track: Track,
+    ) -> QueueState {
         let entry = QueueEntry {
             uid: s.next_uid,
             track,
@@ -317,16 +351,14 @@ impl QueueOps {
                 entries: Arc::new([entry]),
                 order: Arc::new([0]),
                 cursor: 0,
-                play_next_offset: 0,
                 content_version: s.content_version + 1,
                 next_uid: s.next_uid + 1,
                 ..s.clone()
             };
         }
-        let after_block = s.after_current_block();
-        let order_insert = (after_block + s.play_next_offset).min(s.order.len());
-        let entry_insert = (after_block.checked_sub(1).map_or(0, |end| s.order[end] + 1)
-            + s.play_next_offset)
+        let after_block = pos.map_or(0, |pos| s.block_end(pos) + 1);
+        let order_insert = (after_block + offset).min(s.order.len());
+        let entry_insert = (after_block.checked_sub(1).map_or(0, |end| s.order[end] + 1) + offset)
             .min(s.entries.len());
         let mut entries = s.entries.to_vec();
         entries.insert(entry_insert, entry);
@@ -339,7 +371,6 @@ impl QueueOps {
         QueueState {
             entries: entries.into(),
             order: order.into(),
-            play_next_offset: s.play_next_offset + 1,
             content_version: s.content_version + 1,
             next_uid: s.next_uid + 1,
             ..s.clone()
@@ -415,8 +446,8 @@ impl QueueOps {
         if let Some(cursor) = s.cursor_pos().filter(|_| s.repeat == RepeatMode::One) {
             let (start, end) = (s.block_start(cursor), s.block_end(cursor));
             if start < end
-                && first_playable(s, cursor + 1..end + 1).is_none()
-                && let Some(first) = first_playable(s, start..end + 1)
+                && s.first_playable(cursor + 1..end + 1).is_none()
+                && let Some(first) = s.first_playable(start..end + 1)
             {
                 return Some(Self::move_cursor(s, to_isize(first)));
             }
@@ -445,6 +476,27 @@ impl QueueOps {
             Some(pos) => Self::move_cursor(s, to_isize(pos)),
             None => s.clone(),
         }
+    }
+
+    /// Makes the entry at `index` current when it is another copy of the current song. The two
+    /// copies swap their uids, so the player keeps the item it plays.
+    #[must_use]
+    pub fn move_to_copy(s: &QueueState, index: usize) -> Option<QueueState> {
+        let from = s.order[s.cursor_pos()?];
+        let copy = s.entries.get(index)?;
+        if from == index || !copy.track.same_track(&s.entries[from].track) {
+            return None;
+        }
+        let pos = s.order_pos_of_uid(copy.uid)?;
+        let mut entries = s.entries.to_vec();
+        entries[index].uid = s.entries[from].uid;
+        entries[from].uid = copy.uid;
+        let moved = QueueState {
+            entries: entries.into(),
+            content_version: s.content_version + 1,
+            ..s.clone()
+        };
+        Some(Self::move_cursor(&moved, to_isize(pos)))
     }
 
     /// Starts the block that contains the entry with `uid` at its first song; an unknown uid
@@ -507,7 +559,7 @@ impl QueueOps {
             return Previous::SeekToStart;
         };
         let mut head = s.block_start(cursor);
-        if let Some(first) = first_playable(s, head..cursor) {
+        if let Some(first) = s.first_playable(head..cursor) {
             return Previous::MoveTo(first);
         }
         if position_ms > PREVIOUS_RESTART_THRESHOLD_MS {
@@ -516,7 +568,7 @@ impl QueueOps {
         while head > 0 {
             let end = head;
             head = s.block_start(end - 1);
-            if let Some(first) = first_playable(s, head..end) {
+            if let Some(first) = s.first_playable(head..end) {
                 return Previous::MoveTo(first);
             }
         }

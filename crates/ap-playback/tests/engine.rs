@@ -28,6 +28,7 @@ struct Fake {
     calls: Arc<Mutex<Vec<String>>>,
     loads: Mutex<Vec<(u64, BackendRun, i64)>>,
     position: AtomicI64,
+    duration: AtomicI64,
     upcoming: Mutex<Vec<BackendRun>>,
     held: Mutex<Vec<RunItem>>,
     block_load: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -43,6 +44,7 @@ impl Fake {
             calls,
             loads: Mutex::new(vec![]),
             position: AtomicI64::new(0),
+            duration: AtomicI64::new(60_000),
             upcoming: Mutex::new(vec![]),
             held: Mutex::new(vec![]),
             block_load: Mutex::new(None),
@@ -145,7 +147,7 @@ impl Backend for Fake {
         self.position.load(Ordering::Relaxed)
     }
     fn duration_ms(&self) -> i64 {
-        60_000
+        self.duration.load(Ordering::Relaxed)
     }
 }
 struct Rig {
@@ -159,10 +161,15 @@ struct Rig {
 }
 impl Rig {
     async fn new(memory: Arc<Memory>) -> Self {
+        Self::build(memory, |_| {}).await
+    }
+    /// `prepare` runs before the engine restores its state.
+    async fn build(memory: Arc<Memory>, prepare: impl FnOnce(&Gate)) -> Self {
         let calls = Arc::default();
         let local = Fake::new(BackendKind::Local, Arc::clone(&calls));
         let spotify = Fake::new(BackendKind::Spotify, Arc::clone(&calls));
         let gate = Gate::new();
+        prepare(&gate);
         let (engine, listening) = Engine::spawn_recording(EngineDeps {
             backends: vec![local.clone(), spotify.clone()],
             persistence: memory.clone(),
@@ -663,10 +670,11 @@ const SPOTIFY_ID: &str = "0123456789012345678901";
 fn local(id: &str) -> Track {
     track(id, SourceType::Plex)
 }
+/// Belongs to no server that could tell its stream address.
 fn unplayable(id: &str) -> Track {
     Track {
         url: None,
-        ..local(id)
+        ..track(id, SourceType::Custom)
     }
 }
 fn songs<const N: usize>(ids: [&str; N]) -> Vec<Track> {
@@ -879,7 +887,7 @@ async fn previous_during_break_after_pair_starts_pair_again() {
 #[tokio::test(start_paused = true)]
 async fn previous_during_break_skips_unplayable_first_song() {
     let mut tracks = songs(["bad", "a", "b", "c"]);
-    tracks[0].url = None;
+    tracks[0] = unplayable("bad");
     let r = Rig::linked(tracks, &[0, 1], RepeatMode::Off).await;
     r.start_item(3).await;
     r.pending_break(4).await;
@@ -1220,6 +1228,294 @@ async fn shuffle_off_at_final_pair_handover_ends_playback() {
     assert_eq!(r.local.load_count(), 1);
 }
 
+/// The last pair, a and b, has just ended and the player is 40 ms into x, but shuffle is off again
+/// and nothing follows b now.
+async fn shuffle_off_at_final_pair_handover() -> Rig {
+    let mut queue = saved(songs(["x", "a", "b"]), &[1], 0);
+    queue.order = [1, 2, 0].into();
+    let memory = Arc::new(Memory::default());
+    *memory.queue.lock().unwrap() = queue;
+    memory.settings.lock().unwrap().shuffle = true;
+    let r = Rig::new(memory).await;
+    r.play().await;
+    r.start_item(3).await;
+    r.engine.set_shuffle(false, ChangeOrigin::User);
+    settle().await;
+    r.local.position.store(40, Ordering::Relaxed);
+    r.local.duration.store(90_000, Ordering::Relaxed);
+    r.start_item(1).await;
+    r
+}
+#[tokio::test(start_paused = true)]
+async fn song_paused_by_shuffle_off_keeps_its_own_position_and_length() {
+    let r = shuffle_off_at_final_pair_handover().await;
+    // Pausing makes the player report itself again.
+    r.local.event(BackendEvent::PlayingChanged {
+        load_id: r.local.latest().0,
+        is_playing: false,
+        buffering: false,
+        by_player: false,
+    });
+    settle().await;
+    assert_eq!(r.current(), "b");
+    let player = r.engine.player().borrow().clone();
+    assert_eq!(
+        (r.engine.position_ms(), player.duration_ms),
+        (60_000, 60_000)
+    );
+    assert_eq!(player.status, PlaybackStateType::Paused);
+    assert!(r.calls.lock().unwrap().iter().any(|c| c == "stop:Local"));
+    r.play().await;
+    assert_eq!(r.current(), "a");
+    assert_eq!(r.local.loaded_first(), ["a", "a"]);
+    assert_eq!(r.local.latest().2, 0);
+}
+
+impl Rig {
+    async fn start_break(&self) {
+        self.local.event(BackendEvent::ItemStarted {
+            load_id: self.local.latest().0,
+            key: ItemKey::Break("dj".into()),
+        });
+        settle().await;
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn song_added_as_a_break_starts_is_not_skipped() {
+    for links in [&[0][..], &[]] {
+        let r = Rig::linked(songs(["a", "b", "c"]), links, RepeatMode::Off).await;
+        r.start_item(2).await;
+        r.pending_break(3).await;
+        let mut events = r.engine.events();
+        r.add("x").await;
+        // The player had already moved on to the break before c when the queue changed.
+        r.start_break().await;
+        assert!(!r.in_break(), "links {links:?}");
+        assert_eq!(r.current(), "x");
+        assert_eq!(r.upcoming(), ["c"]);
+        assert!(r.play_requested());
+        assert_eq!(r.local.loaded_first(), ["a", "x"]);
+        let events = drain(&mut events);
+        assert!(events.contains(&dj_dropped()));
+        let started = |e: &EngineEvent| matches!(e, EngineEvent::BreakStarted { .. });
+        assert!(!events.iter().any(started));
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn song_added_while_a_break_loads_is_not_skipped() {
+    for links in [&[0][..], &[]] {
+        let r = Rig::linked(songs(["a", "b", "c"]), links, RepeatMode::Off).await;
+        r.pending_break(3).await;
+        if links.is_empty() {
+            r.start_item(2).await;
+        }
+        let barrier = Arc::new(tokio::sync::Notify::new());
+        *r.local.block_load.lock().unwrap() = Some(barrier.clone());
+        // Leaves the pair during its first song.
+        r.next().await;
+        assert_eq!(r.local.load_count(), 2, "the break loads");
+        r.add("x").await;
+        barrier.notify_one();
+        settle().await;
+        assert!(!r.in_break(), "links {links:?}");
+        assert_eq!(r.current(), "x");
+        assert_eq!(r.upcoming(), ["c"]);
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn shuffle_off_while_a_break_loads_after_the_last_pair_ends_playback() {
+    let r = last_pair_before_c().await;
+    r.pending_break(1).await;
+    let barrier = Arc::new(tokio::sync::Notify::new());
+    *r.local.block_load.lock().unwrap() = Some(barrier.clone());
+    r.end_run(&r.local).await;
+    r.engine.set_shuffle(false, ChangeOrigin::User);
+    settle().await;
+    barrier.notify_one();
+    settle().await;
+    assert_eq!(r.current(), "b");
+    assert!(!r.in_break() && !r.play_requested());
+    let duration = r.engine.player().borrow().duration_ms;
+    assert_eq!((r.engine.position_ms(), duration), (60_000, 60_000));
+}
+#[tokio::test(start_paused = true)]
+async fn break_after_skipping_the_rest_of_a_pair_still_plays() {
+    let r = Rig::pair(RepeatMode::Off).await;
+    r.pending_break(3).await;
+    r.next().await;
+    assert!(r.in_break());
+    r.end_run(&r.local).await;
+    assert_eq!(r.current(), "c");
+}
+#[tokio::test(start_paused = true)]
+async fn sync_moves_to_another_copy_of_the_playing_song_without_a_break() {
+    let r = Rig::linked(songs(["a", "b", "a", "c"]), &[2], RepeatMode::Off).await;
+    r.local.position.store(20_000, Ordering::Relaxed);
+    r.start_item(1).await;
+    assert_eq!(r.engine.position_ms(), 20_000);
+    let sync = |start| {
+        r.engine.set_queue_linked(
+            songs(["a", "b", "a", "c"]),
+            [2].into(),
+            start,
+            ChangeOrigin::Sync,
+            false,
+        );
+    };
+    sync(2);
+    settle().await;
+    let queue = r.engine.queue().borrow().clone();
+    assert_eq!((queue.cursor, queue.links()), (2, [2].into()));
+    assert_eq!(r.upcoming(), ["c"]);
+    assert_eq!(r.engine.position_ms(), 20_000);
+    assert!(r.play_requested());
+    assert_eq!(r.local.load_count(), 1);
+    let calls = r.calls.lock().unwrap().clone();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("pause") || c.starts_with("seek")),
+        "{calls:?}"
+    );
+    // The player goes on with what follows there.
+    r.start_item(4).await;
+    assert_eq!(r.current(), "c");
+}
+/// a, b, c, d with a break before b playing.
+async fn in_break_before_b(links: &[usize]) -> Rig {
+    let r = Rig::linked(songs(["a", "b", "c", "d"]), links, RepeatMode::Off).await;
+    r.pending_break(2).await;
+    r.start_break().await;
+    assert!(r.in_break());
+    r
+}
+#[tokio::test(start_paused = true)]
+async fn songs_added_during_a_break_follow_the_announced_block() {
+    for (links, added, then_c) in [
+        (&[][..], ["b", "x", "y", "z", "c", "d"], false),
+        (&[1], ["b", "c", "x", "y", "z", "d"], true),
+    ] {
+        let r = in_break_before_b(links).await;
+        r.add("x").await;
+        assert!(r.in_break());
+        r.add("y").await;
+        let shown = r.upcoming();
+        assert_eq!(
+            shown,
+            added
+                .iter()
+                .filter(|id| **id != "z")
+                .copied()
+                .collect::<Vec<_>>()
+        );
+        r.start_item(2).await;
+        assert_eq!(r.current(), "b");
+        assert_eq!(r.local.load_count(), 1);
+        // The block is current now, so this one stacks behind those of the break.
+        r.add("z").await;
+        assert_eq!(r.upcoming(), added[1..]);
+        if then_c {
+            r.start_item(3).await;
+        }
+        r.next().await;
+        assert_eq!(r.current(), "x");
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn announced_block_plays_first_when_a_break_with_added_songs_is_skipped() {
+    for (links, upcoming) in [(&[][..], ["x", "c", "d"]), (&[1], ["c", "x", "d"])] {
+        let r = in_break_before_b(links).await;
+        r.add("x").await;
+        r.next().await;
+        assert_eq!(r.current(), "b");
+        assert!(!r.in_break());
+        assert_eq!(r.upcoming(), upcoming);
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn song_added_during_a_break_follows_an_announced_song_that_fails() {
+    let r = in_break_before_b(&[]).await;
+    r.add("x").await;
+    // It is decoded ahead during the break, then tried once more.
+    r.fail(&r.local, 2).await;
+    assert_eq!(r.current(), "b");
+    r.fail(&r.local, 2).await;
+    assert_eq!(r.current(), "x");
+    assert_eq!(r.upcoming(), ["c", "d"]);
+    assert!(r.play_requested());
+}
+#[tokio::test(start_paused = true)]
+async fn songs_added_before_a_break_keep_their_place() {
+    let r = Rig::linked(songs(["a", "b", "c", "d"]), &[1], RepeatMode::Off).await;
+    r.add("before").await;
+    r.pending_break(5).await;
+    r.start_item(5).await;
+    r.pending_break(2).await;
+    r.start_break().await;
+    r.add("during").await;
+    assert_eq!(r.upcoming(), ["b", "c", "during", "d"]);
+    // Going back leaves the break, and later songs are added after the current one again.
+    r.previous().await;
+    assert_eq!(r.current(), "before");
+    r.add("after").await;
+    assert_eq!(r.upcoming(), ["after", "b", "c", "during", "d"]);
+}
+#[tokio::test(start_paused = true)]
+async fn song_added_during_a_break_under_shuffle_follows_the_announced_block() {
+    let mut queue = saved(songs(["a", "b", "c", "d"]), &[1], 0);
+    queue.order = [3, 1, 2, 0].into();
+    let memory = Arc::new(Memory::default());
+    *memory.queue.lock().unwrap() = queue;
+    memory.settings.lock().unwrap().shuffle = true;
+    let r = Rig::new(memory).await;
+    r.play().await;
+    r.pending_break(2).await;
+    r.start_break().await;
+    r.add("x").await;
+    assert_eq!(r.upcoming(), ["b", "c", "x", "a"]);
+    r.start_item(2).await;
+    r.engine.set_shuffle(false, ChangeOrigin::User);
+    settle().await;
+    assert_eq!(r.upcoming(), ["c", "x", "d"]);
+}
+#[tokio::test(start_paused = true)]
+async fn break_that_was_dropped_as_it_started_does_not_play() {
+    let r = Rig::pair(RepeatMode::Off).await;
+    r.start_item(2).await;
+    r.pending_break(3).await;
+    r.engine.set_pending_break(None);
+    settle().await;
+    r.start_break().await;
+    assert!(!r.in_break());
+    assert_eq!(r.current(), "c");
+    assert_eq!(r.local.loaded_first(), ["a", "c"]);
+}
+/// Plays b, the end of the pair a and b, with c next in shuffled order but first without shuffle.
+async fn last_pair_before_c() -> Rig {
+    let mut queue = saved(songs(["c", "a", "b"]), &[1], 0);
+    queue.order = [1, 2, 0].into();
+    let memory = Arc::new(Memory::default());
+    *memory.queue.lock().unwrap() = queue;
+    memory.settings.lock().unwrap().shuffle = true;
+    let r = Rig::new(memory).await;
+    r.play().await;
+    r.start_item(3).await;
+    r
+}
+#[tokio::test(start_paused = true)]
+async fn break_starting_after_the_last_song_ends_playback() {
+    let r = last_pair_before_c().await;
+    r.pending_break(1).await;
+    // Without shuffle b is the last song and c, which the break announces, is behind it.
+    r.engine.set_shuffle(false, ChangeOrigin::User);
+    settle().await;
+    r.start_break().await;
+    assert_eq!(r.current(), "b");
+    assert!(!r.play_requested());
+    assert!(!r.in_break());
+    assert_eq!(r.engine.position_ms(), 60_000);
+}
+
 #[tokio::test(start_paused = true)]
 async fn play_next_overtaken_by_pair_start_is_deferred() {
     let r = Rig::linked(songs(["x", "a", "b", "c"]), &[1], RepeatMode::Off).await;
@@ -1313,6 +1609,47 @@ async fn connection_changes_update_a_playing_chain() {
     r.play().await;
     assert_eq!(r.current(), "c");
     assert!(r.play_requested());
+}
+/// Songs as they arrive by sync: without a stream address.
+fn synced<const N: usize>(ids: [&str; N]) -> Vec<Track> {
+    let mut tracks = mixed(ids);
+    for track in &mut tracks {
+        track.url = None;
+    }
+    tracks
+}
+#[tokio::test(start_paused = true)]
+async fn songs_synced_without_an_address_play_when_their_server_is_connected() {
+    let r = Rig::new(Arc::default()).await;
+    r.set_linked(synced(["a", "b", "c"]), &[], 0, ChangeOrigin::User, true)
+        .await;
+    assert_eq!(r.local.songs(), ["a", "b", "c"]);
+    assert_eq!(r.engine.player().borrow().error, None);
+    // Without the server they are passed over, as before.
+    r.connect(SourceType::Jellyfin, false).await;
+    assert_eq!(r.local.songs(), ["a", "c"]);
+    // The addresses are looked up when a song plays, not stored in the queue.
+    let queue = r.engine.queue().borrow().clone();
+    assert!(queue.entries.iter().all(|e| e.track.url.is_none()));
+}
+#[tokio::test(start_paused = true)]
+async fn restored_song_without_an_address_waits_for_its_server() {
+    let memory = Arc::new(Memory::default());
+    *memory.queue.lock().unwrap() = saved(synced(["b", "d"]), &[], 1);
+    memory.settings.lock().unwrap().position_ms = 5_000;
+    let r = Rig::build(memory, |gate| {
+        *gate.disabled.lock().unwrap() = Some("Jellyfin".into());
+    })
+    .await;
+    r.connect(SourceType::Jellyfin, true).await;
+    let player = r.engine.player().borrow().clone();
+    assert_eq!(
+        (player.status, player.error),
+        (PlaybackStateType::Paused, None)
+    );
+    r.play().await;
+    assert_eq!(r.current(), "d");
+    assert_eq!(r.local.latest().2, 5_000);
 }
 #[tokio::test(start_paused = true)]
 async fn disconnected_songs_without_a_playable_partner_still_pause() {
