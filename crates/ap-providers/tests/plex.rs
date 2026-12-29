@@ -390,3 +390,50 @@ async fn server_supplied_media_urls_do_not_persist_tokens() {
     assert!(!tracks[0].image_url.as_ref().unwrap().contains("secret"));
     assert!(tracks[0].url.as_ref().unwrap().contains("v=1"));
 }
+
+#[tokio::test]
+async fn every_request_signs_in_to_a_proxy_in_front_of_the_server() {
+    // user:pass
+    const BASIC: &str = "Basic dXNlcjpwYXNz";
+    let server = MockServer::start().await;
+    for (at, body) in [
+        ("/base/identity", container(json!([]), None)),
+        ("/base/playlists/all", container(json!([]), Some(0))),
+        ("/base/search", container(json!([]), None)),
+        (
+            "/base/library/metadata/1",
+            container(json!([audio("1", "mp3")]), None),
+        ),
+    ] {
+        Mock::given(path(at))
+            .and(header("Authorization", BASIC))
+            .and(header("X-Plex-Token", TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let address = server.uri().replace("http://", "http://user:pass@") + "/base";
+    let client = PlexClient::with_http(http(), &config(&address, 300))
+        .unwrap()
+        .with_retry_policy(FAST_RETRY);
+    client.validate().await.unwrap();
+    client.playlists().await.unwrap();
+    client.search_tracks("x").await.unwrap();
+    let song = Track::new("1", "", "", SourceType::Plex);
+    let request = client.stream_request(&song).await.unwrap();
+    assert_eq!(request.url.password(), Some("pass"));
+    // What is stored and shown has none of it.
+    let playlist = container(json!([audio("1", "mp3")]), None);
+    Mock::given(path("/base/playlists/p/items"))
+        .and(header("Authorization", BASIC))
+        .respond_with(ResponseTemplate::new(200).set_body_json(playlist))
+        .mount(&server)
+        .await;
+    let tracks = client.playlist_tracks("p").await.unwrap();
+    assert!(!serde_json::to_string(&tracks).unwrap().contains("pass"));
+    // Nor has an error.
+    server.reset().await;
+    let error = client.validate().await.unwrap_err().to_string();
+    assert!(!error.contains("pass"), "{error}");
+}

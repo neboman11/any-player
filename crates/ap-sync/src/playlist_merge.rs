@@ -13,16 +13,26 @@
 //! | Answered keep local, and the server has what was uploaded then | that is the new base, go on |
 //! | Answered for others | the answer is void, go on as if the question were still open |
 //! | The server lost all playlists | [`Step::Ask`] |
+//! | Never agreed, and only addresses of artwork differ | [`Step::Agreed`] |
 //! | Never agreed | [`Step::Apply`] without local playlists, else [`Step::Ask`] |
 //! | Neither side changed since the base | [`Step::Unchanged`] |
 //! | Only one side changed | [`Step::Upload`] or [`Step::Apply`] |
 //! | Both changed | [`Step::Ask`]; without pairs on either side and in the base, and without an open question, a notice or a first upload gives [`Step::Upload`] |
 //!
+//! Connecting asks about all data of an account at once, except where [`agree_if_same`] finds
+//! [`Step::Agreed`].
+//!
 //! An answer stays stored until its step has succeeded, so an upload that failed, or whose reply
 //! was lost, is decided the same way next time, also after a restart.
 use crate::{field, pair_restore::restore_pairs};
 use ap_library::{LibraryError, transfer::export_playlists_json_conn};
-use ap_model::{json::JsonElement, signatures, wire::ConfigCustomPlaylist};
+use ap_model::{
+    SourceType,
+    credentials::{share_in_place, strip_in_place},
+    json::JsonElement,
+    signatures,
+    wire::{ConfigCustomPlaylist, parse_config_source_type},
+};
 use ap_store::{
     StoreError, in_tx,
     rusqlite::Connection,
@@ -43,14 +53,18 @@ pub(crate) enum Step {
 /// The playlists of the server.
 #[derive(Clone)]
 pub(crate) struct Remote {
-    /// Without credentials in its addresses.
+    /// For import: without the known credentials of media servers in its addresses.
     pub playlists: JsonElement,
+    /// With addresses as this device would send them.
     pub signature: String,
-    /// The signature with addresses as received, which older versions recorded.
-    received: String,
+    /// The signatures with addresses as received and as in `playlists`, which older versions
+    /// recorded.
+    older: [String; 2],
     /// The signature as this device would write the same playlists, without fields that only repeat
     /// a default. For telling whether both sides are the same.
     rewritten: String,
+    /// What `rewritten` is about, unless it cannot be read.
+    as_local: Option<JsonElement>,
 }
 impl Remote {
     /// A server without playlists has an empty list.
@@ -62,14 +76,20 @@ impl Remote {
             JsonElement::Array(vec![])
         };
         let received = signatures::playlists(Some(&playlists));
-        strip_addresses(&mut playlists);
-        let signature = signatures::playlists(Some(&playlists));
+        change_addresses(&mut playlists, true, &|url, _| strip_in_place(url));
+        let stripped = signatures::playlists(Some(&playlists));
+        let mut shared = playlists.clone();
+        change_addresses(&mut shared, true, &share_in_place);
+        let signature = signatures::playlists(Some(&shared));
+        let rewritten = rewrite(&shared);
         Self {
-            rewritten: rewrite(&playlists)
-                .map_or_else(|| signature.clone(), |p| signatures::playlists(Some(&p))),
+            rewritten: rewritten
+                .as_ref()
+                .map_or_else(|| signature.clone(), |p| signatures::playlists(Some(p))),
+            as_local: rewritten,
             signature,
             playlists,
-            received,
+            older: [received, stripped],
         }
     }
     fn is_empty(&self) -> bool {
@@ -94,20 +114,52 @@ fn rewrite(playlists: &JsonElement) -> Option<JsonElement> {
     JsonElement::parse(&serde_json::to_string(&entries).ok()?).ok()
 }
 
-/// Removes credentials from every `image_url` of a playlists payload.
-fn strip_addresses(value: &mut JsonElement) {
+/// The signature without the artwork addresses of the songs, which every device can have its own of.
+fn apart_from_artwork(playlists: &JsonElement) -> String {
+    let mut playlists = playlists.clone();
+    if let JsonElement::Array(entries) = &mut playlists {
+        for entry in entries {
+            if let JsonElement::Object(entry) = entry
+                && let Some(JsonElement::Array(rows)) = entry.get_mut("tracks")
+            {
+                for row in rows {
+                    if let JsonElement::Object(row) = row {
+                        row.shift_remove("image_url");
+                    }
+                }
+            }
+        }
+    }
+    signatures::playlists(Some(&playlists))
+}
+
+/// Applies `change` to every address in a playlists payload; the flag says whether it can be one of
+/// a media server.
+fn change_addresses(
+    value: &mut JsonElement,
+    media_server: bool,
+    change: &impl Fn(&mut Option<String>, bool),
+) {
     match value {
-        JsonElement::Array(items) => items.iter_mut().for_each(strip_addresses),
+        JsonElement::Array(items) => {
+            for item in items {
+                change_addresses(item, media_server, change);
+            }
+        }
         JsonElement::Object(map) => {
+            let media_server = match map.get("track_source") {
+                Some(JsonElement::String(source)) => parse_config_source_type(source)
+                    .is_none_or(|s| matches!(s, SourceType::Jellyfin | SourceType::Plex)),
+                _ => media_server,
+            };
             for (key, value) in map {
                 match value {
                     JsonElement::String(url) if key.ends_with("url") => {
-                        if let std::borrow::Cow::Owned(clean) = ap_model::strip_url_credentials(url)
-                        {
-                            *url = clean;
-                        }
+                        let mut changed = Some(std::mem::take(url));
+                        change(&mut changed, media_server);
+                        *value = changed.map_or(JsonElement::Null, JsonElement::String);
                     }
-                    value => strip_addresses(value),
+                    value => change_addresses(value, media_server, change),
                 }
             }
         }
@@ -161,6 +213,26 @@ pub(crate) fn agree(
 ) -> ap_store::Result<()> {
     sync_state::set_playlists_base(conn, target, base, had_pairs)?;
     sync_state::clear_playlist_answer(conn, target)
+}
+
+/// Records that both sides agree when they hold the same playlists after the pair restore, and
+/// returns the warnings of that. Otherwise, also when the restore fails, it leaves everything as it
+/// is.
+pub(crate) fn agree_if_same(
+    conn: &Connection,
+    target: &str,
+    remote: &Remote,
+) -> Option<Vec<String>> {
+    // An error undoes the restore.
+    let agreed = in_tx(conn, |conn| {
+        let decision = decide(conn, target, remote, Occasion::default())?;
+        if decision.step == Step::Agreed {
+            Ok(decision.warnings)
+        } else {
+            Err(StoreError::Invalid("the playlists differ".to_owned()))
+        }
+    });
+    agreed.ok()
 }
 
 /// Restores dropped pairs, decides and records what is settled by that alone. Runs in the caller's
@@ -225,6 +297,19 @@ pub(crate) fn decide(
                 Some(PlaylistAnswer::Dismissed) => Step::Paused,
                 None => {
                     let base = known_base(conn, target, remote)?;
+                    if base.is_none()
+                        && let Some(remote) = &remote.as_local
+                        && apart_from_artwork(remote) == apart_from_artwork(&local)
+                    {
+                        agree(conn, target, &compared, remote_pairs)?;
+                        return Ok(Decision {
+                            step: Step::Agreed,
+                            compared,
+                            answer,
+                            local,
+                            warnings,
+                        });
+                    }
                     let paired = remote_pairs
                         || has_pairs(&local)
                         || sync_state::playlists_base_had_pairs(conn, target)?;
@@ -257,7 +342,7 @@ fn known_base(
 ) -> ap_store::Result<Option<SyncSignatures>> {
     let base = sync_state::base(conn, SyncDomain::Playlists, target)?;
     Ok(base.map(|base| {
-        if base.remote == remote.received {
+        if remote.older.contains(&base.remote) {
             SyncSignatures {
                 remote: remote.signature.clone(),
                 ..base

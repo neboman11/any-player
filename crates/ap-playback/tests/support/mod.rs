@@ -80,6 +80,7 @@ impl StreamResolver for Resolver {
             url: track.url.as_ref().unwrap().parse()?,
             headers: reqwest::header::HeaderMap::default(),
             allow_invalid_certs: false,
+            connection: String::new(),
         })
     }
 }

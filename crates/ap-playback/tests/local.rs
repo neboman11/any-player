@@ -232,6 +232,7 @@ async fn range_read_seek_and_disk_cache() {
         url: server.url.parse().unwrap(),
         headers: reqwest::header::HeaderMap::default(),
         allow_invalid_certs: false,
+        connection: String::new(),
     };
     let c = cache();
     let req = request.clone();
@@ -273,6 +274,7 @@ async fn no_range_forward_and_backward_seek() {
         url: server.url.parse().unwrap(),
         headers: reqwest::header::HeaderMap::default(),
         allow_invalid_certs: false,
+        connection: String::new(),
     };
     tokio::task::spawn_blocking(move || {
         let mut source = HttpSource::new(request, "PLEX:no-range".into(), cache()).unwrap();
@@ -1580,6 +1582,7 @@ impl ap_playback::StreamResolver for Disconnected {
             url: track.url.as_deref().ok_or("No stream URL")?.parse()?,
             headers: reqwest::header::HeaderMap::default(),
             allow_invalid_certs: false,
+            connection: String::new(),
         })
     }
 }
@@ -1640,5 +1643,56 @@ async fn cached_songs_of_another_server_are_not_played() {
             .await;
         wait_buffered(&backend).await;
         assert_samples(&sink.pump(1500)[80..], level);
+    }
+}
+
+/// Asks the server at an address through the given connection.
+struct Connected(&'static str, String);
+#[async_trait::async_trait]
+impl ap_playback::StreamResolver for Connected {
+    async fn resolve(
+        &self,
+        _: &ap_model::Track,
+    ) -> Result<StreamRequest, ap_playback::ports::BoxError> {
+        Ok(StreamRequest {
+            url: self.1.parse()?,
+            headers: reqwest::header::HeaderMap::default(),
+            allow_invalid_certs: false,
+            connection: self.0.into(),
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_songs_of_another_connection_to_one_origin_are_not_played() {
+    // Two libraries behind one proxy, with the same song id. The song that follows is prefetched.
+    let server = Server::new(wav(1600, 8000, 3277), true);
+    let cache = cache();
+    let mut seen = 0;
+    for (connection, path, asks) in [
+        ("one", "/one/7", true),
+        ("two", "/two/7", true),
+        ("one", "/one/7", false),
+    ] {
+        let sink = CaptureSink::new(8000, 1);
+        let address = server.url.replace("/audio", path);
+        let backend = LocalBackend::new(
+            Arc::new(Connected(connection, address)),
+            Arc::new(Memory::default()),
+            cache.clone(),
+            Arc::new(sink.clone()),
+        )
+        .unwrap();
+        let songs = run(&["http://unused/0", "http://unused/1"]);
+        backend.load(1, songs, 0, 0, true, ChangeOrigin::User).await;
+        wait_buffered(&backend).await;
+        assert_samples(&sink.pump(1500)[80..], 0.1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        backend.stop().await;
+        let requests = server.requests.lock().unwrap().clone();
+        let new = &requests[seen..];
+        assert_eq!(!new.is_empty(), asks, "{connection}: {new:?}");
+        let there = |request: &String| request.starts_with(&format!("GET {path} "));
+        assert!(new.iter().all(there), "{new:?}");
+        seen = requests.len();
     }
 }

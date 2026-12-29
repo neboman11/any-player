@@ -1,7 +1,7 @@
 //! The listening-history outbox is independent of snapshot sync and domain selection.
 use std::time::Duration;
 
-use ap_model::wire::PlaysUpload;
+use ap_model::{SourceType, credentials::share_in_place, wire::PlaysUpload};
 use ap_store::{Db, Secrets, SettingsStore, play_outbox, secrets::SecretAccount};
 use tokio::{
     sync::Notify,
@@ -105,9 +105,14 @@ async fn upload_batch(
     if target.server_target.is_empty() {
         return Ok(Attempt::Empty);
     }
-    let batch = db.read(play_outbox::batch).await?;
+    let mut batch = db.read(play_outbox::batch).await?;
     if batch.is_empty() {
         return Ok(Attempt::Empty);
+    }
+    for play in &mut batch {
+        // Older versions stored addresses with credentials.
+        let media_server = matches!(play.source, SourceType::Jellyfin | SourceType::Plex);
+        share_in_place(&mut play.image_url, media_server);
     }
     let mut pending = vec![batch.as_slice()];
     let mut outcome = Attempt::Progress;

@@ -129,6 +129,8 @@ impl PlexClient {
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
+        // A proxy in front of the server can ask for them.
+        let url = with_user_info(url, &self.base_url);
         let request = self
             .http
             .get(url)

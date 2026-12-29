@@ -64,7 +64,10 @@ async fn sync_account_commits_and_conflict_choices_resolve() {
     service.sync(SyncCommand::Connect).await.unwrap();
     assert!(SyncPort::subscribe(&service).borrow().conflict);
     service
-        .sync(SyncCommand::Resolve(SyncChoice::Cancel))
+        .sync(SyncCommand::Resolve {
+            question: 1,
+            choice: SyncChoice::Cancel,
+        })
         .await
         .unwrap();
     assert!(!SyncPort::subscribe(&service).borrow().connected);
@@ -749,8 +752,9 @@ async fn demo_song_end_continues_and_repeats_the_block() {
     assert_eq!(playback.borrow().queue.repeat, ap_model::RepeatMode::One);
     let mut played = Vec::new();
     for _ in 0..4 {
+        let item = playback.borrow().item().unwrap();
         service
-            .playback(PlaybackCommand::Seek(i64::MAX))
+            .playback(PlaybackCommand::Seek(item, i64::MAX))
             .await
             .unwrap();
         playback.borrow_and_update();

@@ -23,7 +23,9 @@ pub struct QueueEntry {
 /// The queue for every source mix.
 ///
 /// `entries` is insertion order, `order` holds indices into `entries` in play order and `cursor`
-/// is a position in `order` (`-1` = none). With shuffle off `order` is the identity permutation.
+/// is a position in `order` (`-1` = none). With shuffle off `order` is the identity permutation,
+/// except after another device switched shuffle off during a DJ break: see
+/// [`QueueOps::set_shuffle_after`].
 /// A block is a maximal run of entries joined by `linked_to_next`; its entries are adjacent and in
 /// the same sequence in `entries` and in `order`.
 /// `content_version` bumps only when `entries` or `order` change; cursor moves never bump it.
@@ -568,8 +570,9 @@ impl QueueOps {
         Self::set_shuffle_after(s, on, None, rng)
     }
 
-    /// [`Self::set_shuffle`] that also keeps everything before play-order position `keep`, which
-    /// must be the start of a block, when it is further than the current block.
+    /// [`Self::set_shuffle`] that also keeps the songs between the current block and play-order
+    /// position `keep`, which must be the start of a block, next. So `order` need not be the
+    /// identity after switching off: see [`Self::take_over_order`].
     #[must_use]
     pub fn set_shuffle_after<R: Rng + ?Sized>(
         s: &QueueState,
@@ -592,8 +595,19 @@ impl QueueOps {
             push_blocks(&mut order, &s.entries, &heads);
             (order.into(), s.cursor)
         } else {
-            let current = s.cursor_pos().map_or(-1, |c| to_isize(s.order[c]));
-            ((0..s.entries.len()).collect(), current)
+            let next = s.after_current_block()..keep.unwrap_or(0);
+            let next = s.order.get(next).unwrap_or_default();
+            let mut order: Vec<usize> = (0..s.entries.len()).collect();
+            order.retain(|i| !next.contains(i));
+            let position = |order: &[usize], pos: usize| {
+                let index = s.order[pos];
+                order.iter().position(|&i| i == index).unwrap_or_default()
+            };
+            let cursor = s.cursor_pos();
+            let insert = cursor.map_or(0, |c| position(&order, s.block_end(c)) + 1);
+            order.splice(insert..insert, next.iter().copied());
+            let cursor = cursor.map_or(-1, |c| to_isize(position(&order, c)));
+            (order.into(), cursor)
         };
         QueueState {
             shuffle: on,
@@ -602,6 +616,19 @@ impl QueueOps {
             play_next_offset: 0,
             content_version: s.content_version + 1,
             ..s.clone()
+        }
+    }
+
+    /// Makes the play order the insertion order.
+    #[must_use]
+    pub fn take_over_order(s: QueueState) -> QueueState {
+        if s.order.iter().enumerate().all(|(pos, &index)| pos == index) {
+            return s;
+        }
+        QueueState {
+            entries: s.order.iter().map(|&i| s.entries[i].clone()).collect(),
+            order: (0..s.order.len()).collect(),
+            ..s
         }
     }
 

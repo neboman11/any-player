@@ -153,7 +153,8 @@ fn navigate_every_page_and_dialog_with_fake_engine() {
                     &ui,
                     "Server already has synced data - choose which side to keep.",
                 );
-                ui.invoke_action("sync-resolve".into(), "".into(), 2);
+                let question = ui.get_sync_question();
+                ui.invoke_action("sync-resolve".into(), question, 2);
             }
             19 => {
                 // Actions run on Tokio tasks: wait for Resolve to finish before

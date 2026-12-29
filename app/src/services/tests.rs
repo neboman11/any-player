@@ -343,3 +343,43 @@ async fn slow_device_list_delays_neither_startup_nor_settings() {
         .expect("the list must arrive")
         .unwrap();
 }
+#[tokio::test]
+async fn the_audio_cache_can_tell_libraries_and_accounts_apart() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"MediaContainer": {}})),
+        )
+        .mount(&server)
+        .await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = ap_store::paths::Paths::rooted(temp.path());
+    let secrets = Arc::new(Secrets::new(Arc::new(MemoryBackend::new())));
+    let (services, _) = crate::startup::boot(&paths, secrets, no_audio())
+        .await
+        .unwrap();
+    let mut track = ap_model::Track::new("7", "Song", "Artist", SourceType::Plex);
+    track.url = Some(format!("{}/7.mp3", server.uri()));
+    let mut seen = vec![];
+    for (path, secret) in [
+        ("/one", "FAKE-A"),
+        ("/one/", "FAKE-A"),
+        ("/two", "FAKE-A"),
+        ("/one", "FAKE-B"),
+    ] {
+        let form = ProviderForm {
+            source: SourceType::Plex,
+            url: server.uri() + path,
+            secret: secret.into(),
+            page_size: 300,
+            self_signed: false,
+        };
+        let connect = ProvidersCommand::Connect(form);
+        services.providers.providers(connect).await.unwrap();
+        let request = services.providers.resolve(&track).await.unwrap();
+        assert!(!request.connection.contains("FAKE"));
+        seen.push(request.connection);
+    }
+    assert_eq!(seen[0], seen[1], "the same connection");
+    assert!(seen[0] != seen[2] && seen[0] != seen[3] && seen[2] != seen[3]);
+}

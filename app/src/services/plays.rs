@@ -85,7 +85,7 @@ fn to_play(id: String, event: &ListeningEvent) -> Play {
         album: track.album.clone(),
         duration_ms: event.duration_ms,
         image_url: if track.source == SourceType::Spotify {
-            track.without_credentials().image_url.clone()
+            track.for_sharing().image_url.clone()
         } else {
             None
         },
@@ -104,26 +104,27 @@ mod tests {
     #[test]
     fn album_art_is_sent_only_for_spotify() {
         let at = SystemTime::UNIX_EPOCH;
+        let event = |track| ListeningEvent {
+            track: Arc::new(track),
+            started_at: at,
+            ended_at: at + Duration::from_secs(30),
+            duration_ms: None,
+            listened: Duration::from_secs(30),
+            finalized: true,
+        };
         for source in [SourceType::Spotify, SourceType::Plex, SourceType::Jellyfin] {
             let mut track = ap_model::Track::new("id", "Title", "Artist", source);
-            let image = "https://example.invalid/art?token=secret";
+            let image = "https://example.invalid/art";
             track.image_url = Some(image.into());
             track.url = Some("https://example.invalid/stream?token=secret".into());
-            let play = to_play(
-                "id".into(),
-                &ListeningEvent {
-                    track: Arc::new(track),
-                    started_at: at,
-                    ended_at: at + Duration::from_secs(30),
-                    duration_ms: None,
-                    listened: Duration::from_secs(30),
-                    finalized: true,
-                },
-            );
+            let play = to_play("id".into(), &event(track.clone()));
             assert_eq!(
                 play.image_url.as_deref(),
                 (source == SourceType::Spotify).then_some(image)
             );
+            track.image_url = Some("https://example.invalid/art?token=secret".into());
+            let private = to_play("id".into(), &event(track));
+            assert_eq!(private.image_url, None, "it needs a credential");
         }
     }
 }

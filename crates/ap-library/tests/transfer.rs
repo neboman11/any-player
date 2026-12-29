@@ -651,7 +651,7 @@ async fn sync_export_import_and_base_record_share_one_writer_transaction() {
                 r#"{{"export_version":1,"provider_configs":{providers},"custom_playlists":{rows}}}"#
             ))
             .unwrap();
-            let summary = import_json_conn(c, &file, MergePolicy::ReplaceAll, false)
+            let summary = import_json_conn(c, &file, MergePolicy::ReplaceAll, false, &[])
                 .map_err(|e| ap_store::StoreError::Invalid(e.to_string()))?;
             assert_eq!(summary.playlists_updated, 1);
             assert_eq!(
@@ -677,7 +677,7 @@ async fn sync_export_import_and_base_record_share_one_writer_transaction() {
             let file =
                 ap_model::json::JsonElement::parse(r#"{"export_version":1,"provider_configs":{}}"#)
                     .unwrap();
-            import_json_conn(c, &file, MergePolicy::ReplaceAll, false)
+            import_json_conn(c, &file, MergePolicy::ReplaceAll, false, &[])
                 .map_err(|e| ap_store::StoreError::Invalid(e.to_string()))?;
             c.execute(
                 "UPDATE settings SET value='2' WHERE key='test.sync.base'",
@@ -1429,4 +1429,55 @@ async fn received_server_address_without_credentials_keeps_the_working_one() {
         .await
         .unwrap();
     assert_eq!(url(), "https://other");
+}
+#[tokio::test]
+async fn exports_leave_out_addresses_that_need_a_credential_and_imports_keep_them() {
+    let (_dir, db) = database().await;
+    let service = TransferService::new(db.clone(), Arc::new(Connections::default()));
+    let mut data = sample();
+    data.playlist_tracks[0].url = Some("http://files/a.mp3?token=FAKE-TOKEN".into());
+    data.playlist_tracks[0].image_url = Some("http://files/a.jpg?token=FAKE-TOKEN".into());
+    let stored = data.playlist_tracks[0].clone();
+    service
+        .import_data(data, MergePolicy::ReplaceAll, false, "import", true)
+        .await
+        .unwrap();
+    let mut song = ap_model::Track::new("song", "Song", "Artist", SourceType::Plex);
+    song.url.clone_from(&stored.url);
+    song.image_url = Some("http://plex/a.jpg?foo=FAKE-TOKEN&w=1".into());
+    let playback = PlaybackStatus {
+        state: PlaybackStateType::Paused,
+        shuffle: false,
+        repeat_mode: RepeatMode::Off,
+        volume: 50,
+        current_track: Some(song.clone()),
+        position: 0,
+        duration: 0,
+        queue: vec![song.clone()],
+        ordered_queue: vec![song],
+        error_message: None,
+    };
+    let state = service
+        .export_state(ExportMode::Portable, None, Some(playback), "test")
+        .await
+        .unwrap();
+    let config = service.export_config().await.unwrap();
+    for file in [&state, &config] {
+        assert!(!file.contains("FAKE-TOKEN"), "{file}");
+    }
+    assert!(state.contains("http://plex/a.jpg?w=1"));
+    // The addresses go on working here, also when the files come back.
+    let state = service.import_state(&state, MergePolicy::ReplaceAll, None, false);
+    state.await.unwrap();
+    let config = service.import_config(&config, MergePolicy::ReplaceAll, false);
+    config.await.unwrap();
+    let tracks = service.snapshot().await.unwrap().playlist_tracks;
+    let track = tracks
+        .iter()
+        .find(|t| t.track_id == stored.track_id)
+        .unwrap();
+    assert_eq!(
+        (&track.url, &track.image_url),
+        (&stored.url, &stored.image_url)
+    );
 }

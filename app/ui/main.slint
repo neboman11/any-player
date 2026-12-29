@@ -289,6 +289,16 @@ export component MainWindow inherits Window {
     in-out property <string> sync-status;
     in-out property <bool> sync-conflict;
     in-out property <bool> sync-overwrite;
+    // The number of the question in the dialog, and of the last one that was answered.
+    in-out property <string> sync-question;
+    in-out property <string> sync-answered;
+    // The question replaced another one. A second click meant for that one must not answer it.
+    in-out property <bool> sync-question-changed;
+    in-out property <bool> sync-question-new;
+    function answer-sync(choice: int) {
+        if !root.sync-question-new {root.sync-answered = root.sync-question; root.action("sync-resolve", root.sync-question, choice);}
+    }
+    Timer {interval:1s;running:root.sync-question-new;triggered=>{root.sync-question-new=false;}}
     in-out property <bool> sync-app: true;
     in-out property <bool> sync-playlists: true;
     in-out property <bool> sync-providers: true;
@@ -345,7 +355,7 @@ export component MainWindow inherits Window {
 
     keyboard-scope := FocusScope {
         capture-key-pressed(event) => {
-            if event.text == Key.Escape {root.dialog="";if root.sync-conflict || root.sync-overwrite {root.action("sync-resolve","",2);}return accept;}
+            if event.text == Key.Escape {root.dialog="";if root.sync-conflict || root.sync-overwrite {root.answer-sync(2);}return accept;}
             return reject;
         }
         key-pressed(event) => {
@@ -738,9 +748,10 @@ export component MainWindow inherits Window {
                 padding:20px;spacing:12px;
                 if root.sync-conflict || root.sync-overwrite: VerticalLayout {
                     Label {text:root.sync-conflict?"Server already has synced data - choose which side to keep.":"Confirm playlist overwrite";wrap:word-wrap;}
-                    Button {text:root.sync-conflict?"Keep server data":"Continue";clicked=>{root.action("sync-resolve","",0);}}
-                    Button {text:"Keep this device's playlists";clicked=>{root.action("sync-resolve","",1);}}
-                    Button {text:"Cancel";clicked=>{root.action("sync-resolve","",2);}}
+                    if root.sync-question-changed: Label {text:"The data has changed since you were asked. Please choose again.";wrap:word-wrap;}
+                    Button {text:root.sync-conflict?"Keep server data":"Continue";enabled:!root.sync-question-new;clicked=>{root.answer-sync(0);}}
+                    Button {text:"Keep this device's playlists";enabled:!root.sync-question-new;clicked=>{root.answer-sync(1);}}
+                    Button {text:"Cancel";enabled:!root.sync-question-new;clicked=>{root.answer-sync(2);}}
                 }
                 if root.dialog == "create" || root.dialog == "edit": VerticalLayout {
                     Label {text:root.dialog=="create"?"Create New Playlist":"Edit Playlist";font-size:24px;}

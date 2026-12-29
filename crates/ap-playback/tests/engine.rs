@@ -1785,3 +1785,117 @@ async fn another_copy_that_comes_too_late_changes_nothing() {
     assert_eq!(r.upcoming(), ["a", "c", "d"]);
     assert_eq!(r.local.load_count(), 1, "b plays on");
 }
+
+/// a, b, c, d, e, f with d linked to e when `linked`, shuffled so that d is next after a, and its
+/// break playing. x was added during the break.
+async fn in_break_before_shuffled_d(linked: bool) -> Rig {
+    let links: &[usize] = if linked { &[3] } else { &[] };
+    let r = Rig::linked(
+        songs(["a", "b", "c", "d", "e", "f"]),
+        links,
+        RepeatMode::Off,
+    )
+    .await;
+    r.engine.set_shuffle(true, ChangeOrigin::User);
+    settle().await;
+    while r.upcoming()[0] != "d" {
+        r.engine.set_shuffle(false, ChangeOrigin::User);
+        r.engine.set_shuffle(true, ChangeOrigin::User);
+        settle().await;
+    }
+    r.pending_break(4).await;
+    r.start_break().await;
+    r.add("x").await;
+    assert!(r.in_break());
+    r
+}
+#[tokio::test(start_paused = true)]
+async fn shuffle_off_during_a_break_skips_no_song() {
+    for linked in [true, false] {
+        let upcoming: &[&str] = if linked {
+            &["d", "e", "x", "b", "c", "f"]
+        } else {
+            &["d", "x", "b", "c", "e", "f"]
+        };
+        for origin in [ChangeOrigin::User, ChangeOrigin::Sync] {
+            let r = in_break_before_shuffled_d(linked).await;
+            let before = r.engine.queue().borrow().clone();
+            r.engine.set_shuffle(false, origin);
+            settle().await;
+            assert!(r.in_break());
+            assert_eq!(r.current(), "a");
+            assert_eq!(r.upcoming(), upcoming, "{origin:?}");
+            let queue = r.engine.queue().borrow().clone();
+            let sent: Vec<_> = queue.entries.iter().map(|e| e.track.id.as_str()).collect();
+            if origin == ChangeOrigin::User {
+                // What other devices are told to play is the same.
+                assert_eq!(sent[1..], *upcoming);
+            } else {
+                assert_eq!(queue.entries, before.entries, "it came from there");
+            }
+            assert_eq!(queue.links().len(), usize::from(linked));
+            // Added songs stack behind the first one, and the break leads to d.
+            r.add("y").await;
+            r.start_item(4).await;
+            assert_eq!(r.current(), "d");
+            let mut rest = upcoming[1..].to_vec();
+            rest.insert(if linked { 2 } else { 1 }, "y");
+            assert_eq!(r.upcoming(), rest, "{origin:?}");
+        }
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn shuffle_off_during_a_break_keeps_songs_before_an_earlier_one() {
+    // d is before f in the playlist, and f plays.
+    let mut shuffled = QueueOps::replace_linked(
+        &QueueState::default(),
+        songs(["a", "b", "c", "d", "e", "f"]),
+        &[3].into(),
+        Start {
+            index: 5,
+            random: false,
+            at_block_head: true,
+        },
+        &mut rand::rng(),
+    );
+    shuffled.shuffle = true;
+    shuffled.order = [5, 3, 4, 0, 1, 2].into();
+    shuffled.cursor = 0;
+    let memory = Arc::new(Memory::default());
+    *memory.queue.lock().unwrap() = shuffled;
+    memory.settings.lock().unwrap().shuffle = true;
+    let r = Rig::new(memory).await;
+    r.play().await;
+    r.pending_break(4).await;
+    r.start_break().await;
+    r.engine.set_shuffle(false, ChangeOrigin::User);
+    settle().await;
+    assert_eq!(r.current(), "f");
+    assert_eq!(
+        r.upcoming(),
+        ["d", "e"],
+        "the others are before f, as always"
+    );
+    r.start_item(4).await;
+    assert_eq!(r.upcoming(), ["e"]);
+}
+#[tokio::test(start_paused = true)]
+async fn seek_reaches_only_the_break_or_song_it_was_meant_for() {
+    let r = in_break_before_b(&[]).await;
+    let position = || r.local.position.load(Ordering::Relaxed);
+    let dj = || ItemKey::Break("dj".into());
+    r.local.position.store(0, Ordering::Relaxed);
+    r.engine.seek_item(ItemKey::Song(1), 30_000);
+    settle().await;
+    assert_eq!(position(), 0, "song a is over");
+    r.engine.seek_item(dj(), 7_500);
+    settle().await;
+    assert_eq!(position(), 7_500);
+    r.engine.seek(8_000, ChangeOrigin::User);
+    settle().await;
+    assert_eq!(position(), 8_000);
+    r.start_item(2).await;
+    r.engine.seek_item(dj(), 1_000);
+    settle().await;
+    assert_eq!(position(), 8_000, "the break is over");
+}

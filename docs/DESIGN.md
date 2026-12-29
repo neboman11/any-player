@@ -140,7 +140,8 @@ These are Rust ports of Android `:core:model`. Serde shapes must match Android's
   - `replace(tracks, start, random_start)`.
   - `play_next`: stacks after the current block in both insertion order and play order.
   - `advance`, `back`, `jump_to_uid`.
-  - `set_shuffle`: preserves the current block and its history; disabling restores insertion order.
+  - `set_shuffle`: preserves the current block and its history; disabling restores insertion order. During an AI DJ
+    break the announced block and the songs added after it stay next both ways (`set_shuffle_after`).
   - Only changes to entries or order bump `content_version`.
   - Repeat ALL wraps. Repeat ONE of a single song is delegated to the backend; a block of two or more songs is
     repeated by the engine, which loads it again after its last song.
@@ -181,8 +182,11 @@ duplicate occurrences match in order. Building a queue arranges blocks without c
 the saved playlist order. Starting or jumping selects the block start, shuffle moves
 blocks, skip advances to the next block, previous from a later song returns to its
 start, and repeat one repeats the block. Play-next additions stack after the current
-block, or after the announced block while an AI DJ break plays; shuffling during the break
-keeps the announced block and these additions next. Breaks fall at block boundaries and run windows
+block, or after the announced block while an AI DJ break plays. Switching shuffle on or off
+during the break keeps the announced block and these additions next; the other songs get the
+order that the switch gives them. After switching off, that order becomes the insertion order, so
+that other devices play the same; when another device switched it off, only the play order here
+changes. Breaks fall at block boundaries and run windows
 do not split a block.
 
 An edit never restarts or cuts a block that has started, also when the player enters it
@@ -314,6 +318,8 @@ Rules for the new columns:
 
 - Jellyfin auth travels in headers that are added at request time.
 - Plex `X-Plex-Token` is stripped from `url` and `image_url` before persisting and re-added when the request is made.
+- Parameters that are not known, such as `token`, stay here, because the address needs them. They do not leave the
+  device (§9.6).
 
 **Write rules**
 
@@ -390,7 +396,8 @@ Retry policy is `execute_retrying`, a port of Android `retrying`:
 
 **Plex**
 
-- Header `X-Plex-Token` (not in the URL) and `Accept: application/json`.
+- Header `X-Plex-Token` (not in the URL) and `Accept: application/json`. A user name and password in the server address
+  are for a proxy in front of the server and go with every request as HTTP Basic auth; stored addresses do not have them.
 - Endpoints: `/identity`, `/playlists/all?type=15`, and paged `/playlists/{id}/items` (`X-Plex-Container-Start` and `-Size`).
 - Search: `/search?query=&limit=50`.
 - Stream: `{base}{Media[0].Part[0].key}`. When `Media[0].audioCodec` is not supported locally (opus), use the universal
@@ -486,12 +493,19 @@ This is a port of Android `SpotifyBackend`, `SpotifyPlayerApi` and `SpotifyDevic
     - Stopped with at most 250 ms (`END_MARGIN_MS`) left, or, once the calculated end is reached, stopped at the start
       or at an unknown song: the run has ended.
     - Stopped anywhere else: the user paused.
-    - Still playing: ask again at the corrected end, so a song that runs late is not cut.
+    - Still playing, however little is left: ask again, so a song that runs late is not cut.
     - Autoplay or no report after the end: pause the device, then the run has ended.
-    - A request or pause that fails is repeated.
+    - A request that fails in the last 5 s, or a pause that fails at the end, is repeated after 250 ms, from the fourth
+      time on after twice as long as before, up to 30 s, until it succeeds or a new command replaces it. The run ends
+      once. An earlier poll that fails stops playback with an error.
   - A new run, seek, pause or resume makes a running question void.
-  - When a song follows on the device that must not play (after an edit, or in an adopted list), pause at
-    `remaining - 300 ms` (`END_LEAD_MS`), force a poll, then emit `RunEnded`.
+  - Only when a song follows on the device that must not play (after an edit, or in an adopted list), the device is
+    asked 300 ms (`END_LEAD_MS`) before the end. If it reports at most 400 ms left, it is paused and the run has ended.
+    That costs up to the last 400 ms of the song.
+  - Near the end of a song (the last 12 s, or its second half if that is shorter) the device can have gone on without a
+    report. A seek, Repeat ONE and a switch to another copy ask it first. If it is at another song, that one is reported
+    and the command is dropped. Without an answer a seek is dropped, and the others wait for the next report. Between
+    the answer and the command the device can still go on.
   - Changes inside the loaded prefix trigger a run reload debounced by 300 ms, except while a block plays or is next:
     then the run ends before the change. Volume writes are debounced by 300 ms.
   - A song of the list picked on the device behind that boundary is followed. The device got there by itself when no
@@ -534,7 +548,9 @@ HttpSource (range reads + read-ahead + disk cache) → symphonia FormatReader/De
 - Reads with HTTP Range requests (`bytes=a-b`, 256 KiB chunks) on its own blocking HTTP client in the decoder thread.
   Headers come from `stream_request`.
 - Read-ahead keeps up to 2 MiB in memory.
-- Fully downloaded files are kept in `audio_cache/` under a key of source, server and track id (sha256 filename). The cache
+- Fully downloaded files are kept in `audio_cache/` under a key of source, track id, origin and connection (sha256
+  filename). The connection is a hash of the configured server address with its path, the user name in it, and the
+  account: the user id for Jellyfin, the token for Plex. A new Plex token therefore loads the songs again. The cache
   is LRU with a 500 MiB limit, and its index lives in the cache directory.
 - When the server ignores Range (no 206), the source falls back to sequential streaming and seeks forward by skipping.
 - Prefetch: when the current item is within 30 s of its end, the next LOCAL item's first 1 MiB is fetched; the whole
@@ -575,8 +591,11 @@ HttpSource (range reads + read-ahead + disk cache) → symphonia FormatReader/De
   position.
 - One thread makes all calls into the sound system: listing, checking, opening and closing. The decoder never waits
   for it, so pause, seek and stop work while a call takes long. The present output plays on until the new one is
-  open. A system that opens only one output at a time gets the present one closed first. Seeks and new songs keep the
-  open output. On Windows, opening a device and reading its format is one step.
+  open. If opening fails, for whatever reason, the present one is closed and opening is tried once more, because some
+  systems open only one output at a time. Seeks and new songs keep the open output.
+- A replaced output is switched off for good before the next one starts. If its callback is still running after 100 ms,
+  the next one stays silent until that has returned or the stream is closed. Pause, seek and stop work meanwhile.
+- On Windows, opening a device and reading its format is one step.
 - Seek and Repeat ONE name the song they were meant for, and are dropped when it has ended.
 - An "Output device" picker lives in Settings → General.
 
@@ -647,8 +666,10 @@ The behavior follows Android §5.5 point by point:
     that is already playing.
 - **Connect** (Settings button):
   - Persist the target and token.
-  - Take a snapshot. If the server already has data, set `conflict_pending` and show the choice dialog
-    ("Server already has synced data - choose which side to keep."). Otherwise push local and confirm.
+  - Take a snapshot. Playlists that are the same on both sides are recorded as agreed, and settings and server addresses
+    that are the same need no choice either. If the server has other playlists, a queue, or other settings or addresses,
+    set `conflict_pending` and show the choice dialog ("Server already has synced data - choose which side to keep.").
+    Otherwise push local and confirm.
   - Cancel stops realtime updates and pushes until the next Connect or app start.
 - **Pull** (Settings button): when local playlists exist and playlist sync is on, ask "Confirm playlist overwrite"
   with three choices: Continue / Keep this device's playlists / Cancel.
@@ -669,6 +690,10 @@ The behavior follows Android §5.5 point by point:
     - Keep local goes the same way, also when it is chosen on connecting: the server must be readable and missing
       pairs are copied back first. Until then nothing is uploaded, and the status says that the choice waits.
   - Provider configuration is pushed on Connect and whenever a provider's URL changes.
+- **Questions:** every question has a number (`SyncUiState::question`), and another one as soon as it is about other
+  data. The window sends the number of the question it shows with the answer. The sync engine ignores an answer with
+  another number. A question on the screen stays until it is answered; if another one has replaced it, that one is then
+  shown with a note, and its buttons work after one second, so that a double click does not answer it.
 - **Realtime events:**
   - `app_state` events fetch `/v1/state/app-state`, falling back to the snapshot.
   - Other namespaces fetch the snapshot and apply only that namespace.
@@ -683,8 +708,9 @@ The behavior follows Android §5.5 point by point:
 `{state: "playing"|"paused"|"stopped", shuffle, repeat_mode: "off"|"one"|"all", volume, position, duration, current_track?, queue?, queue_links?, current_queue_index?}`.
 
 - `queue` is insertion order and is omitted when empty. `current_track` is omitted when there is none.
-- Tracks use the Android JSON shape (§5), without credentials in `url` and `imageUrl` (§9.6). Received addresses do not
-  replace those of the same songs in the local queue, and other details of the same songs restart nothing.
+- Tracks use the Android JSON shape (§5), without credentials in `url` and `imageUrl` (§9.6). The usable
+  addresses of the same songs in the local queue stay, unless the received one leads to the connected server of that
+  source. Other details of the same songs restart nothing.
 - `queue_links` goes with `queue`, also when empty: `[{index, first_source, first_track_id, second_source,
   second_track_id}]`, where `index` is the first song's place in `queue`. Items that do not match the queue are ignored,
   also when an id is not a string or `index` is not a whole number in plain digits.
@@ -734,6 +760,7 @@ seek when |Δ| > 2500 ms → play/pause.
     - Connecting to an account without playlists: upload.
     - The user has answered for exactly these two versions: do that. Any change of either side makes the answer void.
     - The server lost all playlists: ask.
+    - No base, and only artwork addresses of songs differ: record the base.
     - No base: import without local playlists, else ask.
     - Only one side changed: upload or import.
     - Both changed: ask. Only when neither side nor the base has pairs and no question is open, a realtime event or a
@@ -742,17 +769,29 @@ seek when |Δ| > 2500 ms → play/pause.
     failed upload, a lost reply and a restart. "Not now" keeps these two versions from being asked about again, except
     after Pull in Settings.
   - "Use server" for playlists imports playlists only.
+  - An import keeps the stream and artwork addresses that the same songs have in the same playlist here, unless the
+    received one leads to the connected server. This also holds for imported files. The picture of the playlist itself
+    is taken as received.
   - While a question is open, playlist sync pauses with the status "Playlist sync paused: confirm in Settings". Other
     data goes on.
 
 ### 9.6 Credentials
 
-No credential of a media server leaves the device in sync data or exported files. `ap-model::credentials` removes the
-user name and password of an address and the parameters `X-Plex-Token`, `X-Emby-Token`, `X-MediaBrowser-Token`,
-`api_key`, `apikey` and `access_token`, in any case and also when they are encoded or nested. Server addresses also lose
-their query and fragment. Received data and imported files are cleaned the same way. Artwork and streams are requested
-with the credentials of the connected provider. Data that is already on the server is replaced by the next normal
-upload, not by one of its own.
+No credential of an address leaves the device in sync data, play history or exported files. `ap-model::credentials`
+has two forms of an address.
+
+For use on this device it removes the user name and password of an address and the parameters `X-Plex-Token`,
+`X-Emby-Token`, `X-MediaBrowser-Token`, `api_key`, `apikey` and `access_token`, in any case and also when they are
+encoded or nested. Received data and imported files are cleaned the same way.
+
+Before an address leaves the device it also loses the fragment and every parameter that is not on a list of harmless
+ones (sizes, formats and what Jellyfin and Plex need to find a stream or picture). If a removed one is a credential that
+the receiver cannot add itself, such as `token` or a signature, the address is left out. The receiver can add those of
+Jellyfin and Plex for songs of these sources and for pictures of playlists. Stored plays are checked again when they are
+uploaded. Server addresses lose their whole query and fragment.
+
+Artwork and streams are requested with the credentials of the connected provider. Data that is already on the server
+is replaced by the next normal upload, not by one of its own.
 
 ## 10. File and wire formats
 

@@ -174,6 +174,7 @@ impl DemoServices {
         Self {
             provider_seed: library.clone(),
             playback: watch::channel(PlaybackSnapshot {
+                active_break: None,
                 queue,
                 playing: false,
                 buffering: false,
@@ -373,13 +374,10 @@ impl PlaybackPort for DemoServices {
                     s.position_ms = 0;
                     s.playing = true;
                 }
-                PlaybackCommand::Seek(ms) => {
-                    s.position_ms = ms.max(0).min(
-                        s.queue
-                            .current()
-                            .and_then(|e| e.track.duration_ms)
-                            .unwrap_or(i64::MAX),
-                    );
+                PlaybackCommand::Seek(item, ms) => {
+                    if s.item() == Some(item) {
+                        s.position_ms = ms.max(0).min(s.duration().unwrap_or(i64::MAX));
+                    }
                 }
                 PlaybackCommand::Volume(volume) => s.volume = volume.min(100),
                 PlaybackCommand::Shuffle => {
@@ -918,14 +916,17 @@ impl SyncPort for DemoServices {
                 }
             }
             SyncCommand::Connect => {
+                s.question += 1;
                 s.conflict = true;
                 s.status = "Server already has synced data - choose which side to keep.".into();
             }
             SyncCommand::Pull => {
+                s.question += 1;
                 s.overwrite = true;
                 s.status = "Confirm playlist overwrite".into();
             }
-            SyncCommand::Resolve(choice) => {
+            SyncCommand::Resolve { question, .. } if question != s.question => {}
+            SyncCommand::Resolve { choice, .. } => {
                 s.conflict = false;
                 s.overwrite = false;
                 s.connected = !matches!(choice, SyncChoice::Cancel);

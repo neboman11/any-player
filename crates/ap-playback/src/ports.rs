@@ -74,6 +74,9 @@ pub struct StreamRequest {
     /// Accept invalid/self-signed TLS certificates for this request. Only set when the user
     /// enabled "Allow self-signed certificate" for the connection (design §7, Plex).
     pub allow_invalid_certs: bool,
+    /// Tells the configured server and account from others, for the audio cache. Holds no secret;
+    /// empty without a connection.
+    pub connection: String,
 }
 
 /// Resolves a track to its stream request (ap-providers `stream_request`).

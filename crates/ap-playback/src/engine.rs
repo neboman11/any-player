@@ -74,7 +74,8 @@ enum Command {
     Next,
     Previous,
     /// The entry that was shown when the user sought.
-    Seek(i64, ChangeOrigin, Option<u64>),
+    /// A seek by the user names the item that was on the screen.
+    Seek(i64, ChangeOrigin, Option<ItemKey>),
     SetVolume(i32, ChangeOrigin),
     SetShuffle(bool, ChangeOrigin),
     SetRepeat(RepeatMode, ChangeOrigin),
@@ -298,10 +299,17 @@ impl Engine {
     }
 
     pub fn seek(&self, position_ms: i64, origin: ChangeOrigin) {
-        // Synced positions belong to the queue that was sent just before.
-        let shown = self.player.borrow().current_uid;
-        let shown = shown.filter(|_| origin == ChangeOrigin::User);
+        let shown = match origin {
+            ChangeOrigin::User => self.player.borrow().item(),
+            // Synced positions belong to the queue that was sent just before.
+            _ => None,
+        };
         self.send(Command::Seek(position_ms, origin, shown));
+    }
+
+    /// A seek by the user in `item`, which is dropped once something else plays.
+    pub fn seek_item(&self, item: ItemKey, position_ms: i64) {
+        self.send(Command::Seek(position_ms, ChangeOrigin::User, Some(item)));
     }
 
     pub fn set_volume(&self, percent: i32, origin: ChangeOrigin) {
@@ -951,8 +959,8 @@ impl Core {
             Command::Toggle => self.user_play(),
             Command::Next => self.advance(Advance::Skip),
             Command::Previous => self.previous(),
-            // The song that was on the screen can have ended since.
-            Command::Seek(_, _, Some(shown)) if self.p.current_uid != Some(shown) => {}
+            // What was on the screen can have ended since.
+            Command::Seek(_, _, shown @ Some(_)) if shown != self.desired_key() => {}
             Command::Seek(ms, origin, _) => self.seek(ms, origin),
             Command::SetVolume(percent, origin) => {
                 self.p.volume = percent.clamp(0, 100);
@@ -966,7 +974,12 @@ impl Core {
                     .filter(|_| self.p.active_break.is_some())
                     .and_then(|uid| self.q.order_pos_of_uid(uid))
                     .map(|pos| self.q.block_end(pos) + 1 + self.break_added);
-                let next = QueueOps::set_shuffle_after(&self.q, on, announced, &mut self.rng);
+                let mut next = QueueOps::set_shuffle_after(&self.q, on, announced, &mut self.rng);
+                if !on && origin != ChangeOrigin::Sync {
+                    // Other devices play the queue in insertion order. One that switched shuffle
+                    // off itself has sent its own, which stays.
+                    next = QueueOps::take_over_order(next);
+                }
                 if next != self.q {
                     // The player may already be moving on to this block.
                     self.next_before_shuffle = self

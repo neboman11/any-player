@@ -428,6 +428,7 @@ impl LocalBackend {
                     audible: None,
                     loaded: VecDeque::new(),
                     waiting: None,
+                    retired: vec![],
                     settled: vec![],
                 };
                 worker.run(&rx);
@@ -905,9 +906,10 @@ impl Decoded {
         }
     }
 }
-/// The same song id means something else on another server.
+/// The same song id means something else on another server or for another account.
 fn cache_key(request: &StreamRequest, key: &str) -> String {
-    format!("{key}@{}", request.url.origin().ascii_serialization())
+    let origin = request.url.origin().ascii_serialization();
+    format!("{key}@{origin}#{}", request.connection)
 }
 /// Where to start, at `Worker::index`, once there is an output.
 struct Waiting {
@@ -950,8 +952,10 @@ struct Worker {
     audible: Option<Arc<Mutex<Option<ItemKey>>>>,
     /// The items opened for the present output that can still be heard, with their numbers.
     loaded: VecDeque<(u64, ItemKey)>,
-    /// Set until there is an output. Commands apply to it meanwhile.
+    /// Set until there is an output that may start. Commands apply to it meanwhile.
     waiting: Option<Waiting>,
+    /// Closed outputs whose last callback had not returned. Nothing starts while one is running.
+    retired: Vec<Arc<AtomicBool>>,
     /// Who waits for [`Command::Settled`].
     settled: Vec<oneshot::Sender<()>>,
 }
@@ -965,9 +969,9 @@ impl Worker {
     fn halt(&mut self) -> (Option<ItemKey>, bool) {
         let playing = self.shared.playing.swap(false, Ordering::SeqCst);
         let playing = self.waiting.as_ref().map_or(playing, |w| w.play);
-        if self.output.as_ref().is_some_and(|output| !output.is_idle()) {
-            // Its callback hangs, so it can play nothing any more.
-            self.close_output();
+        if let Some(output) = self.output.take_if(|output| !output.is_idle()) {
+            // Its callback hangs.
+            self.retired.extend(output.retire());
         }
         let audible = self.audible.take();
         let known = audible.and_then(|a| a.lock().expect("audible item poisoned").take());
@@ -975,7 +979,7 @@ impl Worker {
     }
     fn close_output(&mut self) {
         if let Some(output) = self.output.take() {
-            output.disable();
+            self.retired.extend(output.retire());
         }
     }
     fn stop(&mut self) {
@@ -1207,6 +1211,12 @@ impl Worker {
         self.start_waiting()
     }
     fn start_waiting(&mut self) -> Result<(), LocalError> {
+        self.retired
+            .retain(|running| running.load(Ordering::SeqCst));
+        if !self.retired.is_empty() {
+            // Two outputs must not read at once. The loop tries again.
+            return Ok(());
+        }
         let Some(waiting) = self.waiting.take() else {
             return Ok(());
         };
@@ -1248,6 +1258,7 @@ impl Worker {
                 if self.waiting.is_none() {
                     self.switch_output(Some(output))?;
                 } else {
+                    self.close_output();
                     self.output = Some(output);
                     self.start_waiting()?;
                 }
@@ -1600,6 +1611,12 @@ impl Worker {
                 if let Err(error) = self.on_reply(reply) {
                     self.error(&error);
                 }
+            }
+            if self.output.is_some()
+                && self.waiting.is_some()
+                && let Err(error) = self.start_waiting()
+            {
+                self.error(&error);
             }
             if self.opening.is_none() {
                 for done in self.settled.drain(..) {

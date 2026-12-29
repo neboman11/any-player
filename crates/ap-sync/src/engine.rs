@@ -10,7 +10,8 @@ use ap_library::{
     transfer::{ImportSummary, MergePolicy, TransferService},
 };
 use ap_model::{
-    PlaybackStateType, RepeatMode, SongKey, SourceType, Track, json::JsonElement, signatures,
+    PlaybackStateType, RepeatMode, SongKey, SourceType, Track, credentials::keep_usable,
+    json::JsonElement, signatures,
 };
 use ap_playback::{Engine, state::ChangeOrigin};
 use ap_store::{
@@ -57,6 +58,9 @@ pub struct SyncUiState {
     pub conflict_pending: bool,
     pub playlist_confirmation_required: bool,
     pub playlist_sync_paused: bool,
+    /// Which question is open. It has another number once it is about something else, and only the
+    /// answer to the present one counts.
+    pub question: u64,
     pub confirmed: bool,
     pub in_progress: bool,
     pub realtime_connected: bool,
@@ -71,6 +75,7 @@ impl Default for SyncUiState {
             conflict_pending: false,
             playlist_confirmation_required: false,
             playlist_sync_paused: false,
+            question: 0,
             confirmed: false,
             in_progress: false,
             realtime_connected: false,
@@ -98,8 +103,9 @@ enum Command {
     Start,
     Connect,
     Pull,
-    Resolve(bool),
-    Dismiss,
+    /// The question that was answered, and whether to keep the local data.
+    Resolve(u64, bool),
+    Dismiss(u64),
     Local,
     Domains,
     Providers,
@@ -135,11 +141,13 @@ impl SyncEngine {
     pub fn pull(&self) {
         let _ = self.commands.send(Command::Pull);
     }
-    pub fn resolve_conflict(&self, use_local: bool) {
-        let _ = self.commands.send(Command::Resolve(use_local));
+    /// Answers the question with the number [`SyncUiState::question`]. An answer to an earlier one
+    /// changes nothing.
+    pub fn resolve_conflict(&self, question: u64, use_local: bool) {
+        let _ = self.commands.send(Command::Resolve(question, use_local));
     }
-    pub fn dismiss_conflict(&self) {
-        let _ = self.commands.send(Command::Dismiss);
+    pub fn dismiss_conflict(&self, question: u64) {
+        let _ = self.commands.send(Command::Dismiss(question));
     }
 }
 fn observe(
@@ -421,8 +429,11 @@ impl Actor {
                     self.pull_now(&target, false).await?;
                 }
             }
-            Command::Resolve(keep_local) => self.resolve(keep_local).await?,
-            Command::Dismiss => self.dismiss().await?,
+            Command::Resolve(question, _) | Command::Dismiss(question)
+                if question != self.state.borrow().question
+                    || (self.conflict.is_none() && self.question.is_none()) => {}
+            Command::Resolve(_, keep_local) => self.resolve(keep_local).await?,
+            Command::Dismiss(_) => self.dismiss().await?,
             Command::Local => {
                 if self.can_app() && self.selected().app_state {
                     self.app_due = Some(
@@ -468,21 +479,17 @@ impl Actor {
             .ok_or(SyncError::Unavailable)?
             .data;
         self.set_confirmed(Some(target.clone()));
-        if has_server_data(&snapshot, self.selected()) {
-            let playlists = if self.selected().playlists {
-                let remote = Remote::of(&snapshot).signature;
-                let (_, local) = self
-                    .deps
-                    .db
-                    .call(|c| playlist_merge::local_playlists(c))
-                    .await?;
-                Some(SyncSignatures { remote, local })
-            } else {
-                None
-            };
-            self.conflict = Some(Conflict { target, playlists });
-            self.state.send_modify(|s| s.conflict_pending = true);
-            self.status(CONFLICT);
+        let selected = self.selected();
+        let playlists = if selected.playlists {
+            self.compare_playlists(&target, &snapshot).await?
+        } else {
+            None
+        };
+        let has_playlists = field(&snapshot, "playlists")
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        if (has_playlists && playlists.is_some()) || self.other_data_differs(&snapshot).await? {
+            self.ask_about_all(Conflict { target, playlists });
         } else {
             self.conflict = None;
             self.state.send_modify(|s| s.conflict_pending = false);
@@ -494,6 +501,79 @@ impl Actor {
             });
         }
         Ok(())
+    }
+    /// Answers to earlier questions do not count any more.
+    fn new_question(&self) {
+        self.state.send_modify(|s| s.question += 1);
+    }
+    fn ask_about_all(&mut self, conflict: Conflict) {
+        self.conflict = Some(conflict);
+        self.new_question();
+        self.state.send_modify(|s| s.conflict_pending = true);
+        self.status(CONFLICT);
+    }
+    /// What a question about the playlists of an account is about; `None` when both sides hold the
+    /// same ones, which is recorded. Nothing else changes before the user has chosen.
+    async fn compare_playlists(
+        &mut self,
+        target: &SyncTarget,
+        snapshot: &JsonElement,
+    ) -> Result<Option<SyncSignatures>> {
+        let (key, remote) = (target.key(), Remote::of(snapshot));
+        let signature = remote.signature.clone();
+        let agreed = self
+            .deps
+            .db
+            .call(move |c| Ok(playlist_merge::agree_if_same(c, &key, &remote)));
+        if let Some(warnings) = agreed.await? {
+            if !warnings.is_empty() {
+                let summary = ImportSummary {
+                    warnings,
+                    ..ImportSummary::default()
+                };
+                self.finish_import(summary).await?;
+            }
+            return Ok(None);
+        }
+        let (_, local) = self
+            .deps
+            .db
+            .call(|c| playlist_merge::local_playlists(c))
+            .await?;
+        Ok(Some(SyncSignatures {
+            remote: signature,
+            local,
+        }))
+    }
+    /// Whether the account holds selected data other than playlists that needs a choice.
+    async fn other_data_differs(&self, snapshot: &JsonElement) -> Result<bool> {
+        let selected = self.selected();
+        if selected.app_state
+            && (decode_track(field(field(snapshot, "app_state"), "current_track")).is_some()
+                || !decode_queue(field(snapshot, "app_state")).tracks.is_empty())
+        {
+            return Ok(true);
+        }
+        for (domain, enabled) in [
+            (SyncDomain::Settings, selected.settings),
+            (
+                SyncDomain::ProviderConfiguration,
+                selected.provider_configuration,
+            ),
+        ] {
+            let remote = match domain {
+                SyncDomain::Settings => field(snapshot, "settings").clone(),
+                _ => provider_configuration(snapshot),
+            };
+            if enabled
+                && remote.as_object().is_some_and(|o| !o.is_empty())
+                && signatures::settings(&remote)
+                    != signatures::settings(&self.export(domain).await?)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     async fn dismiss(&mut self) -> Result<()> {
         if !self.state.borrow().conflict_pending && self.state.borrow().playlist_sync_paused {
@@ -511,6 +591,7 @@ impl Actor {
         self.startup_due = None;
         self.set_confirmed(None);
         self.conflict = None;
+        self.new_question();
         self.choice = None;
         self.close_socket();
         self.socket_due = None;
@@ -796,12 +877,10 @@ impl Actor {
             let lc = base.as_ref().is_some_and(|b| b.local != ls);
             let rc = base.as_ref().is_some_and(|b| b.remote != rs);
             if apply.merge && lc && rc && ls != rs {
-                self.conflict = Some(Conflict {
+                self.ask_about_all(Conflict {
                     target: target.clone(),
                     playlists: None,
                 });
-                self.state.send_modify(|s| s.conflict_pending = true);
-                self.status(CONFLICT);
             } else if apply.merge && lc && !rc {
                 self.push_domain(1, target, Some(local)).await?;
             } else {
@@ -847,7 +926,7 @@ impl Actor {
                 if base.as_ref().is_none_or(|b| b.local != ls) {
                     self.push_app(target).await?;
                 }
-            } else if self.apply_app(remote, apply.startup).await {
+            } else if self.apply_app(remote, apply.startup).await? {
                 self.record(SyncDomain::AppState, target, rs, self.local_signature())
                     .await?;
             }
@@ -856,6 +935,7 @@ impl Actor {
         if selected.playlists || selected.provider_configuration {
             let remote = Remote::of(snapshot);
             let providers = provider_configuration(snapshot);
+            let servers = self.connected_servers().await?;
             let key = target.key();
             let occasion = Occasion {
                 recent: apply.realtime,
@@ -881,6 +961,7 @@ impl Actor {
                                 conn,
                                 replace.then(|| remote.playlists.clone()),
                                 selected.provider_configuration.then_some(providers),
+                                &servers,
                             )?);
                         }
                         if let Some(decision) = &mut decision {
@@ -1001,7 +1082,11 @@ impl Actor {
     ) -> Result<bool> {
         let ask = decision.step == Step::Ask || (decision.step == Step::Paused && apply.explicit);
         if ask || decision.step == Step::Paused {
-            self.question = Some((target.clone(), decision.compared));
+            let about = Some((target.clone(), decision.compared));
+            if self.question != about {
+                self.question = about;
+                self.new_question();
+            }
             self.state.send_modify(|s| {
                 s.playlist_confirmation_required = ask;
                 s.playlist_sync_paused = true;
@@ -1076,15 +1161,23 @@ impl Actor {
             local_current_index(&q),
         )
     }
-    async fn apply_app(&mut self, data: &JsonElement, preserve_empty: bool) -> bool {
+    /// The addresses of the connected servers.
+    async fn connected_servers(&self) -> Result<Vec<(SourceType, String)>> {
+        let connected = self.deps.engine.queue().borrow().connected.clone();
+        let mut servers = self.deps.transfer.servers().await?;
+        servers.retain(|(source, _)| connected.contains(source));
+        Ok(servers)
+    }
+    async fn apply_app(&mut self, data: &JsonElement, preserve_empty: bool) -> Result<bool> {
         let current = decode_track(field(data, "current_track"));
         let received = decode_queue(data);
         let mut links = received.links(data);
         let copy = received.current_index(data);
         let mut tracks = received.tracks;
         if preserve_empty && current.is_none() && tracks.is_empty() {
-            return false;
+            return Ok(false);
         }
+        let servers = self.connected_servers().await?;
         if let Some(current) = &current
             && !tracks.iter().any(|t| t.same_track(current))
         {
@@ -1109,7 +1202,7 @@ impl Actor {
         let local = engine.queue().borrow().clone();
         if let Some(current) = &current {
             let local_links = local.links();
-            keep_local_addresses(&mut tracks, &local);
+            keep_local_addresses(&mut tracks, &local, &servers);
             let same_tracks = tracks.iter().eq(local.entries.iter().map(|e| &e.track));
             let same_songs = tracks.len() == local.entries.len()
                 && tracks
@@ -1151,7 +1244,7 @@ impl Actor {
         // Flush is an actor barrier, ensuring bases describe the applied state rather than queued commands.
         engine.flush().await;
         self.suppress_until = Instant::now() + ECHO;
-        true
+        Ok(true)
     }
     /// `Ok(false)` is a failed upload (already throttled); `Err` only for local failures.
     async fn push_app(&mut self, target: &SyncTarget) -> Result<bool> {
@@ -1194,9 +1287,7 @@ impl Actor {
             if let Some(current) = q.current() {
                 map.insert(
                     "current_track".into(),
-                    JsonElement::parse(&serde_json::to_string(
-                        &*current.track.without_credentials(),
-                    )?)?,
+                    JsonElement::parse(&serde_json::to_string(&*current.track.for_sharing())?)?,
                 );
             }
             if !q.entries.is_empty() {
@@ -1205,7 +1296,7 @@ impl Actor {
                     JsonElement::parse(&serde_json::to_string(
                         &q.entries
                             .iter()
-                            .map(|e| e.track.without_credentials())
+                            .map(|e| e.track.for_sharing())
                             .collect::<Vec<_>>(),
                     )?)?,
                 );
@@ -1729,6 +1820,7 @@ fn import(
     conn: &ap_store::rusqlite::Connection,
     playlists: Option<JsonElement>,
     providers: Option<JsonElement>,
+    servers: &[(SourceType, String)],
 ) -> ap_store::Result<ImportSummary> {
     let policy = if playlists.is_some() {
         MergePolicy::ReplaceAll
@@ -1743,7 +1835,7 @@ fn import(
             playlists.unwrap_or(JsonElement::Array(vec![])),
         ),
     ]);
-    ap_library::transfer::import_json_conn(conn, &file, policy, false)
+    ap_library::transfer::import_json_conn(conn, &file, policy, false, servers)
         .map_err(|error| ap_store::StoreError::Invalid(error.to_string()))
 }
 /// Without credentials in its addresses, which are for this device to add.
@@ -1789,27 +1881,28 @@ impl ReceivedQueue {
     }
 }
 /// Received addresses can lack what this device needs, and come from another network. For songs that
-/// are here already the local ones stay.
-fn keep_local_addresses(tracks: &mut [Track], local: &ap_model::QueueState) {
-    let known: HashMap<SongKey, &Track> = local
-        .entries
-        .iter()
-        .map(|e| (SongKey::of(&e.track), &e.track))
-        .collect();
+/// are here already the usable local ones stay, unless the others are of a connected server.
+fn keep_local_addresses(
+    tracks: &mut [Track],
+    local: &ap_model::QueueState,
+    servers: &[(SourceType, String)],
+) {
+    let (mut streams, mut images) = (HashMap::new(), HashMap::new());
+    for entry in &*local.entries {
+        let key = SongKey::of(&entry.track);
+        if let Some(url) = &entry.track.url {
+            streams.insert(key.clone(), url.as_str());
+        }
+        if let Some(url) = &entry.track.image_url {
+            images.insert(key, url.as_str());
+        }
+    }
     for track in tracks {
-        let Some(known) = known.get(&SongKey::of(track)) else {
-            continue;
-        };
-        if known.url.is_some() {
-            track.url.clone_from(&known.url);
-        }
-        let clean = known
-            .image_url
-            .as_deref()
-            .map(ap_model::strip_url_credentials);
-        if track.image_url.is_none() || track.image_url.as_deref() == clean.as_deref() {
-            track.image_url.clone_from(&known.image_url);
-        }
+        let key = SongKey::of(track);
+        let server = servers.iter().find(|(source, _)| *source == track.source);
+        let server = server.map(|(_, address)| address.as_str());
+        keep_usable(&mut track.url, streams.get(&key).copied(), server);
+        keep_usable(&mut track.image_url, images.get(&key).copied(), server);
     }
 }
 /// `index` when `queue` holds `current` there and at least once more, so that the song alone does
@@ -1865,23 +1958,5 @@ fn domain_signature(domain: SyncDomain, data: &JsonElement) -> String {
         signatures::settings(data)
     }
 }
-fn has_server_data(snapshot: &JsonElement, selected: SyncDomains) -> bool {
-    (selected.app_state
-        && (decode_track(field(field(snapshot, "app_state"), "current_track")).is_some()
-            || !decode_queue(field(snapshot, "app_state")).tracks.is_empty()))
-        || (selected.playlists
-            && field(snapshot, "playlists")
-                .as_array()
-                .is_some_and(|a| !a.is_empty()))
-        || (selected.settings
-            && field(snapshot, "settings")
-                .as_object()
-                .is_some_and(|o| !o.is_empty()))
-        || (selected.provider_configuration
-            && field(snapshot, "provider_configuration")
-                .as_object()
-                .is_some_and(|o| !o.is_empty()))
-}
-
 #[cfg(test)]
 mod tests;

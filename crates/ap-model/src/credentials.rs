@@ -1,10 +1,15 @@
 //! Keeps credentials out of the addresses that are stored, sent or written to files. Whoever loads
 //! an address signs in with the connection of this device.
+//!
+//! Addresses for use on this device lose only the known credentials of media servers, which are
+//! added again on loading ([`strip_url_credentials`]). Those that leave it keep only what is known
+//! to be harmless ([`shareable_url`]).
 
 use std::borrow::Cow;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
+use crate::enums::SourceType;
 use crate::models::Track;
 
 /// Query parameters that carry a credential, in any case.
@@ -54,6 +59,161 @@ pub fn strip_url_credentials(url: &str) -> Cow<'_, str> {
     }
     clean.push_str(fragment);
     Cow::Owned(clean)
+}
+
+/// Parameters that say what a media server or a picture service should send, in lower case. Nothing
+/// else is known to be harmless.
+const HARMLESS_PARAMS: [&str; 40] = [
+    // Jellyfin streams and pictures
+    "userid",
+    "container",
+    "audiocodec",
+    "transcodingcontainer",
+    "transcodingprotocol",
+    "maxstreamingbitrate",
+    "audiobitrate",
+    "audiosamplerate",
+    "maxaudiochannels",
+    "static",
+    "mediasourceid",
+    "tag",
+    "imageindex",
+    "maxwidth",
+    "maxheight",
+    "fillwidth",
+    "fillheight",
+    // Plex streams and pictures
+    "path",
+    "mediaindex",
+    "partindex",
+    "protocol",
+    "directplay",
+    "directstream",
+    "musicbitrate",
+    "maxaudiobitrate",
+    "download",
+    "url",
+    "minsize",
+    "upscale",
+    // Pictures in general
+    "w",
+    "h",
+    "width",
+    "height",
+    "size",
+    "q",
+    "quality",
+    "format",
+    "fit",
+    "crop",
+    "v",
+];
+
+/// `url` as it may leave this device: without `user:password@`, fragment and every parameter that
+/// is not known to be harmless. `None` when a credential was removed that the receiver cannot add
+/// again. It can for a `media_server`, where it signs in with its own connection.
+#[must_use]
+pub fn shareable_url(url: &str, media_server: bool) -> Option<Cow<'_, str>> {
+    let address = &url[..url.find('#').unwrap_or(url.len())];
+    let (path, query) = address.split_once('?').unwrap_or((address, ""));
+    let base = strip_user_info(path);
+    if matches!(base, Cow::Owned(_)) && !media_server {
+        return None;
+    }
+    let mut clean = base.into_owned();
+    let mut separator = '?';
+    for param in query.split(['&', ';']) {
+        let (name, value) = param.split_once('=').unwrap_or((param, ""));
+        let name = percent_decode_str(name)
+            .decode_utf8_lossy()
+            .to_ascii_lowercase();
+        if !HARMLESS_PARAMS.contains(&name.as_str()) {
+            let of_server = media_server && SECRET_PARAMS.contains(&name.as_str());
+            if is_credential(&name) && !of_server {
+                return None;
+            }
+            continue;
+        }
+        let decoded = percent_decode_str(value).decode_utf8_lossy();
+        if decoded.contains('%') {
+            // Whatever is still encoded in it cannot be checked.
+            continue;
+        }
+        let nested = shareable_url(&decoded, media_server)?;
+        clean.push(separator);
+        separator = '&';
+        if nested == decoded {
+            clean.push_str(param);
+        } else {
+            clean.push_str(&name);
+            clean.push('=');
+            clean.extend(utf8_percent_encode(&nested, VALUE));
+        }
+    }
+    Some(if clean == url {
+        Cow::Borrowed(url)
+    } else {
+        Cow::Owned(clean)
+    })
+}
+
+/// Whether an address needs the parameter `name`, in lower case, to be let in.
+fn is_credential(name: &str) -> bool {
+    SECRET_PARAMS.contains(&name)
+        || ["key", "pass", "policy", "sig"].contains(&name)
+        || [
+            "token",
+            "secret",
+            "passw",
+            "pwd",
+            "auth",
+            "signature",
+            "credential",
+            "jwt",
+            "apikey",
+            "api_key",
+            "api-key",
+            "accesskey",
+            "access_key",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+}
+
+/// Whether `url` is an address below the one of `server`.
+fn is_at_server(url: &str, server: &str) -> bool {
+    fn parts(url: &str) -> Option<(String, String, &str)> {
+        let (scheme, rest) = url.split_once("://")?;
+        let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+        let (authority, path) = rest.split_at(rest.find(['/', '\\']).unwrap_or(rest.len()));
+        let host = authority.rsplit('@').next()?.to_ascii_lowercase();
+        let scheme = scheme.to_ascii_lowercase();
+        let port = if scheme == "https" { ":443" } else { ":80" };
+        let host = host.strip_suffix(port).map(str::to_owned).unwrap_or(host);
+        Some((scheme, host, path))
+    }
+    let (Some(url), Some(server)) = (parts(url.trim()), parts(server.trim())) else {
+        return false;
+    };
+    let below = url.2.strip_prefix(server.2.trim_end_matches('/'));
+    (url.0, url.1) == (server.0, server.1)
+        && below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Keeps the address `known` that this device uses, unless the `received` one leads to the
+/// connected `server` too. Received addresses can lack what this device needs, and come from
+/// another network.
+pub fn keep_usable(received: &mut Option<String>, known: Option<&str>, server: Option<&str>) {
+    let Some(known) = known.filter(|known| !known.trim().is_empty()) else {
+        return;
+    };
+    let better = received.as_deref().is_some_and(|new| {
+        server.is_some_and(|server| is_at_server(new, server))
+            && strip_url_credentials(known) != new
+    });
+    if !better {
+        *received = Some(known.to_owned());
+    }
 }
 
 /// The address of a server without `user:password@`, query and fragment, none of which it needs.
@@ -113,6 +273,34 @@ impl Track {
     }
 }
 
+impl Track {
+    /// This track with its addresses as they may leave this device: see [`shareable_url`].
+    #[must_use]
+    pub fn for_sharing(&self) -> Cow<'_, Self> {
+        let media_server = matches!(self.source, SourceType::Jellyfin | SourceType::Plex);
+        let clean = |url: &Option<String>| {
+            let shared = url.as_deref().map(|url| shareable_url(url, media_server));
+            matches!(shared, None | Some(Some(Cow::Borrowed(_))))
+        };
+        if clean(&self.url) && clean(&self.image_url) {
+            return Cow::Borrowed(self);
+        }
+        let mut track = self.clone();
+        share_in_place(&mut track.url, media_server);
+        share_in_place(&mut track.image_url, media_server);
+        Cow::Owned(track)
+    }
+}
+
+/// [`shareable_url`] of an optional address.
+pub fn share_in_place(url: &mut Option<String>, media_server: bool) {
+    let shared = url.as_deref().map(|url| shareable_url(url, media_server));
+    match shared {
+        None | Some(Some(Cow::Borrowed(_))) => {}
+        Some(shared) => *url = shared.map(Cow::into_owned),
+    }
+}
+
 /// [`strip_url_credentials`] of an optional address.
 pub fn strip_in_place(url: &mut Option<String>) {
     if let Some(Cow::Owned(clean)) = url.as_deref().map(strip_url_credentials) {
@@ -161,6 +349,78 @@ mod tests {
         ] {
             assert!(matches!(strip_url_credentials(url), Cow::Borrowed(u) if u == url));
         }
+    }
+
+    #[test]
+    fn shared_addresses_keep_only_what_is_known_to_be_harmless() {
+        let shared = |url, media_server| shareable_url(url, media_server).map(Cow::into_owned);
+        for (url, of_server, public) in [
+            (
+                "http://h/a?tag=1&w=2",
+                Some("http://h/a?tag=1&w=2"),
+                Some("http://h/a?tag=1&w=2"),
+            ),
+            (
+                "http://h/a?foo=S&W=2;bar=S&&x#S",
+                Some("http://h/a?W=2"),
+                Some("http://h/a?W=2"),
+            ),
+            (
+                "http://h/a?X-Plex-Token=S&w=1",
+                Some("http://h/a?w=1"),
+                None,
+            ),
+            ("http://me:S@h/a?w=1", Some("http://h/a?w=1"), None),
+            ("http://h/a?w=1;api_key=S", Some("http://h/a?w=1"), None),
+            ("http://h/a?w=1&token=S", None, None),
+            ("http://h/a?X-Amz-Signature=S", None, None),
+            ("http://h/a?t%6fken=S", None, None),
+            (
+                "http://h/photo?url=%2Fthumb%3Ffoo%3DS%26X-Plex-Token%3DS%26w%3D1&width=1",
+                Some("http://h/photo?url=%2Fthumb%3Fw%3D1&width=1"),
+                None,
+            ),
+            // Encoded twice.
+            (
+                "http://h/photo?url=%252Fthumb%253FX-Plex-Token%253DS&width=1",
+                Some("http://h/photo?width=1"),
+                Some("http://h/photo?width=1"),
+            ),
+            ("http://h/a", Some("http://h/a"), Some("http://h/a")),
+        ] {
+            assert_eq!(shared(url, true).as_deref(), of_server, "{url}");
+            assert_eq!(shared(url, false).as_deref(), public, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_usable_address_gives_way_only_to_one_of_the_connected_server() {
+        let known = "http://10.0.0.2/art";
+        for (received, server, expected) in [
+            (None, Some("http://h"), known),
+            (Some("http://other/art"), Some("http://h/plex"), known),
+            (Some("http://h/other/art"), Some("http://h/plex"), known),
+            (Some("http://h/plexus/art"), Some("http://h/plex"), known),
+            (Some("http://h.evil/plex/art"), Some("http://h/plex"), known),
+            (Some("https://h/plex/art"), Some("http://h/plex"), known),
+            (Some("http://h/plex/art"), None, known),
+            (
+                Some("http://H:80/plex/art"),
+                Some("http://me:pw@h/plex/"),
+                "http://H:80/plex/art",
+            ),
+        ] {
+            let mut address = received.map(str::to_owned);
+            keep_usable(&mut address, Some(known), server);
+            assert_eq!(address.as_deref(), Some(expected), "{received:?}");
+        }
+        let mut address = Some("http://other/art".to_owned());
+        keep_usable(&mut address, None, None);
+        assert_eq!(address.as_deref(), Some("http://other/art"));
+        // The same address, as another device sends it back.
+        let mut address = Some("http://h/a".to_owned());
+        keep_usable(&mut address, Some("http://me:pw@h/a"), Some("http://h"));
+        assert_eq!(address.as_deref(), Some("http://me:pw@h/a"));
     }
 
     #[test]

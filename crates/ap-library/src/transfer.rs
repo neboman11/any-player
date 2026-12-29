@@ -3,6 +3,7 @@
 //! enter it through transfer. Playback settings are returned, not applied to a live player.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt, iter,
     sync::Arc,
@@ -12,7 +13,7 @@ use ap_model::json::JsonElement;
 use ap_model::{
     ColumnPreferences, CustomPlaylist, PlaybackStatus, PlaylistTrack, PlaylistType, RepeatMode,
     SongKey, SongLink, SourceType, UnionPlaylistSource,
-    credentials::{strip_in_place, strip_server_credentials},
+    credentials::{keep_usable, share_in_place, strip_in_place, strip_server_credentials},
     ids::name_uuid_from_bytes,
     song_links,
     text::cmp_utf16,
@@ -390,6 +391,12 @@ impl TransferService {
     pub async fn snapshot(&self) -> Result<AnyPlayerStateData> {
         Ok(self.db.call(|c| in_tx(c, |c| snapshot(c, true))).await?)
     }
+    /// The addresses of the servers that this device has a connection for.
+    pub async fn servers(&self) -> Result<Vec<(SourceType, String)>> {
+        let stored = self.connections.snapshot().await?;
+        let server = |(source, c): (_, StoredConnection)| Some((source, c.server_url?));
+        Ok(stored.into_iter().filter_map(server).collect())
+    }
     pub async fn import_data(
         &self,
         data: AnyPlayerStateData,
@@ -399,6 +406,7 @@ impl TransferService {
         validate_custom_references: bool,
     ) -> Result<ImportSummary> {
         let suffix = suffix.to_owned();
+        let servers = self.servers().await?;
         Ok(self
             .db
             .call(move |c| {
@@ -409,6 +417,7 @@ impl TransferService {
                     dry_run,
                     &suffix,
                     validate_custom_references,
+                    &servers,
                 )
                 .map_err(|e| StoreError::Invalid(e.to_string()))
             })
@@ -444,6 +453,7 @@ impl TransferService {
             ));
         }
         let mut data = self.snapshot().await?;
+        share_addresses(&mut data);
         for (source, c) in self.connections.snapshot().await? {
             let token = if mode == ExportMode::Private && source != SourceType::Spotify {
                 c.token
@@ -474,7 +484,9 @@ impl TransferService {
         data.playback_state = playback.map(|mut playback| {
             let tracks = playback.queue.iter_mut().chain(&mut playback.ordered_queue);
             for track in tracks.chain(&mut playback.current_track) {
-                track.strip_credentials();
+                if let Cow::Owned(clean) = track.for_sharing() {
+                    *track = clean;
+                }
             }
             playback
         });
@@ -608,12 +620,14 @@ impl TransferService {
             .map_err(Into::into)
     }
     pub async fn export_config(&self) -> Result<String> {
+        let mut data = self.snapshot().await?;
+        share_addresses(&mut data);
         let config = ConfigFile {
             export_version: CONFIG_EXPORT_VERSION,
             provider_configs: serde_json::from_str(
                 &self.export_provider_config_json().await?.to_string(),
             )?,
-            custom_playlists: config_entries(self.snapshot().await?)?,
+            custom_playlists: config_entries(data)?,
         };
         Ok(serde_json::to_string(&config)?)
     }
@@ -641,11 +655,12 @@ impl TransferService {
         policy: MergePolicy,
         dry_run: bool,
     ) -> Result<ImportSummary> {
+        let servers = self.servers().await?;
         let mut summary = self
             .db
             .call(move |c| {
                 in_tx(c, |c| {
-                    import_config_conn(c, config, policy, dry_run)
+                    import_config_conn(c, config, policy, dry_run, &servers)
                         .map_err(|e| StoreError::Invalid(e.to_string()))
                 })
             })
@@ -873,6 +888,45 @@ fn strip_addresses(data: &mut AnyPlayerStateData) {
     }
 }
 
+/// Leaves only what may leave this device in the addresses.
+fn share_addresses(data: &mut AnyPlayerStateData) {
+    for playlist in &mut data.custom_playlists {
+        share_in_place(&mut playlist.image_url, true);
+    }
+    for track in &mut data.playlist_tracks {
+        let media_server = matches!(track.track_source, SourceType::Jellyfin | SourceType::Plex);
+        share_in_place(&mut track.url, media_server);
+        share_in_place(&mut track.image_url, media_server);
+    }
+}
+
+/// Keeps the usable addresses that the same songs have in the same playlists here.
+fn keep_local_addresses(
+    data: &mut AnyPlayerStateData,
+    existing: &AnyPlayerStateData,
+    servers: &[(SourceType, String)],
+) {
+    let key = |t: &PlaylistTrack| (t.playlist_id.clone(), t.track_source, t.track_id.clone());
+    let mut known: HashMap<_, Vec<_>> = HashMap::new();
+    for track in &existing.playlist_tracks {
+        known.entry(key(track)).or_default().push(track);
+    }
+    let mut occurrences = HashMap::<_, usize>::new();
+    for track in &mut data.playlist_tracks {
+        let key = key(track);
+        let Some(copies) = known.get(&key) else {
+            continue;
+        };
+        let occurrence = occurrences.entry(key).or_default();
+        let known = copies.get(*occurrence).unwrap_or(&copies[0]);
+        *occurrence += 1;
+        let server = servers.iter().find(|(s, _)| *s == track.track_source);
+        let server = server.map(|(_, address)| address.as_str());
+        keep_usable(&mut track.url, known.url.as_deref(), server);
+        keep_usable(&mut track.image_url, known.image_url.as_deref(), server);
+    }
+}
+
 fn apply(c: &Connection, data: &AnyPlayerStateData, replace_all: bool) -> ap_store::Result<()> {
     let incoming: HashSet<_> = data
         .custom_playlists
@@ -1059,6 +1113,7 @@ fn resolve_wire_id(
 
 /// Runs playlist planning and application on the caller's connection. Savepoints compose with
 /// an outer writer transaction, allowing sync compare/import/base recording to commit together.
+/// `servers` are the addresses of the connected ones.
 pub fn import_data_conn(
     c: &Connection,
     data: AnyPlayerStateData,
@@ -1066,13 +1121,15 @@ pub fn import_data_conn(
     dry_run: bool,
     suffix: &str,
     validate_custom_references: bool,
+    servers: &[(SourceType, String)],
 ) -> Result<ImportSummary> {
     Ok(in_tx(c, |c| {
         let existing = snapshot(c, !dry_run)?;
-        let plan =
+        let mut plan =
             plan_playlist_import(data, &existing, policy, suffix, validate_custom_references)
                 .map_err(|e| StoreError::Invalid(e.to_string()))?;
         if !dry_run {
+            keep_local_addresses(&mut plan.data, &existing, servers);
             apply(c, &plan.data, policy == MergePolicy::ReplaceAll)?;
         }
         Ok(plan.summary)
@@ -1081,7 +1138,8 @@ pub fn import_data_conn(
 
 /// Exact sync playlists payload, evaluated in the caller's transaction.
 pub fn export_playlists_json_conn(c: &Connection) -> Result<JsonElement> {
-    let data = in_tx(c, |c| snapshot(c, true))?;
+    let mut data = in_tx(c, |c| snapshot(c, true))?;
+    share_addresses(&mut data);
     exact_json(&config_entries(data)?)
 }
 
@@ -1108,16 +1166,18 @@ pub fn export_provider_config_json_conn(
 }
 
 /// Imports config/sync payloads in the caller's transaction. Apply `connection_updates` only
-/// after that transaction commits; dry runs return no side effects.
+/// after that transaction commits; dry runs return no side effects. `servers` are the addresses of
+/// the connected ones.
 pub fn import_json_conn(
     c: &Connection,
     file: &JsonElement,
     policy: MergePolicy,
     dry_run: bool,
+    servers: &[(SourceType, String)],
 ) -> Result<ImportSummary> {
     let config = serde_json::from_str(&file.to_string())?;
     Ok(in_tx(c, |c| {
-        import_config_conn(c, config, policy, dry_run)
+        import_config_conn(c, config, policy, dry_run, servers)
             .map_err(|e| StoreError::Invalid(e.to_string()))
     })?)
 }
@@ -1182,6 +1242,7 @@ fn import_config_conn(
     config: ConfigFile,
     policy: MergePolicy,
     dry_run: bool,
+    servers: &[(SourceType, String)],
 ) -> Result<ImportSummary> {
     if config.export_version != CONFIG_EXPORT_VERSION {
         return Err(LibraryError::Invalid(format!(
@@ -1280,7 +1341,7 @@ fn import_config_conn(
             });
         }
     }
-    let mut summary = import_data_conn(c, data, policy, dry_run, "cfg", false)?;
+    let mut summary = import_data_conn(c, data, policy, dry_run, "cfg", false, servers)?;
     if config
         .provider_configs
         .spotify

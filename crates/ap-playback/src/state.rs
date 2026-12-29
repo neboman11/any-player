@@ -1,5 +1,6 @@
 //! Observable engine state (Android `PlaybackEngine.kt` types).
 
+use crate::backend::ItemKey;
 use ap_model::PlaybackStateType;
 use tokio::time::Instant;
 
@@ -66,6 +67,15 @@ impl Default for PlayerState {
 }
 
 impl PlayerState {
+    /// What plays: the DJ break or the current song.
+    #[must_use]
+    pub fn item(&self) -> Option<ItemKey> {
+        match &self.active_break {
+            Some(active) => Some(ItemKey::Break(active.break_id.clone())),
+            None => self.current_uid.map(ItemKey::Song),
+        }
+    }
+
     /// Playback rate of the anchor: 1.0 while playing, otherwise 0.0.
     #[must_use]
     pub fn rate(&self) -> f32 {

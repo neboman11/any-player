@@ -180,3 +180,51 @@ async fn no_server_keeps_the_outbox() {
     );
     assert_eq!(db.read(play_outbox::batch).await.unwrap(), before);
 }
+
+#[tokio::test]
+async fn stored_plays_are_checked_for_credentials_before_the_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("plays.db")).await.unwrap();
+    let rows = [
+        ("1", "https://art.invalid/a?token=S", None),
+        ("2", "https://me:S@art.invalid/a", None),
+        (
+            "3",
+            "https://art.invalid/a?w=1&foo=S",
+            Some("https://art.invalid/a?w=1"),
+        ),
+        ("4", "https://art.invalid/a", Some("https://art.invalid/a")),
+    ];
+    for (id, image, _) in rows {
+        let row = Play {
+            image_url: Some(image.into()),
+            ..play(id)
+        };
+        // As an older version left it: finished, or cut off and finalized at the next start.
+        db.call(move |c| play_outbox::save(c, &row, id != "4"))
+            .await
+            .unwrap();
+    }
+    db.call(|c| play_outbox::recover(c)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/v1/plays",
+        post(move |Json(body): Json<Value>| {
+            sent.send(body).unwrap();
+            async { Json(json!({"accepted": 4})) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = SyncClient::for_plays().unwrap();
+    let attempt = upload_batch(&client, &db, &SyncTarget::new(&url, "t"), "desktop-test").await;
+    server.abort();
+    assert_eq!(attempt.unwrap(), Attempt::Progress);
+    let body = requests.recv().await.unwrap();
+    let plays = body["plays"].as_array().unwrap();
+    assert_eq!(plays.len(), rows.len());
+    for ((id, _, expected), play) in rows.iter().zip(plays) {
+        assert_eq!(play["image_url"].as_str(), *expected, "{id}");
+    }
+}

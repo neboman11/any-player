@@ -3,7 +3,7 @@ use crate::{
     vm::{
         DjCommand, DjSnapshot, LibraryCommand, PlaybackCommand, PlaylistCard, ProviderForm,
         ProvidersCommand, ProvidersSnapshot, Result, SearchRequest, Services, SettingsCommand,
-        SyncChoice, SyncCommand, TrackTable, TransferKind, TransferRequest,
+        SyncChoice, SyncCommand, SyncSnapshot, TrackTable, TransferKind, TransferRequest,
     },
 };
 use ap_model::{QueueState, RepeatMode, SourceType, Track};
@@ -54,6 +54,25 @@ fn source(index: i32) -> SourceType {
         _ => SourceType::All,
     }
 }
+/// Shows the open question. One that is on the screen stays until it was answered, even when another
+/// one has replaced it, so that nobody answers a question that they have not seen.
+fn show_question(ui: &MainWindow, state: &SyncSnapshot) {
+    let open = ui.get_sync_conflict() || ui.get_sync_overwrite();
+    let shown = ui.get_sync_question();
+    let question: slint::SharedString = state.question.to_string().into();
+    let replaced = open && (state.conflict || state.overwrite) && shown != question;
+    if replaced && ui.get_sync_answered() != shown {
+        return;
+    }
+    if replaced || !open {
+        ui.set_sync_question_changed(replaced);
+        ui.set_sync_question_new(replaced);
+    }
+    ui.set_sync_question(question);
+    ui.set_sync_conflict(state.conflict);
+    ui.set_sync_overwrite(state.overwrite);
+}
+
 fn duration(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -721,16 +740,19 @@ impl Bridge {
                 });
             }
             "sync-pull" => self.launch(async move { ports.sync.sync(SyncCommand::Pull).await }),
-            "sync-resolve" => self.launch(async move {
-                ports
-                    .sync
-                    .sync(SyncCommand::Resolve(match number {
+            "sync-resolve" => {
+                let question = key.parse().unwrap_or_default();
+                show_question(ui, &ports.sync.subscribe().borrow());
+                self.launch(async move {
+                    let choice = match number {
                         0 => SyncChoice::Server,
                         1 => SyncChoice::Device,
                         _ => SyncChoice::Cancel,
-                    }))
-                    .await
-            }),
+                    };
+                    let answer = SyncCommand::Resolve { question, choice };
+                    ports.sync.sync(answer).await
+                });
+            }
             "domain" => self.launch(async move {
                 ports
                     .sync
@@ -956,14 +978,14 @@ pub fn attach(ui: &MainWindow, services: Services) {
         let b = bridge.clone();
         ui.on_seek(move |percent| {
             let ports = b.ports.clone();
-            let duration = ports
-                .playback
-                .subscribe()
-                .borrow()
-                .queue
-                .current()
-                .and_then(|e| e.track.duration_ms)
-                .unwrap_or_default();
+            let (item, duration) = {
+                let state = ports.playback.subscribe();
+                let state = state.borrow();
+                (state.item(), state.duration().unwrap_or_default())
+            };
+            let Some(item) = item else {
+                return;
+            };
             let position = i64::try_from(
                 milliseconds(duration)
                     .mul_f64(f64::from(percent.clamp(0.0, 100.0)) / 100.0)
@@ -973,7 +995,7 @@ pub fn attach(ui: &MainWindow, services: Services) {
             b.launch(async move {
                 ports
                     .playback
-                    .playback(PlaybackCommand::Seek(position))
+                    .playback(PlaybackCommand::Seek(item, position))
                     .await
             });
         });
@@ -1023,11 +1045,7 @@ pub fn attach(ui: &MainWindow, services: Services) {
                 if let Some(ui) = weak.upgrade() {
                     let state = receiver.borrow();
                     let position = state.position();
-                    let total = state
-                        .queue
-                        .current()
-                        .and_then(|e| e.track.duration_ms)
-                        .unwrap_or_default();
+                    let total = state.duration().unwrap_or_default();
                     ui.set_progress(if total > 0 {
                         milliseconds(position).as_secs_f32() / milliseconds(total).as_secs_f32()
                             * 100.0
@@ -1173,9 +1191,8 @@ pub fn attach(ui: &MainWindow, services: Services) {
             loop {
                 let state = rx.borrow_and_update().clone();
                 let _ = b.ui.upgrade_in_event_loop(move |ui| {
-                    ui.set_sync_status(state.status.into());
-                    ui.set_sync_conflict(state.conflict);
-                    ui.set_sync_overwrite(state.overwrite);
+                    ui.set_sync_status(state.status.as_str().into());
+                    show_question(&ui, &state);
                     ui.set_sync_app(state.domains[0]);
                     ui.set_sync_playlists(state.domains[1]);
                     ui.set_sync_providers(state.domains[2]);
@@ -1424,6 +1441,132 @@ mod tests {
             let (_, history, _) = queue_rows(&queue(tracks.clone(), &[1, 2], current));
             assert_eq!(summary(&history), [("1", "X", false)], "at {current}");
         }
+    }
+
+    /// Notes the commands it gets.
+    struct Playing(
+        tokio::sync::watch::Sender<crate::vm::PlaybackSnapshot>,
+        Mutex<Vec<PlaybackCommand>>,
+    );
+    #[async_trait::async_trait]
+    impl crate::vm::PlaybackPort for Playing {
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<crate::vm::PlaybackSnapshot> {
+            self.0.subscribe()
+        }
+        fn errors(&self) -> tokio::sync::broadcast::Receiver<String> {
+            tokio::sync::broadcast::channel(1).1
+        }
+        async fn playback(&self, command: PlaybackCommand) -> Result {
+            self.1.lock().unwrap().push(command);
+            Ok(())
+        }
+    }
+    fn window() -> MainWindow {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1100.0, 720.0));
+        ui.show().unwrap();
+        ui
+    }
+
+    #[test]
+    fn seeking_uses_the_length_and_the_name_of_what_plays() {
+        use ap_playback::{ItemKey, state::ActiveBreak};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let demo = Arc::new(crate::fake::DemoServices::new());
+        let mut state = demo.ports().playback.subscribe().borrow().clone();
+        state.queue = queue(
+            vec![song("A", "x", Some(180)), song("B", "x", None)],
+            &[],
+            0,
+        );
+        let playing = Arc::new(Playing(
+            tokio::sync::watch::channel(state).0,
+            Mutex::default(),
+        ));
+        let ui = window();
+        attach(
+            &ui,
+            Services {
+                playback: playing.clone(),
+                ..demo.ports()
+            },
+        );
+        let seek = |percent| {
+            ui.invoke_seek(percent);
+            for _ in 0..1000 {
+                if let Some(command) = playing.1.lock().unwrap().pop() {
+                    let PlaybackCommand::Seek(item, position) = command else {
+                        panic!("{command:?}");
+                    };
+                    return (item, position);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("nothing was sent");
+        };
+        assert_eq!(seek(50.0), (ItemKey::Song(1), 90_000));
+        playing.0.send_modify(|s| {
+            s.active_break = Some(ActiveBreak {
+                break_id: "dj".into(),
+                duration_ms: 15_000,
+            });
+            s.position_ms = 20_000;
+        });
+        assert_eq!(seek(50.0), (ItemKey::Break("dj".into()), 7_500));
+        assert_eq!(playing.0.borrow().position(), 15_000);
+    }
+
+    #[test]
+    fn a_replaced_question_is_shown_before_it_can_be_answered() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let demo = Arc::new(crate::fake::DemoServices::new());
+        let ui = window();
+        let bridge = Bridge {
+            ports: Arc::new(demo.ports()),
+            context: Arc::default(),
+            ui: ui.as_weak(),
+        };
+        let sent = Rc::new(RefCell::new(vec![]));
+        let (answers, handler) = (sent.clone(), bridge.clone());
+        let weak = ui.as_weak();
+        ui.on_action(move |action, key, number| {
+            answers.borrow_mut().push((key.to_string(), number));
+            handler.action(&weak.unwrap(), &action, key.to_string(), number);
+        });
+        let sync = bridge.ports.sync.clone();
+        let ask = || {
+            runtime.block_on(sync.sync(SyncCommand::Connect)).unwrap();
+            show_question(&ui, &sync.subscribe().borrow());
+        };
+        let labels = |label: &str| ElementHandle::find_by_accessible_label(&ui, label).count();
+        let changed = "The data has changed since you were asked. Please choose again.";
+        let click = || {
+            let mut button =
+                ElementHandle::find_by_accessible_label(&ui, "Keep this device's playlists");
+            let button = button.next().unwrap();
+            button.mock_single_click(PointerEventButton::Left);
+            sent.take()
+        };
+        ask();
+        assert_eq!(labels(changed), 0);
+        // Another question replaces it while it is on the screen.
+        ask();
+        assert_eq!(labels(changed), 0);
+        assert_eq!(click(), [("1".to_owned(), 1)], "about what was shown");
+        assert_eq!(labels(changed), 1);
+        assert_eq!(click(), [], "the second click of a double click");
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        assert!(sync.subscribe().borrow().conflict, "nothing was answered");
+        assert_eq!(click(), [("2".to_owned(), 1)]);
+        let mut state = sync.subscribe();
+        let answered = state.wait_for(|s| !s.conflict);
+        show_question(&ui, &runtime.block_on(answered).unwrap());
+        assert_eq!(labels("Keep this device's playlists"), 0);
     }
 
     #[test]
