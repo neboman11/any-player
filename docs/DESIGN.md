@@ -181,13 +181,15 @@ duplicate occurrences match in order. Building a queue arranges blocks without c
 the saved playlist order. Starting or jumping selects the block start, shuffle moves
 blocks, skip advances to the next block, previous from a later song returns to its
 start, and repeat one repeats the block. Play-next additions stack after the current
-block, or after the announced block while an AI DJ break plays. Breaks fall at block
-boundaries and run windows do not split a block.
+block, or after the announced block while an AI DJ break plays; shuffling during the break
+keeps the announced block and these additions next. Breaks fall at block boundaries and run windows
+do not split a block.
 
 An edit never restarts or cuts a block that has started, also when the player enters it
 just before the edit arrives; the edit takes effect after the block. If the queue ends
 there, playback ends. In a block with songs of a Jellyfin or Plex server that is not
-connected, only the other songs play. If none of them can play, the gate pauses as usual.
+connected, only the other songs play. If none of them can play, the gate pauses as usual,
+also when the songs have no address: then only their server can tell it.
 
 SQLite migration 3 → 4 adds the tables `playlist_song_links` and `sync_pairs_restored`
 and the column `queue_entries.linked_to_next` (§6.2). Playlist sync and exports carry optional `pairs`,
@@ -198,7 +200,7 @@ copy of a repeated song plays (§9.3).
 
 Once per sync account (server and account), before playlist upload and the normal
 merge, the app copies each missing pair from the server snapshot into local playlists,
-also into those that already have pairs. A pair that conflicts with a local one is
+also into those that already have pairs. Pairs added this way are no edit of the user. A pair that conflicts with a local one is
 skipped, and an own playlist only gets pairs whose songs it still has. Pairs with an
 unknown source give the same warning as an import. After an error the copy and the upload
 are tried again with the usual backoff, but not while a question is open. The copy, any
@@ -285,6 +287,16 @@ CREATE TABLE playlist_song_links (playlist_id TEXT NOT NULL REFERENCES custom_pl
 ALTER TABLE queue_entries ADD COLUMN linked_to_next INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE sync_pairs_restored (target TEXT PRIMARY KEY);  -- accounts whose pairs were copied back once
 ```
+
+**Migration 4 → 5 (answers to the playlist question)**
+
+```sql
+ALTER TABLE sync_base ADD COLUMN had_pairs INTEGER NOT NULL DEFAULT 0;  -- the agreed playlists had song pairs
+CREATE TABLE sync_playlist_answer (target TEXT PRIMARY KEY,             -- the last answer of each account (§9.5)
+                                   remote_sig TEXT NOT NULL, local_sig TEXT NOT NULL, answer TEXT NOT NULL);
+```
+
+Existing playlist bases count as having had pairs when any playlist has some now.
 
 Android state files carry string row ids, fractional ISO timestamps and track URLs, which the legacy integer-keyed,
 seconds-precision rows can't hold.
@@ -467,19 +479,27 @@ This is a port of Android `SpotifyBackend`, `SpotifyPlayerApi` and `SpotifyDevic
   - `RunEnded` arms only after `is_playing` was seen for the item.
   - Match on `item.id`, or on `item.linked_from.id` when present (Spotify may omit `linked_from` now).
   - An unknown id must be seen on 2 consecutive polls.
-  - At the end of the list that was sent, Spotify may stop there, go back to its start, report nothing or go on with
-    Autoplay. Each of these ends the run, and Autoplay is paused.
   - `STOPPED_AT_END_POLLS = 2`; end tolerance 700 ms; stall threshold 10 s; recovery attempts are bounded.
 - **Boundary handling:**
-  - The last song of the list that was sent plays to its calculated end. A timer then reads the device once and
-    `RunEnded` hands over or repeats. Every position report, seek, pause and resume moves the timer; polling is the
-    fallback.
+  - A timer runs to the calculated end of the last song. It only asks the device; the report decides, as listed in
+    the module documentation of `spotify.rs`:
+    - Stopped with at most 250 ms (`END_MARGIN_MS`) left, or, once the calculated end is reached, stopped at the start
+      or at an unknown song: the run has ended.
+    - Stopped anywhere else: the user paused.
+    - Still playing: ask again at the corrected end, so a song that runs late is not cut.
+    - Autoplay or no report after the end: pause the device, then the run has ended.
+    - A request or pause that fails is repeated.
+  - A new run, seek, pause or resume makes a running question void.
   - When a song follows on the device that must not play (after an edit, or in an adopted list), pause at
     `remaining - 300 ms` (`END_LEAD_MS`), force a poll, then emit `RunEnded`.
   - Changes inside the loaded prefix trigger a run reload debounced by 300 ms, except while a block plays or is next:
     then the run ends before the change. Volume writes are debounced by 300 ms.
-  - A song picked on the device behind that boundary is followed. The device got there by itself when it is the next
-    song and at most 13 s were left (crossfade is up to 12 s); then the queue decides.
+  - A song of the list picked on the device behind that boundary is followed. The device got there by itself when no
+    more time was skipped than crossfades explain: for each song change half the song and at most 12 s, plus 1 s in
+    total. Then the queue decides. With crossfade the song that must not play can be audible until the next report.
+  - An edit waits for a paired block only when the device has really entered it.
+  - Equal songs after each other are told apart by counting the starts. When sync only moves to another copy of the
+    song that plays, the device is not touched.
 - **Position:** re-anchor from polls only on drift > 750 ms, a play-state change, or a track change.
 - **Device resolution** (single-flight; a resolved id is cached for its TTL):
   1. The preferred device from Settings, if online (match by id, else by name).
@@ -514,7 +534,7 @@ HttpSource (range reads + read-ahead + disk cache) → symphonia FormatReader/De
 - Reads with HTTP Range requests (`bytes=a-b`, 256 KiB chunks) on its own blocking HTTP client in the decoder thread.
   Headers come from `stream_request`.
 - Read-ahead keeps up to 2 MiB in memory.
-- Fully downloaded files are kept in `audio_cache/` under the key `${SOURCE}:${trackId}` (sha256 filename). The cache
+- Fully downloaded files are kept in `audio_cache/` under a key of source, server and track id (sha256 filename). The cache
   is LRU with a 500 MiB limit, and its index lives in the cache directory.
 - When the server ignores Range (no 206), the source falls back to sequential streaming and seeks forward by skipping.
 - Prefetch: when the current item is within 30 s of its end, the next LOCAL item's first 1 MiB is fetched; the whole
@@ -553,6 +573,11 @@ HttpSource (range reads + read-ahead + disk cache) → symphonia FormatReader/De
 
 - The system default device is followed, and on a device change or loss the stream is rebuilt at the current
   position.
+- One thread makes all calls into the sound system: listing, checking, opening and closing. The decoder never waits
+  for it, so pause, seek and stop work while a call takes long. The present output plays on until the new one is
+  open. A system that opens only one output at a time gets the present one closed first. Seeks and new songs keep the
+  open output. On Windows, opening a device and reading its format is one step.
+- Seek and Repeat ONE name the song they were meant for, and are dropped when it has ended.
 - An "Output device" picker lives in Settings → General.
 
 ### 8.4 Per-track loudness gain (desktop-only extra)
@@ -591,7 +616,7 @@ clients interoperate against the same account.
   - `GET /v1/snapshot[?since_version=n]`. A 304 means no change.
   - `GET /v1/state/app-state` returns `{version, data}`, which is rewrapped as `{version, app_state: data}`.
   - `PUT /v1/state/{app-state|playlists|settings|provider-configuration}` with body `{client_id, data}`.
-    Automatic `playlists` uploads add `expected_version`; the server answers 409 when its data has changed since.
+    `playlists` uploads always add `expected_version`; the server answers 409 when its data has changed since.
 - WebSocket: `GET /v1/ws` with the Authorization **header** (no `?token=`). Only
   `{event_type:"state_updated", namespace, version, source_client_id}` messages are handled.
 - Reconnect: backoff 1–60 s with jitter, reset only after a socket has stayed open for 30 s, and gated on network
@@ -641,11 +666,13 @@ The behavior follows Android §5.5 point by point:
     version as `expected_version`.
     - After a 409 it backs off, then fetches and decides again.
     - Without a readable snapshot nothing is pushed.
-    - Keep local is the user's intentional overwrite and sends no version. It first tries to copy back missing pairs.
+    - Keep local goes the same way, also when it is chosen on connecting: the server must be readable and missing
+      pairs are copied back first. Until then nothing is uploaded, and the status says that the choice waits.
   - Provider configuration is pushed on Connect and whenever a provider's URL changes.
 - **Realtime events:**
   - `app_state` events fetch `/v1/state/app-state`, falling back to the snapshot.
   - Other namespaces fetch the snapshot and apply only that namespace.
+  - When the fetch fails, it is repeated for that namespace after 2 s, doubling to 60 s, and its applied version stays.
   - The last applied version is kept per namespace, because the snapshot for one event can already hold a newer change
     of another one.
   - An event version below that of its namespace (server rollback), and every socket open, fetches the full snapshot.
@@ -656,13 +683,15 @@ The behavior follows Android §5.5 point by point:
 `{state: "playing"|"paused"|"stopped", shuffle, repeat_mode: "off"|"one"|"all", volume, position, duration, current_track?, queue?, queue_links?, current_queue_index?}`.
 
 - `queue` is insertion order and is omitted when empty. `current_track` is omitted when there is none.
-- Tracks use the Android JSON shape (§5).
+- Tracks use the Android JSON shape (§5), without credentials in `url` and `imageUrl` (§9.6). Received addresses do not
+  replace those of the same songs in the local queue, and other details of the same songs restart nothing.
 - `queue_links` goes with `queue`, also when empty: `[{index, first_source, first_track_id, second_source,
   second_track_id}]`, where `index` is the first song's place in `queue`. Items that do not match the queue are ignored,
   also when an id is not a string or `index` is not a whole number in plain digits.
   When a sender leaves the list out, the links of an identical local queue stay.
 - `current_queue_index` is the place of the current song in `queue`, sent only when the queue holds that song more than
-  once. It counts only if that entry is the current song; otherwise the first copy is taken.
+  once. It counts entries of the received list, also those that cannot be read, and only if that entry is the current
+  song; otherwise the first copy is taken.
 
 Apply order: volume → shuffle → repeat → queue (replaced when the track list, the
 links or the current track differ; a current track missing from the queue is prepended and moves the links by one; when
@@ -700,20 +729,30 @@ seek when |Δ| > 2500 ms → play/pause.
   - Format: the config-file `custom_playlists` array (§10.3).
   - Import uses REPLACE_ALL through the shared importer, with deterministic ids so a repeated pull is idempotent.
     (Legacy desktop regenerated UUIDs and re-prompted on every pull.)
-  - Three-way merge, identical to Android `mergePlaylists`:
-    - **CONFIRM** when local playlists exist, the remote is empty, and the remote changed since the base (or there is
-      no base).
-    - **No base:** equal signatures → **UNCHANGED** (record the base); local playlists exist → **CONFIRM**; otherwise
-      → **APPLY_REMOTE**.
-    - **Base exists:**
-      - Remote unchanged → **PUSH_LOCAL** if local changed, else **UNCHANGED**.
-      - Local unchanged → **APPLY_REMOTE**.
-      - Both changed:
-        - Realtime events and the merge before a push: same content → **UNCHANGED** (record the base); no `pairs` on
-          either side → **PUSH_LOCAL**; otherwise → **CONFIRM**.
-        - Startup, socket open and manual pulls, and the retry after a push that failed other than by a 409 →
-          **CONFIRM**. That retry also records the base when the content is the same.
-    - A CONFIRM during realtime pauses playlist sync with the status "Playlist sync paused: confirm in Settings".
+  - Merge: one function (`playlist_merge.rs`) decides on every path, with the same rules as Android. In this order:
+    - Both sides hold the same playlists: record the base. Fields that only repeat a default do not count.
+    - Connecting to an account without playlists: upload.
+    - The user has answered for exactly these two versions: do that. Any change of either side makes the answer void.
+    - The server lost all playlists: ask.
+    - No base: import without local playlists, else ask.
+    - Only one side changed: upload or import.
+    - Both changed: ask. Only when neither side nor the base has pairs and no question is open, a realtime event or a
+      first upload uploads the local playlists.
+  - An answer (keep local, use server, not now) is stored for the account until it is carried out, so it survives a
+    failed upload, a lost reply and a restart. "Not now" keeps these two versions from being asked about again, except
+    after Pull in Settings.
+  - "Use server" for playlists imports playlists only.
+  - While a question is open, playlist sync pauses with the status "Playlist sync paused: confirm in Settings". Other
+    data goes on.
+
+### 9.6 Credentials
+
+No credential of a media server leaves the device in sync data or exported files. `ap-model::credentials` removes the
+user name and password of an address and the parameters `X-Plex-Token`, `X-Emby-Token`, `X-MediaBrowser-Token`,
+`api_key`, `apikey` and `access_token`, in any case and also when they are encoded or nested. Server addresses also lose
+their query and fragment. Received data and imported files are cleaned the same way. Artwork and streams are requested
+with the credentials of the connected provider. Data that is already on the server is replaced by the next normal
+upload, not by one of its own.
 
 ## 10. File and wire formats
 

@@ -1,7 +1,7 @@
 //! Plex client (port of Android `PlexClient`, design §7). The token travels only in the
 //! `X-Plex-Token` header; stored track and artwork URLs never carry it.
 
-use ap_model::{Playlist, SourceType, Track};
+use ap_model::{Playlist, SourceType, Track, strip_url_credentials};
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Url};
@@ -12,7 +12,7 @@ use crate::http::{self, PLEX_CONNECT_TIMEOUT, RetryPolicy};
 use crate::json_ext::{array, number, obj, raw_len, text, to_i32};
 use crate::provider::{
     MAX_PAGES, MediaRequest, ProviderClient, SEARCH_LIMIT, Validation, is_blank,
-    normalize_base_url, parse_url, same_origin, server_media_request, strip_url_tokens,
+    normalize_base_url, parse_url, same_origin, server_media_request, with_user_info,
 };
 
 /// Default `providers.plex.page_size`.
@@ -106,7 +106,8 @@ impl PlexClient {
     }
 
     fn server_url(&self, key: &str) -> String {
-        strip_url_tokens(&format!("{}/{}", self.base, key.trim_start_matches('/')))
+        strip_url_credentials(&format!("{}/{}", self.base, key.trim_start_matches('/')))
+            .into_owned()
     }
 
     /// `{base}{Media[0].Part[0].key}`, or the transcode URL when `Media[0].audioCodec` is not
@@ -295,7 +296,7 @@ impl ProviderClient for PlexClient {
         let stored = track
             .url
             .as_deref()
-            .and_then(|raw| Url::parse(&strip_url_tokens(raw.trim())).ok())
+            .and_then(|raw| Url::parse(&strip_url_credentials(raw.trim())).ok())
             .filter(|url| same_origin(url, &self.base_url));
         let url = if let Some(url) = stored {
             url
@@ -311,7 +312,7 @@ impl ProviderClient for PlexClient {
             parse_url(&built)?
         };
         Ok(MediaRequest {
-            url,
+            url: with_user_info(url, &self.base_url),
             headers: self.auth_headers(),
         })
     }

@@ -3,16 +3,18 @@
 ## Unreleased
 
 - Play paired songs and chains from your Android playlists together, in order, including when shuffling or repeating. Pairs sync between devices and appear together in the queue. **Update all your synced devices before you pair songs**: an older version can remove pairs from your account.
-- When a playlist with pairs was changed both here and on another device, Any Player now asks which version to keep instead of overwriting the other one.
+- When a playlist with pairs was changed both here and on another device, Any Player now asks which version to keep instead of overwriting the other one. Your answer counts only for the versions it asked about, is carried out once the server can be reached, and "use server" replaces only playlists.
+- Tokens and passwords of your media servers are no longer part of synced data and exported files. Older exports and synced data can still hold your Plex token: to be safe, sign out the device in your Plex account and connect Plex again.
 - A song that is in the queue more than once resumes at the right place on your other devices.
 - Jellyfin and Plex songs from synced or imported playlists play when their server is connected.
-- The last song of a list on Spotify hands over to the next song at once, without a gap and without Spotify playing songs of its own. A song you pick on the Spotify device keeps playing.
-- A song added while the AI DJ speaks plays after the song the DJ announces, and a song added just before a break is no longer skipped.
-- Seeking or switching the output device just as a song changes no longer brings back the old song.
-- A slow list of audio devices no longer delays the window or playback.
+- The last song of a list on Spotify plays to its end before the next one starts, and pausing near its end is a pause. A song you pick on the Spotify device keeps playing.
+- A song added while the AI DJ speaks plays after the song the DJ announces, also when you shuffle then, and a song added just before a break is no longer skipped.
+- Seeking or switching the output device just as a song changes no longer brings back the old song or moves the next one.
+- A slow audio device or list of devices no longer delays the window, pause, seek or stop.
+- Pairs of a server that is not connected wait for it with a message instead of being skipped.
 - Settings and playlists changed on another device at the same moment now both arrive.
 - Importing a file that holds two versions of a playlist with "keep local" no longer fails.
-- The first line of a long pair title in the queue is no longer hidden with some fonts.
+- Pairs in the queue show their first song and the following songs on a line each, shortened with "…" when needed.
 
 - Normal launch now assembles the real SQLite, keyring, provider, local/Spotify playback, library, transfer, DJ and sync services. `--demo` remains an independent offline mode.
 - Startup migrates legacy state in place, restores playback paused, bounds provider restoration, and offers per-step Retry and Continue without services. Logs rotate daily with seven retained files; fatal startup errors use a native dialog.

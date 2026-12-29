@@ -360,6 +360,7 @@ dependencies = [
  "indexmap",
  "md-5",
  "pbkdf2",
+ "percent-encoding",
  "proptest",
  "rand 0.9.5",
  "serde",

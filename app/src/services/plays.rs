@@ -85,7 +85,7 @@ fn to_play(id: String, event: &ListeningEvent) -> Play {
         album: track.album.clone(),
         duration_ms: event.duration_ms,
         image_url: if track.source == SourceType::Spotify {
-            track.image_url.clone()
+            track.without_credentials().image_url.clone()
         } else {
             None
         },

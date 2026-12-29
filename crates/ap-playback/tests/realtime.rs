@@ -4,7 +4,7 @@
 mod support;
 use ap_model::{BackendKind, SourceType};
 use ap_playback::local::http::AudioCache;
-use ap_playback::local::{LocalError, OutputFormat, Render, SinkStream};
+use ap_playback::local::{LocalError, Opened, OutputFormat, Render, SinkStream};
 use ap_playback::{AudioSink, Backend, BackendRun, ChangeOrigin, ItemKey, LocalBackend, RunItem};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -50,20 +50,21 @@ impl AudioSink for Callback {
     fn devices(&self) -> Result<Vec<String>, LocalError> {
         Ok(vec![])
     }
-    fn format(&self, _: Option<&str>) -> Result<OutputFormat, LocalError> {
-        Ok(OutputFormat {
-            sample_rate: 8000,
-            channels: 1,
-        })
-    }
-    fn start(
+    fn open(
         &self,
         _: Option<&str>,
         render: Render,
         _: Arc<AtomicBool>,
-    ) -> Result<Box<dyn SinkStream>, LocalError> {
+    ) -> Result<Opened, LocalError> {
         *self.0.lock().unwrap() = Some(render);
-        Ok(Box::new(Stream))
+        Ok(Opened {
+            stream: Box::new(Stream),
+            format: OutputFormat {
+                sample_rate: 8000,
+                channels: 1,
+            },
+            default_name: None,
+        })
     }
 }
 
@@ -114,6 +115,7 @@ async fn cutting_a_run_frees_nothing_in_the_audio_callback() {
     backend
         .load(1, loaded, 0, 0, true, ChangeOrigin::User)
         .await;
+    backend.output_settled().await;
     for _ in 0..16 {
         let nothing = run(vec![]);
         backend

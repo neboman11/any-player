@@ -1300,3 +1300,133 @@ async fn restore_keeps_hidden_pairs_of_a_combined_playlist() {
         [pair("p", A, C)]
     );
 }
+
+/// Every address that a file or the sync server can receive, with a token as older versions and
+/// Android wrote it.
+fn data_with_tokens() -> AnyPlayerStateData {
+    let mut data = sample();
+    let url = |path: &str| {
+        Some(format!(
+            "http://me:FAKE-TOKEN@plex/{path}?X-Plex-Token=FAKE-TOKEN&w=1"
+        ))
+    };
+    data.custom_playlists[0].image_url = url("cover");
+    data.playlist_tracks[0].image_url = Some(
+        "http://plex/photo?url=%2Fthumb%3FX-Plex-Token%3DFAKE-TOKEN&api_key=FAKE-TOKEN".into(),
+    );
+    data.playlist_tracks[0].url = url("song");
+    data
+}
+#[tokio::test]
+async fn no_export_contains_a_token() {
+    let (_dir, db) = database().await;
+    let connections = Arc::new(Connections::default());
+    let service = TransferService::new(db.clone(), connections.clone());
+    let mut plex = StoredConnection::new(SourceType::Plex);
+    plex.server_url = Some("https://me:FAKE-TOKEN@plex:1/base?X-Plex-Token=FAKE-TOKEN".into());
+    plex.token = Some("CONNECTION-TOKEN".into());
+    connections.put(plex.clone()).await.unwrap();
+    service
+        .import_data(
+            data_with_tokens(),
+            MergePolicy::ReplaceAll,
+            false,
+            "import",
+            true,
+        )
+        .await
+        .unwrap();
+    // Rows of a version that stored the addresses as they came.
+    db.call(|c| {
+        Ok(c.execute_batch(
+            "UPDATE playlist_tracks SET url='http://plex/a?X-Plex-Token=FAKE-TOKEN',
+                                        image_url='http://plex/b?api_key=FAKE-TOKEN';
+             UPDATE custom_playlists SET image_url='http://plex/c?x-emby-token=FAKE-TOKEN';",
+        )?)
+    })
+    .await
+    .unwrap();
+    let mut song = ap_model::Track::new("song", "Song", "Artist", SourceType::Plex);
+    song.url = Some("http://plex/a?X-Plex-Token=FAKE-TOKEN".into());
+    song.image_url = Some("http://plex/b?X-Plex-Token=FAKE-TOKEN&w=1".into());
+    let playback = PlaybackStatus {
+        state: PlaybackStateType::Paused,
+        shuffle: true,
+        repeat_mode: RepeatMode::Off,
+        volume: 50,
+        current_track: Some(song.clone()),
+        position: 0,
+        duration: 0,
+        queue: vec![song.clone()],
+        ordered_queue: vec![song],
+        error_message: None,
+    };
+    let export = |mode, pass| service.export_state(mode, pass, Some(playback.clone()), "test");
+    let portable = export(ExportMode::Portable, None).await.unwrap();
+    let private = export(ExportMode::Private, Some("pass")).await.unwrap();
+    let private = decode_state_file(&private, Some("pass")).unwrap().0.data;
+    assert_eq!(
+        private.connections[&SourceType::Plex].server_url,
+        plex.server_url,
+        "the encrypted file restores the connection"
+    );
+    let private = AnyPlayerStateData {
+        connections: indexmap::IndexMap::new(),
+        ..private
+    };
+    for (name, output) in [
+        ("portable state", portable),
+        ("private state", serde_json::to_string(&private).unwrap()),
+        ("config", service.export_config().await.unwrap()),
+        (
+            "playlist sync",
+            service.export_playlists_json().await.unwrap().to_string(),
+        ),
+        (
+            "provider sync",
+            service
+                .export_provider_config_json()
+                .await
+                .unwrap()
+                .to_string(),
+        ),
+    ] {
+        assert!(!output.contains("TOKEN"), "{name}: {output}");
+        assert!(output.contains("plex"), "{name}: {output}");
+    }
+}
+#[tokio::test]
+async fn received_server_address_without_credentials_keeps_the_working_one() {
+    let (_dir, db) = database().await;
+    let connections = Arc::new(Connections::default());
+    let service = TransferService::new(db, connections.clone());
+    let mut plex = StoredConnection::new(SourceType::Plex);
+    plex.server_url = Some("https://me:pw@plex/base".into());
+    connections.put(plex).await.unwrap();
+    let url = || {
+        connections.0.lock().unwrap()[&SourceType::Plex]
+            .server_url
+            .clone()
+            .unwrap()
+    };
+    let own = service.export_config().await.unwrap();
+    service
+        .import_config(&own, MergePolicy::MergeKeepLocal, false)
+        .await
+        .unwrap();
+    let own = service
+        .export_state(ExportMode::Portable, None, None, "test")
+        .await
+        .unwrap();
+    service
+        .import_state(&own, MergePolicy::MergeKeepLocal, None, false)
+        .await
+        .unwrap();
+    assert_eq!(url(), "https://me:pw@plex/base");
+    let moved = r#"{"export_version":1,"provider_configs":{"plex":{"base_url":"https://x:y@other"}},"custom_playlists":[]}"#;
+    service
+        .import_config(moved, MergePolicy::MergeKeepLocal, false)
+        .await
+        .unwrap();
+    assert_eq!(url(), "https://other");
+}

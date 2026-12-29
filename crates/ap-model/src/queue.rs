@@ -84,21 +84,38 @@ impl QueueState {
 
     /// The backend that plays the entry at play-order position `pos`. A song of a disconnected
     /// source counts as unplayable when another song of its block can be played, so that it does
-    /// not stop its block. Panics when out of range.
+    /// not stop its block. When none can, the block waits for its server, also without stream
+    /// addresses, which only the server can tell. Panics when out of range.
     #[must_use]
     pub fn backend_at(&self, pos: usize) -> BackendKind {
         let track = &self.entry_at(pos).track;
-        if self.disconnected.contains(&track.source) {
-            let index = self.order[pos];
-            let block = first_of_block(&self.entries, index)..=last_of_block(&self.entries, index);
-            if self.entries[block].iter().any(|e| {
-                !self.disconnected.contains(&e.track.source)
-                    && self.backend_of(&e.track) != BackendKind::Unplayable
-            }) {
-                return BackendKind::Unplayable;
-            }
+        let kind = self.backend_of(track);
+        if !self.disconnected.contains(&track.source) {
+            return kind;
         }
-        self.backend_of(track)
+        let index = self.order[pos];
+        let block = first_of_block(&self.entries, index)..=last_of_block(&self.entries, index);
+        if block.start() == block.end() {
+            return kind;
+        }
+        let playable = |e: &QueueEntry| {
+            !self.disconnected.contains(&e.track.source)
+                && self.backend_of(&e.track) != BackendKind::Unplayable
+        };
+        if self.entries[block].iter().any(playable) {
+            BackendKind::Unplayable
+        } else {
+            BackendKind::Local
+        }
+    }
+
+    /// Whether the entry at play-order position `pos` is in a block of two or more songs of which
+    /// none can be played until its server is connected again. Panics when out of range.
+    #[must_use]
+    pub fn waits_for_server(&self, pos: usize) -> bool {
+        self.disconnected.contains(&self.entry_at(pos).track.source)
+            && self.block_start(pos) < self.block_end(pos)
+            && self.backend_at(pos) != BackendKind::Unplayable
     }
 
     /// Synced and imported songs of a server have no stream address: the local player asks the
@@ -478,6 +495,40 @@ impl QueueOps {
         }
     }
 
+    /// Takes `tracks` over as new details of the songs of the queue, when these are the same songs
+    /// with the same links and `index` holds the current one. The entries keep their uids, so the
+    /// player goes on. The flag tells that another copy of the current song became current.
+    #[must_use]
+    pub fn take_over_details(
+        s: &QueueState,
+        tracks: &[Track],
+        links: &BTreeSet<usize>,
+        index: usize,
+    ) -> Option<(QueueState, bool)> {
+        let current = s.current()?;
+        let same = tracks.len() == s.entries.len()
+            && tracks.get(index)?.same_track(&current.track)
+            && s.entries
+                .iter()
+                .zip(tracks)
+                .all(|(e, t)| e.track.same_track(t))
+            && *links == s.links();
+        if !same {
+            return None;
+        }
+        let (mut next, moved) = match Self::move_to_copy(s, index) {
+            Some(next) => (next, true),
+            None => (s.clone(), false),
+        };
+        if next.entries.iter().zip(tracks).any(|(e, t)| e.track != *t) {
+            for (entry, track) in Arc::make_mut(&mut next.entries).iter_mut().zip(tracks) {
+                entry.track.clone_from(track);
+            }
+            next.content_version = s.content_version + 1;
+        }
+        Some((next, moved))
+    }
+
     /// Makes the entry at `index` current when it is another copy of the current song. The two
     /// copies swap their uids, so the player keeps the item it plays.
     #[must_use]
@@ -514,11 +565,23 @@ impl QueueOps {
     /// Off: order becomes the identity and the cursor follows the current entry.
     #[must_use]
     pub fn set_shuffle<R: Rng + ?Sized>(s: &QueueState, on: bool, rng: &mut R) -> QueueState {
+        Self::set_shuffle_after(s, on, None, rng)
+    }
+
+    /// [`Self::set_shuffle`] that also keeps everything before play-order position `keep`, which
+    /// must be the start of a block, when it is further than the current block.
+    #[must_use]
+    pub fn set_shuffle_after<R: Rng + ?Sized>(
+        s: &QueueState,
+        on: bool,
+        keep: Option<usize>,
+        rng: &mut R,
+    ) -> QueueState {
         if on == s.shuffle {
             return s.clone();
         }
         let (order, cursor): (Arc<[usize]>, isize) = if on {
-            let keep = s.after_current_block();
+            let keep = s.after_current_block().max(keep.unwrap_or(0));
             let mut heads: Vec<usize> = (keep..s.order.len())
                 .filter(|&pos| s.is_block_start(pos))
                 .map(|pos| s.order[pos])

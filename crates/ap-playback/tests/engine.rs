@@ -126,12 +126,12 @@ impl Backend for Fake {
     async fn pause(&self) {
         self.calls.lock().unwrap().push("pause".into());
     }
-    async fn seek_to(&self, pos: i64) {
+    async fn seek_to(&self, _: ItemKey, pos: i64) {
         self.position.store(pos, Ordering::Relaxed);
     }
     async fn set_volume(&self, _: i32) {}
-    async fn set_repeat_one(&self, on: bool) {
-        self.repeat.store(on, Ordering::Relaxed);
+    async fn set_repeat_one(&self, song: Option<ItemKey>) {
+        self.repeat.store(song.is_some(), Ordering::Relaxed);
     }
     async fn prepare(&self, _: ChangeOrigin) -> bool {
         self.prepares.fetch_add(1, Ordering::Relaxed);
@@ -1674,4 +1674,114 @@ async fn late_item_start_after_unpaired_song_moves_the_cursor() {
     r.start_item(3).await;
     assert_eq!(r.current(), "c");
     assert_eq!(r.local.load_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shuffle_during_a_break_keeps_the_announced_block_and_the_added_songs_next() {
+    let songs = songs(["a", "b", "c", "d", "e", "f", "g"]);
+    for links in [&[][..], &[1]] {
+        let announced: &[&str] = if links.is_empty() {
+            &["b"]
+        } else {
+            &["b", "c"]
+        };
+        // Enough shuffles that one of them would put another song first.
+        for _ in 0..20 {
+            let r = Rig::linked(songs.clone(), links, RepeatMode::Off).await;
+            r.pending_break(2).await;
+            r.start_break().await;
+            r.add("x").await;
+            r.engine.set_shuffle(true, ChangeOrigin::User);
+            settle().await;
+            r.add("y").await;
+            let next: Vec<String> = announced
+                .iter()
+                .chain(&["x", "y"])
+                .map(|id| (*id).to_owned())
+                .collect();
+            assert_eq!(r.upcoming()[..next.len()], next);
+            assert_eq!(r.upcoming().len(), 8, "every song is still to come");
+            r.start_item(2).await;
+            assert!(!r.in_break());
+            assert_eq!(r.current(), "b");
+            r.add("z").await;
+            assert_eq!(r.upcoming()[announced.len() - 1..][..3], ["x", "y", "z"]);
+            // Off again during a break changes nothing about what is next either.
+            r.engine.set_shuffle(false, ChangeOrigin::User);
+            settle().await;
+            assert_eq!(r.upcoming()[announced.len() - 1..][..3], ["x", "y", "z"]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnected_pair_without_addresses_waits_for_its_server() {
+    // b and d are of the disconnected server, and c after them could play.
+    for start in [0, 1] {
+        let r = Rig::new(Arc::default()).await;
+        r.connect(SourceType::Jellyfin, false).await;
+        let tracks = synced(["a", "b", "d", "c"]);
+        r.set_linked(tracks, &[1], start, ChangeOrigin::User, true)
+            .await;
+        if start == 0 {
+            assert_eq!(r.local.songs(), ["a"], "the player could not open the pair");
+            r.end_run(&r.local).await;
+        }
+        assert_eq!(r.current(), "b", "start {start}");
+        assert!(!r.play_requested());
+        assert_eq!(r.status(), PlaybackStateType::Paused);
+        let player = r.engine.player().borrow().clone();
+        assert!(player.disabled_reason.unwrap().contains("Jellyfin"));
+        assert_eq!(player.error, None);
+        assert_eq!(r.local.load_count(), 1 - usize::try_from(start).unwrap());
+        // It goes on once the server is back.
+        r.connect(SourceType::Jellyfin, true).await;
+        r.play().await;
+        assert_eq!(r.current(), "b");
+        assert_eq!(r.local.songs(), ["b", "d", "c"]);
+    }
+    // Without a pair such songs are passed over, as before.
+    let r = Rig::new(Arc::default()).await;
+    r.connect(SourceType::Jellyfin, false).await;
+    let tracks = synced(["b", "d", "c"]);
+    r.set_linked(tracks, &[], 0, ChangeOrigin::User, true).await;
+    assert_eq!(r.current(), "c");
+}
+
+#[tokio::test(start_paused = true)]
+async fn seek_meant_for_a_song_that_has_ended_is_dropped() {
+    let r = Rig::linked(songs(["a", "b"]), &[], RepeatMode::Off).await;
+    // The user seeks in a. Before the engine gets to it, b starts.
+    r.local.position.store(0, Ordering::Relaxed);
+    r.local.event(BackendEvent::ItemStarted {
+        load_id: r.local.latest().0,
+        key: ItemKey::Song(2),
+    });
+    r.engine.seek(30_000, ChangeOrigin::User);
+    settle().await;
+    assert_eq!(r.current(), "b");
+    assert_eq!(r.engine.position_ms(), 0);
+    assert_eq!(r.local.position.load(Ordering::Relaxed), 0);
+    r.engine.seek(20_000, ChangeOrigin::User);
+    settle().await;
+    assert_eq!(r.local.position.load(Ordering::Relaxed), 20_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_copy_that_comes_too_late_changes_nothing() {
+    // The player has gone on from the first a to b when the other device names the second a.
+    let tracks = || songs(["a", "b", "a", "c", "d"]);
+    let r = Rig::linked(tracks(), &[2], RepeatMode::Off).await;
+    let sync = tracks();
+    r.engine
+        .set_queue_linked(sync, [2].into(), 2, ChangeOrigin::Sync, false);
+    r.local.event(BackendEvent::ItemStarted {
+        load_id: r.local.latest().0,
+        key: ItemKey::Song(2),
+    });
+    settle().await;
+    settle().await;
+    assert_eq!(r.current(), "b");
+    assert_eq!(r.upcoming(), ["a", "c", "d"]);
+    assert_eq!(r.local.load_count(), 1, "b plays on");
 }

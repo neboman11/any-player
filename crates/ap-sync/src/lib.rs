@@ -5,7 +5,8 @@
 //! [`SyncEngine::connect`]; edits alone never redirect an already-confirmed account. Observe
 //! [`SyncUiState`] for account conflict and playlist overwrite choices. Dismissing an account
 //! conflict disables automatic synchronization until Connect or the next application start;
-//! dismissing a playlist choice pauses only that domain.
+//! dismissing a playlist choice pauses only that domain and holds until either side changes. The
+//! rules for playlists are listed in `playlist_merge`.
 //!
 //! Playback pushes originate only from discrete user changes, after observing a nonempty queue
 //! since restore, with a 3.5-second remote-apply echo guard and two-second minimum interval.
@@ -18,6 +19,7 @@ mod client;
 mod engine;
 mod network;
 mod pair_restore;
+mod playlist_merge;
 mod plays;
 mod queue_links;
 use ap_model::json::JsonElement;

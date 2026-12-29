@@ -27,7 +27,8 @@ previous from a later song returns to the block start, and repeat one repeats th
 block. Add to Queue inserts after the current block; AI DJ breaks do not interrupt it.
 A song added while a DJ break plays comes after the song or block that the DJ announces.
 A pair mixing Spotify with Jellyfin or Plex may have a short gap between players.
-Songs of a server that is not connected are left out while the rest of the pair plays.
+Songs of a server that is not connected are left out while the rest of the pair plays;
+if nothing is left, playback waits with a message.
 
 **Update Any Player on all your synced devices before you pair songs.** An older version
 does not know pairs and can remove them from your account when it uploads a playlist.

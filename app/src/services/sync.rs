@@ -96,7 +96,7 @@ impl SyncPort for SyncAdapter {
                     .map_err(error)?;
             }
             SyncCommand::Connect => self.engine.connect(),
-            SyncCommand::Pull => self.engine.pull(self.state.borrow().overwrite),
+            SyncCommand::Pull => self.engine.pull(),
             SyncCommand::Resolve(choice) => match choice {
                 SyncChoice::Server => self.engine.resolve_conflict(false),
                 SyncChoice::Device => self.engine.resolve_conflict(true),

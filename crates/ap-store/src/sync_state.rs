@@ -1,5 +1,6 @@
-//! Sync merge bases (`sync_base`), last-seen server versions (`sync_version`) and the targets
-//! whose song pairs were restored (`sync_pairs_restored`), a port of Android `SyncBaseStore`.
+//! Sync merge bases (`sync_base`), last-seen server versions (`sync_version`), the targets whose
+//! song pairs were restored (`sync_pairs_restored`) and the answers to playlist questions
+//! (`sync_playlist_answer`), a port of Android `SyncBaseStore`.
 //! One agreed target per domain: a base recorded for another target reads as absent.
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -57,7 +58,8 @@ pub fn base(conn: &Connection, domain: SyncDomain, target: &str) -> Result<Optio
         .optional()?)
 }
 
-/// Records the base of `domain`, replacing any base for another target.
+/// Records the base of `domain`, replacing any base for another target. Playlists use
+/// [`set_playlists_base`].
 pub fn set_base(
     conn: &Connection,
     domain: SyncDomain,
@@ -68,9 +70,106 @@ pub fn set_base(
     conn.prepare_cached(
         "INSERT INTO sync_base (domain, target, remote_sig, local_sig) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(domain) DO UPDATE SET target = excluded.target, remote_sig = excluded.remote_sig,
-           local_sig = excluded.local_sig",
+           local_sig = excluded.local_sig, had_pairs = 0",
     )?
     .execute(params![domain.as_str(), target, remote, local])?;
+    Ok(())
+}
+
+/// Records the base of the playlists and whether either side had song pairs.
+pub fn set_playlists_base(
+    conn: &Connection,
+    target: &str,
+    base: &SyncSignatures,
+    had_pairs: bool,
+) -> Result<()> {
+    set_base(
+        conn,
+        SyncDomain::Playlists,
+        target,
+        &base.remote,
+        &base.local,
+    )?;
+    conn.prepare_cached("UPDATE sync_base SET had_pairs = ?1 WHERE domain = ?2")?
+        .execute(params![had_pairs, SyncDomain::Playlists.as_str()])?;
+    Ok(())
+}
+
+/// Whether the playlists agreed with `target` had song pairs.
+pub fn playlists_base_had_pairs(conn: &Connection, target: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sync_base
+             WHERE domain = ?1 AND target = ?2 AND had_pairs != 0)",
+        )?
+        .query_row(params![SyncDomain::Playlists.as_str(), target], |r| {
+            r.get(0)
+        })?)
+}
+
+/// What the user said when both sides had changed the playlists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistAnswer {
+    KeepLocal,
+    UseServer,
+    /// Not now. The same question is not asked again.
+    Dismissed,
+}
+
+impl PlaylistAnswer {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepLocal => "local",
+            Self::UseServer => "server",
+            Self::Dismissed => "dismissed",
+        }
+    }
+}
+
+/// The answer to the last playlist question of `target`, with the playlists it was about.
+pub fn playlist_answer(
+    conn: &Connection,
+    target: &str,
+) -> Result<Option<(SyncSignatures, PlaylistAnswer)>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT remote_sig, local_sig, answer FROM sync_playlist_answer WHERE target = ?1",
+        )?
+        .query_row([target], |r| {
+            let about = SyncSignatures {
+                remote: r.get(0)?,
+                local: r.get(1)?,
+            };
+            let answer: String = r.get(2)?;
+            Ok((about, answer))
+        })
+        .optional()?
+        .and_then(|(about, text)| {
+            use PlaylistAnswer::{Dismissed, KeepLocal, UseServer};
+            [KeepLocal, UseServer, Dismissed]
+                .into_iter()
+                .find(|answer| answer.as_str() == text)
+                .map(|answer| (about, answer))
+        }))
+}
+
+pub fn set_playlist_answer(
+    conn: &Connection,
+    target: &str,
+    about: &SyncSignatures,
+    answer: PlaylistAnswer,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO sync_playlist_answer (target, remote_sig, local_sig, answer)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![target, about.remote, about.local, answer.as_str()])?;
+    Ok(())
+}
+
+pub fn clear_playlist_answer(conn: &Connection, target: &str) -> Result<()> {
+    conn.prepare_cached("DELETE FROM sync_playlist_answer WHERE target = ?1")?
+        .execute([target])?;
     Ok(())
 }
 

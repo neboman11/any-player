@@ -113,11 +113,11 @@ impl Backend for FakeBackend {
     }
     async fn play(&self, _: ChangeOrigin) {}
     async fn pause(&self) {}
-    async fn seek_to(&self, pos: i64) {
+    async fn seek_to(&self, _: ItemKey, pos: i64) {
         self.position.store(pos, Ordering::SeqCst);
     }
     async fn set_volume(&self, _: i32) {}
-    async fn set_repeat_one(&self, _: bool) {}
+    async fn set_repeat_one(&self, _: Option<ItemKey>) {}
     async fn stop(&self) {}
     fn position_ms(&self) -> i64 {
         self.position.load(Ordering::SeqCst)
@@ -133,6 +133,8 @@ struct ServerState {
     app: Mutex<Option<String>>,
     requests: Mutex<Vec<(String, String, String)>>,
     failed_push: AtomicBool,
+    /// Stores playlists although the reply gets lost.
+    lost_reply: AtomicBool,
     playlist_put_race: Mutex<Option<JsonElement>>,
     conditional_playlists: AtomicBool,
     not_modified: AtomicBool,
@@ -193,6 +195,9 @@ async fn push(
             return StatusCode::CONFLICT.into_response();
         }
         *snapshot = playlists_snapshot(v + 1, field(&push, "data").clone()).to_string();
+        if s.0.lost_reply.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
     StatusCode::OK.into_response()
 }
@@ -266,6 +271,7 @@ impl Rig {
             app: Mutex::new(None),
             requests: Mutex::new(vec![]),
             failed_push: AtomicBool::new(false),
+            lost_reply: AtomicBool::new(false),
             playlist_put_race: Mutex::new(None),
             conditional_playlists: AtomicBool::new(false),
             not_modified: AtomicBool::new(false),
@@ -418,36 +424,28 @@ fn merge_matrix() {
         local: "old".into(),
     };
     for (local, remote, realtime, expected) in [
-        ("old", "old", false, PlaylistMerge::Unchanged),
-        ("new", "old", false, PlaylistMerge::PushLocal),
-        ("old", "new", false, PlaylistMerge::ApplyRemote),
-        ("new", "new", false, PlaylistMerge::Confirm),
-        ("new", "new", true, PlaylistMerge::PushLocal),
+        ("old", "old", false, Step::Unchanged),
+        ("new", "old", false, Step::Upload),
+        ("old", "new", false, Step::Apply),
+        ("new", "new", false, Step::Ask),
+        ("new", "new", true, Step::Upload),
     ] {
         assert_eq!(
-            playlist_merge(true, false, local, remote, Some(&base), realtime, false),
+            playlist_merge::merge(true, false, local, remote, Some(&base), realtime),
             expected
         );
     }
     assert_eq!(
-        playlist_merge(true, true, "old", "empty", Some(&base), true, false),
-        PlaylistMerge::Confirm
+        playlist_merge::merge(true, true, "old", "empty", Some(&base), true),
+        Step::Ask
     );
     assert_eq!(
-        playlist_merge(true, false, "same", "same", None, false, false),
-        PlaylistMerge::Unchanged
+        playlist_merge::merge(true, false, "a", "b", None, false),
+        Step::Ask
     );
     assert_eq!(
-        playlist_merge(true, false, "a", "b", None, false, false),
-        PlaylistMerge::Confirm
-    );
-    assert_eq!(
-        playlist_merge(false, false, "empty", "b", None, false, false),
-        PlaylistMerge::ApplyRemote
-    );
-    assert_eq!(
-        playlist_merge(true, false, "old", "old", Some(&base), true, true),
-        PlaylistMerge::Confirm
+        playlist_merge::merge(false, false, "empty", "b", None, false),
+        Step::Apply
     );
 }
 #[tokio::test]
@@ -1092,7 +1090,7 @@ async fn import_failure_reports_import_status_and_still_records_version() {
     d.playlists = true;
     let mut rig = Rig::new(d).await;
     rig.snapshot("{\"version\":7,\"playlists\":[{\"playlist\":{\"id\":\"broken\"}}]}");
-    rig.actor.command(Command::Pull(false)).await.unwrap();
+    rig.actor.command(Command::Pull).await.unwrap();
     let status = rig.actor.state.borrow().import_status.clone().unwrap();
     assert!(status.starts_with("Sync import failed: "), "{status}");
     // Not applied: no "Sync pull complete." over the failed import.
@@ -1299,16 +1297,19 @@ fn queue_links_drop_items_that_do_not_match_queue() {
         without_index,
         JsonElement::String("broken".into()),
     ]);
-    assert_eq!(queue_links::decode(&links, &queue), Some([0, 1].into()));
-    assert_eq!(queue_links::decode(&links, &[]), Some([].into()));
+    let decode = |data: &JsonElement, queue: &[Track]| {
+        queue_links::decode(data, |i| Some((i, queue.get(i)?, queue.get(i + 1)?)))
+    };
+    assert_eq!(decode(&links, &queue), Some([0, 1].into()));
+    assert_eq!(decode(&links, &[]), Some([].into()));
     assert_eq!(
-        queue_links::decode(&data(vec![jellyfin_link(0, "one", "other")]), &queue),
+        decode(&data(vec![jellyfin_link(0, "one", "other")]), &queue),
         Some([].into())
     );
     // Missing is not the same as empty.
-    assert_eq!(queue_links::decode(&object([]), &queue), None);
+    assert_eq!(decode(&object([]), &queue), None);
     assert_eq!(
-        queue_links::decode(&object([("queue_links", JsonElement::Null)]), &queue),
+        decode(&object([("queue_links", JsonElement::Null)]), &queue),
         None
     );
 
@@ -1494,7 +1495,7 @@ fn queue_state_fixture() {
         let name = text(field(case, "name")).unwrap();
         let data = json(text(field(case, "app_state_text")).unwrap());
         let queue = decode_queue(&data);
-        let links = queue_links::decode(&data, &queue).map(|links| {
+        let links = queue.links(&data).map(|links| {
             let index = |i: usize| JsonElement::Number(i.to_string());
             JsonElement::Array(links.into_iter().map(index).collect())
         });
@@ -1503,7 +1504,8 @@ fn queue_state_fixture() {
             field(case, "links"),
             "links of {name}"
         );
-        let index = remote_current_index(&data, &queue)
+        let index = queue
+            .current_index(&data)
             .map_or(JsonElement::Null, |i| JsonElement::Number(i.to_string()));
         assert_eq!(&index, field(case, "current_index"), "index of {name}");
         assert_eq!(
@@ -1712,6 +1714,60 @@ impl Rig {
             .await
             .unwrap();
     }
+    fn status(&self) -> String {
+        self.actor.state.borrow().status.clone()
+    }
+    fn asked(&self) -> bool {
+        self.actor.state.borrow().playlist_confirmation_required
+    }
+    /// Tries an answer about all data again.
+    async fn retry_choice(&mut self) {
+        let (_online, rx) = watch::channel(true);
+        self.actor.deps.network = rx;
+        self.actor.choice.as_mut().expect("an answer waits").due = Instant::now();
+        self.actor.timers().await.unwrap();
+    }
+    async fn retry_missed(&mut self) {
+        let (_online, rx) = watch::channel(true);
+        self.actor.deps.network = rx;
+        for missed in self.actor.missed.iter_mut().flatten() {
+            missed.due = Instant::now();
+        }
+        self.actor.timers().await.unwrap();
+    }
+    /// Closes and starts the app; what it knew only in memory is gone.
+    fn restart(&mut self) {
+        let old = &self.actor.deps;
+        let deps = SyncDeps {
+            engine: old.engine.clone(),
+            db: old.db.clone(),
+            settings: old.settings.clone(),
+            secrets: old.secrets.clone(),
+            transfer: old.transfer.clone(),
+            playlists: old.playlists.clone(),
+            catalog: old.catalog.clone(),
+            providers: old.providers.clone(),
+            network: old.network.clone(),
+        };
+        self.actor = Actor::new(
+            deps,
+            watch::channel(SyncUiState::default()).0,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+    }
+    /// Both sides changed the playlists: "Desktop" here, a new pair on the server as version 2.
+    async fn in_conflict() -> Self {
+        let mut rig = Self::synced_playlists().await;
+        rig.rename("Desktop").await;
+        rig.snapshot(playlists_snapshot(
+            2,
+            playlists_payload("Phone", &[("a", "b")]),
+        ));
+        rig.receive_playlists(2).await;
+        assert!(rig.asked());
+        rig
+    }
     /// Runs the automatic playlist upload now, as after a local edit.
     async fn upload_playlists(&mut self) {
         let (online, rx) = watch::channel(true);
@@ -1884,11 +1940,16 @@ async fn restore_runs_for_each_account_on_the_same_server() {
         1,
         playlists_payload("Base", &[("a", "b")]),
     ));
-    assert!(rig.actor.push_domain(0, &a, None).await.unwrap());
-    assert_eq!(rig.paths(), ["/v1/snapshot", "/v1/state/playlists"]);
+    rig.rename("Edited").await;
+    rig.actor.command(Command::Connect).await.unwrap();
+    rig.actor.command(Command::Resolve(true)).await.unwrap();
+    assert_eq!(
+        rig.paths(),
+        ["/v1/snapshot", "/v1/snapshot", "/v1/state/playlists"]
+    );
     assert_eq!(
         rig.pushed_playlists(),
-        [("Base".to_owned(), pairs_json(&[("a", "b")]))]
+        [("Edited".to_owned(), pairs_json(&[("a", "b")]))]
     );
     assert!(rig.pairs_restored().await);
 }
@@ -2114,7 +2175,7 @@ async fn syncing_continues_after_keeping_the_local_playlists() {
         .iter()
         .map(|push| field(push, "expected_version").as_long_lenient())
         .collect();
-    assert_eq!(versions, [None, Some(3)]);
+    assert_eq!(versions, [Some(2), Some(3)]);
     assert_eq!(
         rig.pushed_playlists(),
         ["Desktop", "Later"].map(|name| (name.to_owned(), JsonElement::Null))
@@ -2135,13 +2196,24 @@ async fn keep_local_restores_pairs_only_when_the_server_can_be_read() {
             rig.snapshot("not json");
         }
         rig.actor.command(Command::Resolve(true)).await.unwrap();
-        let pairs = if readable {
-            pairs_json(&[("a", "b")])
-        } else {
-            JsonElement::Null
-        };
-        assert_eq!(rig.pushed_playlists(), [("Base".to_owned(), pairs)]);
         assert_eq!(rig.pairs_restored().await, readable);
+        if !readable {
+            // Nothing is sent before the pairs could be restored, and the user sees why.
+            assert_eq!(rig.pushed_playlists(), []);
+            assert_eq!(rig.status(), ANSWER_WAITS);
+            rig.snapshot(playlists_snapshot(
+                1,
+                playlists_payload("Base", &[("a", "b")]),
+            ));
+            rig.retry_choice().await;
+        }
+        assert_eq!(
+            name_and_pairs(&rig.local_playlists().await),
+            ("Base".to_owned(), pairs_json(&[("a", "b")]))
+        );
+        assert!(rig.pairs_restored().await);
+        assert_eq!(rig.pushed_playlists(), [], "both sides are the same now");
+        assert_eq!(rig.status(), KEPT_LOCAL);
     }
 }
 
@@ -2367,4 +2439,612 @@ async fn restore_reports_pairs_of_an_unknown_source() {
         let warned = status.as_ref().is_some_and(|s| s.contains(WARNING));
         assert_eq!(warned, with_unknown, "{status:?}");
     }
+}
+
+#[tokio::test]
+async fn an_answer_is_void_once_either_side_has_changed() {
+    for (keep_local, local_edit) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut rig = Rig::in_conflict().await;
+        if local_edit {
+            rig.rename("Desktop again").await;
+        } else {
+            rig.snapshot(playlists_snapshot(
+                3,
+                playlists_payload("Phone again", &[("b", "c")]),
+            ));
+        }
+        rig.actor
+            .command(Command::Resolve(keep_local))
+            .await
+            .unwrap();
+        let case = format!("keep local: {keep_local}, local edit: {local_edit}");
+        assert!(rig.asked(), "{case}");
+        assert_eq!(rig.pushed_playlists(), [], "{case}");
+        let local = name_and_pairs(&rig.local_playlists().await).0;
+        assert!(local.starts_with("Desktop"), "{case}");
+        // The new question is about what is there now.
+        rig.actor
+            .command(Command::Resolve(keep_local))
+            .await
+            .unwrap();
+        assert!(!rig.asked(), "{case}");
+        assert_eq!(
+            rig.status(),
+            if keep_local { KEPT_LOCAL } else { PULLED },
+            "{case}"
+        );
+        assert_eq!(rig.pushed_playlists().len(), usize::from(keep_local));
+    }
+}
+
+#[tokio::test]
+async fn an_answer_holds_when_only_other_data_has_changed() {
+    let mut rig = Rig::in_conflict().await;
+    let phone = playlists_payload("Phone", &[("a", "b")]);
+    rig.snapshot(playlists_snapshot(5, phone.clone()));
+    // Another change arrives between the read and the write.
+    *rig.server.0.playlist_put_race.lock().unwrap() = Some(playlists_snapshot(6, phone));
+    rig.actor.command(Command::Resolve(true)).await.unwrap();
+    assert_eq!(rig.status(), ANSWER_WAITS);
+    assert!(rig.actor.domains[0].due.is_some());
+    rig.upload_playlists().await;
+    assert!(!rig.asked());
+    assert_eq!(rig.status(), KEPT_LOCAL);
+    let versions: Vec<_> = rig
+        .pushes("playlists")
+        .iter()
+        .map(|push| field(push, "expected_version").as_long_lenient())
+        .collect();
+    assert_eq!(versions, [Some(5), Some(6)]);
+    let server = json(&rig.server.0.snapshot.lock().unwrap());
+    assert_eq!(name_and_pairs(field(&server, "playlists")).0, "Desktop");
+}
+
+#[tokio::test]
+async fn an_answer_is_tried_until_it_is_done() {
+    for keep_local in [true, false] {
+        for restart in [false, true] {
+            for unreadable in [true, false] {
+                let mut rig = Rig::in_conflict().await;
+                let phone = json(&rig.server.0.snapshot.lock().unwrap());
+                let pushes = usize::from(keep_local && !unreadable);
+                if unreadable {
+                    rig.snapshot("not json");
+                } else if keep_local {
+                    rig.server.0.failed_push.store(true, Ordering::SeqCst);
+                } else {
+                    continue;
+                }
+                rig.actor
+                    .command(Command::Resolve(keep_local))
+                    .await
+                    .unwrap();
+                let case = format!(
+                    "keep local: {keep_local}, restart: {restart}, unreadable: {unreadable}"
+                );
+                assert_eq!(rig.status(), ANSWER_WAITS, "{case}");
+                assert!(!rig.asked(), "{case}");
+                assert_eq!(rig.pushes("playlists").len(), pushes, "{case}");
+                let first = rig.actor.domains[0].due.expect("a retry") - Instant::now();
+                // A notice meanwhile asks nothing.
+                if !unreadable {
+                    rig.receive_playlists(2).await;
+                    assert!(!rig.asked(), "{case}");
+                }
+                rig.upload_playlists().await;
+                let second = rig.actor.domains[0].due.expect("a retry") - Instant::now();
+                assert!(second > first, "{case}: the usual backoff");
+                rig.snapshot(&phone);
+                rig.server.0.failed_push.store(false, Ordering::SeqCst);
+                if restart {
+                    rig.restart();
+                    rig.start().await;
+                } else {
+                    rig.upload_playlists().await;
+                }
+                assert!(!rig.asked(), "{case}");
+                assert!(!rig.actor.state.borrow().playlist_sync_paused, "{case}");
+                let server = json(&rig.server.0.snapshot.lock().unwrap());
+                for playlists in [&rig.local_playlists().await, field(&server, "playlists")] {
+                    let name = name_and_pairs(playlists).0;
+                    assert_eq!(name, if keep_local { "Desktop" } else { "Phone" }, "{case}");
+                }
+                // Done: the next start has nothing to do.
+                let requests = rig.pushes("playlists").len();
+                rig.restart();
+                rig.start().await;
+                assert!(!rig.asked(), "{case}");
+                assert_eq!(rig.pushes("playlists").len(), requests, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_upload_whose_reply_was_lost_raises_no_question() {
+    for (answered, restart, edited) in [
+        (false, true, false),
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+        (true, false, true),
+    ] {
+        let mut rig = if answered {
+            Rig::in_conflict().await
+        } else {
+            let rig = Rig::synced_playlists().await;
+            rig.set_pairs(&[("a", "b")]).await;
+            rig
+        };
+        rig.server.0.lost_reply.store(true, Ordering::SeqCst);
+        if answered {
+            rig.actor.command(Command::Resolve(true)).await.unwrap();
+        } else {
+            rig.upload_playlists().await;
+        }
+        rig.server.0.lost_reply.store(false, Ordering::SeqCst);
+        if edited {
+            rig.rename("Later").await;
+        }
+        if restart {
+            rig.restart();
+            rig.start().await;
+        } else {
+            rig.upload_playlists().await;
+        }
+        let case = format!("answered: {answered}, restart: {restart}, edited: {edited}");
+        assert!(!rig.asked(), "{case}");
+        assert!(!rig.actor.state.borrow().playlist_sync_paused, "{case}");
+        assert_eq!(
+            rig.pushes("playlists").len(),
+            1 + usize::from(edited),
+            "{case}"
+        );
+        let local = signatures::playlists(Some(&rig.local_playlists().await));
+        let base = rig.playlists_base().await;
+        assert_eq!((&base.local, &base.remote), (&local, &local), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_dismissed_question_comes_back_only_for_other_playlists() {
+    let mut rig = Rig::in_conflict().await;
+    rig.actor.command(Command::Dismiss).await.unwrap();
+    assert!(!rig.asked());
+    let phone = json(&rig.server.0.snapshot.lock().unwrap());
+    // Another notice, a reconnect and a start.
+    rig.receive_playlists(3).await;
+    assert!(!rig.asked());
+    rig.merge(&phone).await;
+    assert!(!rig.asked());
+    rig.restart();
+    rig.start().await;
+    assert!(!rig.asked());
+    assert!(rig.actor.state.borrow().playlist_sync_paused);
+    assert_eq!(rig.status(), PAUSED);
+    // Editing on uploads nothing and asks nothing by itself.
+    rig.actor.socket_due = None;
+    rig.rename("Desktop again").await;
+    rig.upload_playlists().await;
+    assert!(!rig.asked());
+    assert_eq!(rig.pushed_playlists(), []);
+    // The user can bring it back.
+    rig.actor.command(Command::Pull).await.unwrap();
+    assert!(rig.asked());
+    rig.actor.command(Command::Dismiss).await.unwrap();
+    rig.snapshot(playlists_snapshot(
+        4,
+        playlists_payload("Phone again", &[("a", "b")]),
+    ));
+    rig.receive_playlists(4).await;
+    assert!(rig.asked());
+}
+
+#[tokio::test]
+async fn use_server_for_playlists_leaves_other_data_alone() {
+    let mut rig = Rig::in_conflict().await;
+    let mut all = domains();
+    all.playlists = true;
+    all.settings = true;
+    all.provider_configuration = true;
+    let settings = rig.actor.deps.settings.clone();
+    settings.update(|s| s.sync.domains = all).await.unwrap();
+    rig.queue("local").await;
+    let enabled = settings.get().player.normalization_enabled;
+    rig.snapshot(json(&format!(
+        r#"{{"version":7,"playlists":{},"app_state":{},"settings":{{"audio_normalization_enabled":{}}},"provider_configuration":{{"plex":{{"base_url":"http://plex"}}}}}}"#,
+        playlists_payload("Phone", &[("a", "b")]),
+        state("remote"),
+        !enabled
+    )));
+    rig.actor.command(Command::Resolve(false)).await.unwrap();
+    assert_eq!(name_and_pairs(&rig.local_playlists().await).0, "Phone");
+    assert_eq!(rig.queue_state().current().unwrap().track.id, "local");
+    assert_eq!(settings.get().player.normalization_enabled, enabled);
+    assert!(rig.connections.0.lock().unwrap().is_empty());
+    // Their own notices still find something new.
+    rig.actor.receive(update("settings", 6)).await.unwrap();
+    assert_eq!(settings.get().player.normalization_enabled, !enabled);
+}
+
+#[tokio::test]
+async fn answer_on_connecting_waits_for_the_server_and_blocks_other_uploads() {
+    for keep_local in [true, false] {
+        let mut rig = Rig::new(domains()).await;
+        let mut both = domains();
+        both.playlists = true;
+        let settings = rig.actor.deps.settings.clone();
+        settings.update(|s| s.sync.domains = both).await.unwrap();
+        rig.queue("local").await;
+        rig.actor
+            .deps
+            .playlists
+            .create("Mine", ap_model::PlaylistType::Standard)
+            .await
+            .unwrap();
+        let server = json(&format!(
+            r#"{{"version":3,"playlists":{},"app_state":{}}}"#,
+            playlists_payload("Phone", &[]),
+            state("remote")
+        ));
+        rig.snapshot(&server);
+        rig.actor.command(Command::Connect).await.unwrap();
+        assert!(rig.actor.state.borrow().conflict_pending);
+        rig.snapshot("not json");
+        rig.actor
+            .command(Command::Resolve(keep_local))
+            .await
+            .unwrap();
+        assert_eq!(rig.status(), ANSWER_WAITS);
+        // Automatic uploads would change the side that the user has just chosen.
+        rig.actor.suppress_until = Instant::now();
+        rig.actor.command(Command::Local).await.unwrap();
+        rig.actor.command(Command::Domains).await.unwrap();
+        rig.actor.timers().await.unwrap();
+        assert_eq!(
+            rig.pushes("app-state").len() + rig.pushes("playlists").len(),
+            0
+        );
+        let first = rig.actor.choice.as_ref().unwrap().due;
+        rig.retry_choice().await;
+        assert!(rig.actor.choice.as_ref().unwrap().due > first);
+        rig.snapshot(&server);
+        rig.retry_choice().await;
+        assert!(rig.actor.choice.is_none());
+        let current = rig.queue_state().current().unwrap().track.id.clone();
+        let local = name_and_pairs(&rig.local_playlists().await).0;
+        if keep_local {
+            assert_eq!((current.as_str(), local.as_str()), ("local", "Mine"));
+            assert_eq!(rig.pushed_playlists(), [("Mine".into(), JsonElement::Null)]);
+            assert_eq!(rig.pushes("app-state").len(), 1);
+            assert_eq!(rig.status(), KEPT_LOCAL);
+        } else {
+            assert_eq!((current.as_str(), local.as_str()), ("remote", "Phone"));
+            assert_eq!(rig.pushed_playlists(), []);
+            assert_eq!(rig.status(), PULLED);
+        }
+    }
+}
+
+#[tokio::test]
+async fn edits_on_both_sides_ask_when_the_agreed_playlists_had_pairs() {
+    let mut rig = Rig::playlists().await;
+    let paired = playlists_snapshot(1, playlists_payload("Base", &[("a", "b")]));
+    rig.merge(&paired).await;
+    rig.set_pairs(&[]).await;
+    rig.rename("Desktop").await;
+    rig.snapshot(playlists_snapshot(2, playlists_payload("Phone", &[])));
+    rig.receive_playlists(2).await;
+    assert!(rig.asked());
+    assert_eq!(rig.pushed_playlists(), []);
+}
+
+#[tokio::test]
+async fn a_failed_fetch_for_a_notice_is_repeated() {
+    let mut rig = Rig::synced_playlists().await;
+    let mut both = domains();
+    both.playlists = true;
+    both.settings = true;
+    let settings = rig.actor.deps.settings.clone();
+    settings.update(|s| s.sync.domains = both).await.unwrap();
+    let enabled = !settings.get().player.normalization_enabled;
+    rig.snapshot("not json");
+    rig.receive_playlists(2).await;
+    rig.actor.receive(update("settings", 3)).await.unwrap();
+    let due = |rig: &Rig, i: usize| rig.actor.missed[i].as_ref().map(|m| m.due - Instant::now());
+    let first = due(&rig, 1).expect("playlists are tried again");
+    assert!(first <= MIN_PUSH);
+    assert_eq!(rig.actor.seen(SyncDomain::Playlists), 1);
+    rig.retry_missed().await;
+    assert!(due(&rig, 1).unwrap() > first);
+    assert_eq!(rig.actor.seen(SyncDomain::Playlists), 1);
+    rig.snapshot(json(&format!(
+        r#"{{"version":3,"playlists":{},"settings":{{"audio_normalization_enabled":{enabled}}}}}"#,
+        playlists_payload("Phone", &[]),
+    )));
+    rig.retry_missed().await;
+    assert_eq!(name_and_pairs(&rig.local_playlists().await).0, "Phone");
+    assert_eq!(settings.get().player.normalization_enabled, enabled);
+    assert!(rig.actor.missed.iter().all(Option::is_none));
+    // Another account has nothing to do with it.
+    rig.snapshot("not json");
+    rig.receive_playlists(4).await;
+    let other = SyncTarget::new(&rig.target.server_target, "other");
+    rig.actor.set_confirmed(Some(other));
+    assert!(rig.actor.missed.iter().all(Option::is_none));
+}
+
+/// The name and pairs of the playlists of one side.
+type Side<'a> = Option<(&'a str, &'a [(&'a str, &'a str)])>;
+/// An answer with the names of the local and remote playlists it was about.
+type Answered<'a> = Option<(PlaylistAnswer, &'a str, &'a str)>;
+/// Every row of the table in `playlist_merge`.
+#[tokio::test]
+async fn playlist_decision_table() {
+    use PlaylistAnswer::{Dismissed, KeepLocal, UseServer};
+    let (none, link): (&[_], &[_]) = (&[], &[("a", "b")]);
+    // Name, base, local, remote, answer, occasion and what must happen.
+    let quiet = Occasion::default();
+    let recent = Occasion {
+        recent: true,
+        ..quiet
+    };
+    let asking = Occasion {
+        asking: true,
+        ..recent
+    };
+    let seed = Occasion {
+        seed: true,
+        ..recent
+    };
+    #[rustfmt::skip]
+    let cases: &[(&str, Side<'_>, Side<'_>, Side<'_>, Answered<'_>, Occasion, Step)] = &[
+        ("same", Some(("B", none)), Some(("X", none)), Some(("X", none)), None, quiet, Step::Agreed),
+        ("same, never agreed", None, Some(("X", link)), Some(("X", link)), None, quiet, Step::Agreed),
+        ("same while asking", Some(("B", none)), Some(("X", none)), Some(("X", none)), None, asking, Step::Agreed),
+        ("same as base while asking", Some(("B", none)), Some(("B", none)), Some(("B", none)), None, asking, Step::Agreed),
+        ("same, dismissed", Some(("B", none)), Some(("X", none)), Some(("X", none)), Some((Dismissed, "X", "Y")), quiet, Step::Agreed),
+        ("connect to empty", None, Some(("L", none)), None, None, seed, Step::Upload),
+        ("answered local", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((KeepLocal, "L", "R")), quiet, Step::Upload),
+        ("answered server", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((UseServer, "L", "R")), quiet, Step::Apply),
+        ("dismissed", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((Dismissed, "L", "R")), recent, Step::Paused),
+        ("answered local, never agreed", None, Some(("L", none)), Some(("R", none)), Some((KeepLocal, "L", "R")), quiet, Step::Upload),
+        ("answered local, server empty", Some(("B", none)), Some(("L", none)), None, Some((KeepLocal, "L", "")), quiet, Step::Upload),
+        ("upload arrived, edited since", Some(("B", none)), Some(("L2", none)), Some(("L", none)), Some((KeepLocal, "L", "R")), quiet, Step::Upload),
+        ("server changed since the answer", Some(("B", none)), Some(("L", none)), Some(("R2", none)), Some((KeepLocal, "L", "R")), recent, Step::Ask),
+        ("edited since the answer", Some(("B", none)), Some(("L2", none)), Some(("R", none)), Some((UseServer, "L", "R")), recent, Step::Ask),
+        ("changed since the dismissal", Some(("B", none)), Some(("L", none)), Some(("R2", none)), Some((Dismissed, "L", "R")), recent, Step::Ask),
+        ("server back to the base", Some(("B", none)), Some(("L", none)), Some(("B", none)), Some((Dismissed, "L", "R")), quiet, Step::Upload),
+        ("server lost all", Some(("B", none)), Some(("B", none)), None, None, recent, Step::Ask),
+        ("never agreed", None, Some(("L", none)), Some(("R", none)), None, recent, Step::Ask),
+        ("nothing here yet", None, None, Some(("R", none)), None, quiet, Step::Apply),
+        ("unchanged", Some(("B", none)), Some(("B", none)), Some(("B", none)), None, quiet, Step::Agreed),
+        ("local edit", Some(("B", none)), Some(("L", none)), Some(("B", none)), None, quiet, Step::Upload),
+        ("remote edit", Some(("B", none)), Some(("B", none)), Some(("R", link)), None, recent, Step::Apply),
+        ("both, old local edit", Some(("B", none)), Some(("L", none)), Some(("R", none)), None, quiet, Step::Ask),
+        ("both, recent", Some(("B", none)), Some(("L", none)), Some(("R", none)), None, recent, Step::Upload),
+        ("both while asking", Some(("B", none)), Some(("L", none)), Some(("R", none)), None, asking, Step::Ask),
+        ("both, remote pairs", Some(("B", none)), Some(("L", none)), Some(("R", link)), None, recent, Step::Ask),
+        ("both, local pairs", Some(("B", none)), Some(("L", link)), Some(("R", none)), None, recent, Step::Ask),
+        ("both, base pairs", Some(("B", link)), Some(("L", none)), Some(("R", none)), None, recent, Step::Ask),
+    ];
+    let rig = Rig::playlists().await;
+    let key = rig.target.key();
+    let payload = |side: Side<'_>| {
+        side.map_or(JsonElement::Array(vec![]), |(name, pairs)| {
+            // As this device writes it.
+            let payload = playlists_payload(name, pairs).to_string();
+            json(&payload.replace(r#","is_distinct":false"#, ""))
+        })
+    };
+    for (name, base, local, remote, answer, occasion, expected) in cases {
+        let signature = |side: Side<'_>| signatures::playlists(Some(&payload(side)));
+        let (local_json, remote) = (payload(*local), payload(*remote));
+        let named =
+            |name: &str| signature((!name.is_empty()).then_some((name, &[] as &[(&str, &str)])));
+        let answer = answer.map(|(answer, local, remote)| {
+            let about = SyncSignatures {
+                remote: named(remote),
+                local: named(local),
+            };
+            (about, answer)
+        });
+        let base = base.map(|(name, pairs)| {
+            let agreed = signature(Some((name, pairs)));
+            let base = SyncSignatures {
+                remote: agreed.clone(),
+                local: agreed,
+            };
+            (base, !pairs.is_empty())
+        });
+        let (key, occasion) = (key.clone(), *occasion);
+        let remote = Remote::of(&object([("playlists", remote)]));
+        let expected_local = signatures::playlists(Some(&local_json));
+        let (step, compared, left) = rig
+            .actor
+            .deps
+            .db
+            .call(move |c| {
+                c.execute_batch("DELETE FROM sync_base; DELETE FROM sync_playlist_answer;")?;
+                import(c, Some(local_json), None)?;
+                sync_state::mark_pairs_restored(c, &key)?;
+                if let Some((base, pairs)) = &base {
+                    sync_state::set_playlists_base(c, &key, base, *pairs)?;
+                }
+                if let Some((about, answer)) = &answer {
+                    sync_state::set_playlist_answer(c, &key, about, *answer)?;
+                }
+                let decision = playlist_merge::decide(c, &key, &remote, occasion)?;
+                let left = sync_state::playlist_answer(c, &key)?;
+                assert_eq!(left.map(|(_, a)| a), decision.answer);
+                Ok((decision.step, decision.compared, decision.answer))
+            })
+            .await
+            .unwrap();
+        assert_eq!(step, *expected, "{name}");
+        assert_eq!(compared.local, expected_local, "{name}");
+        assert_eq!(
+            left.is_some(),
+            name.starts_with("answered") || *name == "dismissed",
+            "{name}"
+        );
+    }
+}
+
+const TOKEN: &str = "FAKE-TOKEN";
+/// A song as Android sent it: its addresses carry the token of that device.
+fn song_with_token(id: &str) -> Track {
+    Track {
+        url: Some(format!("http://plex/{id}?X-Plex-Token={TOKEN}")),
+        image_url: Some(format!("http://plex/{id}.jpg?w=1&X-Plex-Token={TOKEN}")),
+        ..Track::new(id, id, "Artist", SourceType::Plex)
+    }
+}
+fn queue_with_tokens(ids: &[&str]) -> JsonElement {
+    let song = |id: &&str| json(&serde_json::to_string(&song_with_token(id)).unwrap());
+    object([
+        ("current_track", song(&ids[0])),
+        ("queue", JsonElement::Array(ids.iter().map(song).collect())),
+        ("state", JsonElement::String("paused".into())),
+    ])
+}
+fn playlists_with_tokens(name: &str) -> JsonElement {
+    let image = format!(r#","image_url":"http://plex/i?X-Plex-Token={TOKEN}&w=1""#);
+    let plain = playlists_payload(name, &[("a", "b")]).to_string();
+    let plain = plain.replace(
+        r#","artist":"Artist""#,
+        &format!(r#","artist":"Artist"{image}"#),
+    );
+    let entry = format!(r#""name":"{name}""#);
+    json(&plain.replace(&entry, &format!("{entry}{image}")))
+}
+#[tokio::test]
+async fn no_request_contains_a_token_received_from_another_device() {
+    let mut rig = Rig::synced_playlists().await;
+    let all = SyncDomains {
+        app_state: true,
+        playlists: true,
+        settings: true,
+        provider_configuration: true,
+    };
+    let settings = rig.actor.deps.settings.clone();
+    settings.update(|s| s.sync.domains = all).await.unwrap();
+    let mut plex = StoredConnection::new(SourceType::Plex);
+    plex.server_url = Some(format!("https://me:{TOKEN}@plex/?X-Plex-Token={TOKEN}"));
+    plex.token = Some(TOKEN.into());
+    rig.connections.put(plex).await.unwrap();
+    let received = json(&format!(
+        r#"{{"version":2,"playlists":{},"app_state":{},"settings":{{"audio_normalization_enabled":true}}}}"#,
+        playlists_with_tokens("Phone"),
+        queue_with_tokens(&["a", "b"]),
+    ));
+    rig.snapshot(&received);
+    rig.start().await;
+    assert_eq!(rig.queue_state().entries.len(), 2);
+    let engine = rig.actor.deps.engine.clone();
+    engine.play_next(vec![song_with_token("x")]);
+    engine.flush().await;
+    rig.actor.observed.store(true, Ordering::SeqCst);
+    rig.push_queue().await;
+    rig.rename("Desktop").await;
+    rig.upload_playlists().await;
+    let target = rig.target.clone();
+    assert!(rig.actor.push_domain(1, &target, None).await.unwrap());
+    assert!(rig.actor.push_domain(2, &target, None).await.unwrap());
+    let requests = rig.server.0.requests.lock().unwrap().clone();
+    for namespace in [
+        "app-state",
+        "playlists",
+        "settings",
+        "provider-configuration",
+    ] {
+        let path = format!("/v1/state/{namespace}");
+        assert!(requests.iter().any(|r| r.0 == path), "{namespace} was sent");
+    }
+    for (path, _, body) in &requests {
+        assert!(
+            !body.contains(TOKEN) && !path.contains(TOKEN),
+            "{path}: {body}"
+        );
+    }
+    // Everything else of the addresses is still there.
+    let text = |namespace: &str| rig.pushes(namespace).last().unwrap().to_string();
+    assert!(text("app-state").contains("http://plex/x.jpg?w=1"));
+    assert!(text("playlists").contains("http://plex/i?w=1"));
+    assert!(text("provider-configuration").contains(r#""base_url":"https://plex/""#));
+}
+#[tokio::test]
+async fn tokens_in_the_playlists_of_the_server_cause_no_question() {
+    let old = playlists_with_tokens("Phone");
+    // Never agreed, but the same apart from the tokens.
+    let mut rig = Rig::playlists().await;
+    let clean = Remote::of(&object([("playlists", old.clone())])).playlists;
+    assert!(!clean.to_string().contains(TOKEN));
+    rig.actor
+        .deps
+        .db
+        .call(move |c| import(c, Some(clean), None))
+        .await
+        .unwrap();
+    rig.merge(&playlists_snapshot(1, old.clone())).await;
+    assert!(!rig.asked());
+    // A base from the time when addresses were compared as received.
+    let base = rig.playlists_base().await;
+    let target = rig.target.clone();
+    rig.actor
+        .record(
+            SyncDomain::Playlists,
+            &target,
+            signatures::playlists(Some(&old)),
+            base.local,
+        )
+        .await
+        .unwrap();
+    rig.rename("Desktop").await;
+    rig.merge(&playlists_snapshot(1, old)).await;
+    assert!(!rig.asked());
+    assert_eq!(rig.pushed_playlists().len(), 1);
+}
+#[tokio::test]
+async fn positions_in_a_received_queue_count_songs_that_cannot_be_read() {
+    let mut rig = Rig::new(domains()).await;
+    let queue = ["a", "b", "a", "c"];
+    let mut state = paired_state(
+        "a",
+        &queue,
+        Some(vec![jellyfin_link(1, "b", "a"), jellyfin_link(3, "a", "c")]),
+    );
+    let JsonElement::Object(map) = &mut state else {
+        unreachable!()
+    };
+    map.insert(
+        "current_queue_index".into(),
+        JsonElement::Number("3".into()),
+    );
+    let Some(JsonElement::Array(songs)) = map.get_mut("queue") else {
+        unreachable!()
+    };
+    // a, b, ?, a, c: b and a are not next to each other any more.
+    songs.insert(
+        2,
+        json(r#"{"id":"n","title":"N","artist":"A","source":"FUTURE"}"#),
+    );
+    rig.snapshot(app_snapshot(1, state));
+    rig.start().await;
+    let queue = rig.queue_state();
+    assert_eq!(queue.entries.len(), 4);
+    assert_eq!(queue.cursor, 2);
+    assert_eq!(queue.links(), [2].into());
+}
+#[tokio::test]
+async fn other_addresses_for_the_same_songs_change_nothing() {
+    let mut rig = Rig::new(domains()).await;
+    rig.snapshot(app_snapshot(1, paired_state("a", &["a", "b"], None)));
+    rig.start().await;
+    let before = rig.queue_state();
+    let mut remote = paired_state("a", &["a", "b"], None).to_string();
+    remote = remote.replace(r#""url":"http://localhost/a","#, "");
+    remote = remote.replace("http://localhost/b", "http://elsewhere/b");
+    assert!(rig.actor.apply_app(&json(&remote), false).await);
+    assert_eq!(rig.queue_state(), before);
 }

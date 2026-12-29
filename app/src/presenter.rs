@@ -106,6 +106,7 @@ fn row(track: &Track, key: String, index: usize) -> TrackRow {
         image_url: track.image_url.clone().unwrap_or_default().into(),
         index: i32::try_from(index).unwrap_or(i32::MAX),
         block: false,
+        ..TrackRow::default()
     }
 }
 /// The row for the linked songs at play-order `positions`, which must not be empty.
@@ -132,6 +133,10 @@ fn block_row(
     }
     let mut result = row(first, key, index);
     result.title = titles.join(" → ").into();
+    result.title_start = titles[0].into();
+    if titles.len() > 1 {
+        result.title_rest = format!("→ {}", titles[1..].join(" → ")).into();
+    }
     result.artist = artists.join(", ").into();
     result.duration = total.map_or_else(|| "--:--".into(), duration).into();
     result.quality = "".into();
@@ -175,6 +180,11 @@ fn queue_rows(queue: &QueueState) -> (Vec<TrackRow>, Vec<TrackRow>, bool) {
     if has_rest {
         let mut then = block_row(queue, rest, "then".into(), 0);
         then.title = format!("then: {}", then.title).into();
+        if then.title_rest.is_empty() {
+            then.title_rest = std::mem::replace(&mut then.title_start, "then:".into());
+        } else {
+            then.title_start = format!("then: {}", then.title_start).into();
+        }
         next.push(then);
     }
     push_block_rows(&mut next, queue, after_block..queue.order.len());
@@ -420,6 +430,9 @@ impl Bridge {
                     ]))
                     .into(),
                 );
+                if !rows.iter().any(|row| row.block) {
+                    ui.set_queue_row_height(64.0);
+                }
                 ui.set_queue(swap(ui.get_queue(), rows));
                 if ui.get_page() == 0 {
                     ui.invoke_queue_window(ui.get_queue_first(), ui.get_queue_last());
@@ -1317,6 +1330,10 @@ mod tests {
             .map(|r| (r.key.as_str(), r.title.as_str(), r.block))
             .collect()
     }
+    /// The two lines on which the title of a block is shown.
+    fn title_lines(row: &TrackRow) -> (&str, &str) {
+        (row.title_start.as_str(), row.title_rest.as_str())
+    }
 
     #[test]
     fn block_is_one_row() {
@@ -1334,6 +1351,8 @@ mod tests {
             summary(&next),
             [("2", "A → B → C", true), ("5", "Y", false)]
         );
+        assert_eq!(title_lines(&next[0]), ("A", "→ B → C"));
+        assert_eq!(title_lines(&next[1]), ("", ""));
         assert_eq!(next[0].artist, "Mira, Nils");
         assert_eq!(next[0].duration, "6:25");
         assert_eq!(next[0].image_url, "art-A");
@@ -1378,6 +1397,7 @@ mod tests {
             summary(&next),
             [("then", "then: B → C", true), ("4", "X", false)]
         );
+        assert_eq!(title_lines(&next[0]), ("then: B", "→ C"));
         assert_eq!(next[0].artist, "B artist, C artist");
         assert_eq!(next[0].duration, "2:00");
         assert_eq!(next[0].image_url, "art-B");
@@ -1389,6 +1409,7 @@ mod tests {
             summary(&next),
             [("then", "then: C", true), ("4", "X", false)]
         );
+        assert_eq!(title_lines(&next[0]), ("then:", "C"));
         assert_eq!(next[0].quality, "");
 
         let (next, _, has_rest) = queue_rows(&queue(tracks, &[0, 1], 2));
@@ -1475,6 +1496,8 @@ mod tests {
                 index: 3,
                 image_url: "art-A".into(),
                 block: false,
+                title_start: "".into(),
+                title_rest: "".into(),
             }
         );
     }

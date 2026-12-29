@@ -5,12 +5,18 @@ use slint::{ComponentHandle, VecModel, platform::PointerEventButton};
 use std::{cell::RefCell, rc::Rc};
 
 fn row(key: &str, title: &str, block: bool) -> TrackRow {
+    // The songs after the first one are on a line of their own.
+    let split = title.find('→').or(title.find(": ").map(|i| i + 2));
+    let split = split.or(block.then_some(title.len() / 2));
+    let (start, rest) = title.split_at(split.unwrap_or(title.len()));
     TrackRow {
         key: key.into(),
         title: title.into(),
         artist: format!("Artist of {key}").into(),
         duration: "3:00".into(),
         block,
+        title_start: start.into(),
+        title_rest: rest.into(),
         ..TrackRow::default()
     }
 }
@@ -133,4 +139,44 @@ fn chosen_output_stays_selected_when_the_device_list_arrives_late() {
     ui.set_outputs(Rc::new(VecModel::from(devices.to_vec())).into());
     assert_eq!(selected().unwrap(), "Headphones");
     assert_eq!(actions.take(), []);
+}
+
+#[test]
+fn artwork_is_requested_for_the_rows_that_are_visible_whatever_their_height() {
+    use slint::platform::WindowEvent;
+    let titles: Vec<_> = (0..200).map(|i| format!("Song {i:03}")).collect();
+    let rows = titles.iter().map(|title| row("1", title, false)).collect();
+    let (ui, _) = window(rows);
+    for height in [64.0, 100.0] {
+        ui.set_queue_row_height(height);
+        // To the top, then down.
+        for scrolled in [-100_000.0, 1000.0, 4000.0] {
+            let position = slint::LogicalPosition::new(950.0, 300.0);
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y: -scrolled,
+            });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(1));
+            let visible: Vec<_> = titles
+                .iter()
+                .enumerate()
+                .filter(|(_, title)| {
+                    ElementHandle::find_by_accessible_label(&ui, &format!("Jump to {title}"))
+                        .any(|e| (100.0..600.0).contains(&e.absolute_position().y))
+                })
+                .map(|(index, _)| i32::try_from(index).unwrap())
+                .collect();
+            let (first, last) = (ui.get_queue_first(), ui.get_queue_last());
+            let case = format!("{height} px, {scrolled}: {visible:?}, asked {first}..{last}");
+            assert!(visible.len() > 3, "{case}");
+            assert!(first <= visible[0], "{case}");
+            assert!(last > visible[visible.len() - 1], "{case}");
+            assert!(
+                first + 4 >= visible[0] && last <= visible[visible.len() - 1] + 5,
+                "{case}"
+            );
+            assert_eq!(scrolled > 0.0, first > 0, "{case}");
+        }
+    }
 }

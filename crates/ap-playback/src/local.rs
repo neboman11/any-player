@@ -1,7 +1,7 @@
 //! Local decoder → rate converter → half-second SPSC ring → allocation-free audio callback.
 //!
-//! Device creation and decoding stay off tokio. Sink streams stay on their owning OS
-//! thread (CPAL streams need not be Send). Boundary messages share the sample ring, so events
+//! Device calls and decoding stay off tokio and off each other's thread: see `local_output.rs`. Sink
+//! streams stay on the device thread (CPAL streams need not be Send). Boundary messages share the sample ring, so events
 //! describe consumed audio, never decoder look-ahead. CaptureSink exposes manual pumping for
 //! deterministic device-free integration tests.
 #[cfg(any(windows, test))]
@@ -11,6 +11,8 @@ mod cpal_windows;
 pub mod http;
 #[path = "local_null.rs"]
 mod null;
+#[path = "local_output.rs"]
+mod output;
 use crate::backend::{BACKEND_EVENT_CAPACITY, Backend, BackendEvent, BackendRun, ItemKey, RunItem};
 use crate::ports::{PlaybackPersistence, StreamRequest, StreamResolver, track_key};
 use crate::state::ChangeOrigin;
@@ -21,6 +23,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 pub use cpal_windows::CpalSink;
 use http::{AudioCache, HttpSource};
 pub use null::NullSink;
+use output::{Devices, Output, Reply};
 use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::{FftFixedIn, Resampler};
 use std::collections::VecDeque;
@@ -28,7 +31,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex, MutexGuard, PoisonError, TryLockError,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -60,38 +63,34 @@ pub struct OutputFormat {
 pub type Render = Box<dyn FnMut(&mut [f32]) + Send>;
 /// Lifetime guard for a running output stream; drop stops output.
 pub trait SinkStream {}
-/// Output adapter. `start` is called only on the dedicated local worker thread.
+/// A stream as [`AudioSink::open`] opened it.
+pub struct Opened {
+    pub stream: Box<dyn SinkStream>,
+    pub format: OutputFormat,
+    /// The name of the device when the default one was asked for.
+    pub default_name: Option<String>,
+}
+/// Output adapter. Its methods are called on one thread that serves nothing else and can take long.
 pub trait AudioSink: Send + Sync + 'static {
     fn devices(&self) -> Result<Vec<String>, LocalError>;
-    fn format(&self, device: Option<&str>) -> Result<OutputFormat, LocalError>;
-    fn start(
+    /// Opens `device`, or the default one, and starts it with `render`. The format belongs to the
+    /// device that was opened, even if another one becomes the default meanwhile.
+    fn open(
         &self,
         device: Option<&str>,
         render: Render,
         lost: Arc<AtomicBool>,
-    ) -> Result<Box<dyn SinkStream>, LocalError>;
+    ) -> Result<Opened, LocalError>;
     fn default_device_name(&self) -> Option<String> {
         None
     }
-    /// [`LocalBackend`] holds this while it lists, checks, opens or closes devices, so that no two
-    /// of these overlap: native audio plugins are not safe to use from several threads at once.
-    /// Sinks share one for the whole process unless they use no real device.
+    /// Held during every device call, so that no two of these overlap: native audio plugins are not
+    /// safe to use from several threads at once. Sinks share one for the whole process unless they
+    /// use no real device.
     fn device_access(&self) -> &Mutex<()> {
         static ACCESS: Mutex<()> = Mutex::new(());
         &ACCESS
     }
-}
-/// `None` while another thread uses the devices, for example to list them, which can take long.
-fn try_device_access(sink: &dyn AudioSink) -> Option<MutexGuard<'_, ()>> {
-    match sink.device_access().try_lock() {
-        Ok(access) => Some(access),
-        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
-}
-fn device_access(sink: &dyn AudioSink) -> MutexGuard<'_, ()> {
-    let access = sink.device_access().lock();
-    access.unwrap_or_else(PoisonError::into_inner)
 }
 /// CPAL output, default device when selection is None; device loss requests a rebuild.
 #[cfg(not(windows))]
@@ -129,25 +128,25 @@ impl AudioSink for NativeCpalSink {
             .map(|d| d.name().map_err(|e| LocalError::Output(e.to_string())))
             .collect()
     }
-    fn format(&self, name: Option<&str>) -> Result<OutputFormat, LocalError> {
-        let config = Self::device(name)?
-            .default_output_config()
-            .map_err(|e| LocalError::Output(e.to_string()))?;
-        Ok(OutputFormat {
-            sample_rate: config.sample_rate().0,
-            channels: config.channels(),
-        })
-    }
-    fn start(
+    fn open(
         &self,
         name: Option<&str>,
         mut render: Render,
         lost: Arc<AtomicBool>,
-    ) -> Result<Box<dyn SinkStream>, LocalError> {
+    ) -> Result<Opened, LocalError> {
         let device = Self::device(name)?;
+        let default_name = if name.is_none() {
+            device.name().ok()
+        } else {
+            None
+        };
         let supported = device
             .default_output_config()
             .map_err(|e| LocalError::Output(e.to_string()))?;
+        let format = OutputFormat {
+            sample_rate: supported.sample_rate().0,
+            channels: supported.channels(),
+        };
         let config: cpal::StreamConfig = supported.clone().into();
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(
@@ -204,7 +203,11 @@ impl AudioSink for NativeCpalSink {
         stream
             .play()
             .map_err(|e| LocalError::Output(e.to_string()))?;
-        Ok(Box::new(CpalStream { _stream: stream }))
+        Ok(Opened {
+            stream: Box::new(CpalStream { _stream: stream }),
+            format,
+            default_name,
+        })
     }
 }
 struct CaptureState {
@@ -274,32 +277,32 @@ impl AudioSink for CaptureSink {
     fn devices(&self) -> Result<Vec<String>, LocalError> {
         Ok(vec!["Capture".into()])
     }
-    fn format(&self, _: Option<&str>) -> Result<OutputFormat, LocalError> {
-        Ok(self.format)
-    }
-    fn start(
+    fn open(
         &self,
         _: Option<&str>,
         render: Render,
         _: Arc<AtomicBool>,
-    ) -> Result<Box<dyn SinkStream>, LocalError> {
+    ) -> Result<Opened, LocalError> {
         let mut state = self.state.lock().expect("capture poisoned");
         state.generation += 1;
         state.render = Some(render);
-        Ok(Box::new(CaptureStream {
-            state: self.state.clone(),
-            generation: state.generation,
-        }))
+        Ok(Opened {
+            stream: Box::new(CaptureStream {
+                state: self.state.clone(),
+                generation: state.generation,
+            }),
+            format: self.format,
+            default_name: None,
+        })
     }
 }
 struct Shared {
     playing: AtomicBool,
-    /// An audio callback is running. See [`Worker::halt`].
-    in_callback: AtomicBool,
     rendering: AtomicBool,
     normalization: AtomicBool,
     volume: AtomicI32,
-    repeat: AtomicBool,
+    /// The song to play again and again. The callback does not use it.
+    repeat: Mutex<Option<ItemKey>>,
     position: AtomicU64,
     duration: AtomicI64,
     sample_rate: AtomicU64,
@@ -312,11 +315,10 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             playing: AtomicBool::new(false),
-            in_callback: AtomicBool::new(false),
             rendering: AtomicBool::new(false),
             normalization: AtomicBool::new(false),
             volume: AtomicI32::new(100),
-            repeat: AtomicBool::new(false),
+            repeat: Mutex::default(),
             position: AtomicU64::new(0),
             duration: AtomicI64::new(0),
             sample_rate: AtomicU64::new(48_000),
@@ -357,12 +359,15 @@ impl From<BackendEvent> for Rendered {
 }
 enum Command {
     Load(u64, BackendRun, usize, i64, bool),
-    Upcoming(u64, BackendRun, ItemKey),
+    /// With `true` the current song plays on, whatever the change.
+    Upcoming(u64, BackendRun, ItemKey, bool),
     Item(ItemKey, i64),
-    Seek(i64),
+    Seek(ItemKey, i64),
     Transport(bool),
     Stop,
     Device(Option<String>),
+    /// Done once no output is being opened.
+    Settled,
 }
 struct Envelope {
     command: Command,
@@ -372,7 +377,7 @@ pub struct LocalBackend {
     commands: std::sync::mpsc::Sender<Envelope>,
     events: broadcast::Sender<BackendEvent>,
     shared: Arc<Shared>,
-    sink: Arc<dyn AudioSink>,
+    devices: Devices,
 }
 impl LocalBackend {
     pub fn new(
@@ -385,7 +390,8 @@ impl LocalBackend {
         let (events, _) = broadcast::channel(BACKEND_EVENT_CAPACITY);
         let shared = Arc::new(Shared::default());
         let runtime = tokio::runtime::Handle::current();
-        let worker_sink = sink.clone();
+        let (devices, replies) = Devices::spawn(sink)?;
+        let worker_devices = devices.clone();
         let worker_shared = shared.clone();
         let worker_events = events.clone();
         std::thread::Builder::new()
@@ -395,7 +401,8 @@ impl LocalBackend {
                     resolver,
                     persistence,
                     cache,
-                    sink: worker_sink,
+                    devices: worker_devices,
+                    replies,
                     runtime,
                     shared: worker_shared,
                     events: worker_events,
@@ -405,10 +412,11 @@ impl LocalBackend {
                     opened: 0,
                     decoder: None,
                     producer: None,
-                    stream: None,
+                    output: None,
+                    opening: None,
+                    opens: 0,
                     messages: VecDeque::new(),
                     device: None,
-                    lost: Arc::default(),
                     format: OutputFormat {
                         sample_rate: 48_000,
                         channels: 2,
@@ -416,11 +424,11 @@ impl LocalBackend {
                     ended: false,
                     prefetch: None,
                     next_default_check: std::time::Instant::now(),
-                    default_name: None,
+                    checking_default: false,
                     audible: None,
                     loaded: VecDeque::new(),
                     waiting: None,
-                    retired: vec![],
+                    settled: vec![],
                 };
                 worker.run(&rx);
             })?;
@@ -428,7 +436,7 @@ impl LocalBackend {
             commands,
             events,
             shared,
-            sink,
+            devices,
         })
     }
     async fn command(&self, command: Command) {
@@ -440,11 +448,16 @@ impl LocalBackend {
     /// Lists the output devices. This can take long and waits for other uses of the devices, so it
     /// must run on a blocking thread. Playback commands do not wait for it.
     pub fn output_devices(&self) -> Result<Vec<String>, LocalError> {
-        let _access = device_access(&*self.sink);
-        self.sink.devices()
+        self.devices.list()
     }
+    /// Switches as soon as the device is open. Until then the present one plays on.
     pub async fn select_output_device(&self, name: Option<String>) {
         self.command(Command::Device(name)).await;
+    }
+    /// Resolves once no output is being opened, for tests that count samples.
+    #[doc(hidden)]
+    pub async fn output_settled(&self) {
+        self.command(Command::Settled).await;
     }
 }
 #[async_trait]
@@ -468,7 +481,12 @@ impl Backend for LocalBackend {
             .await;
     }
     async fn update_upcoming(&self, id: u64, run: BackendRun, current: ItemKey) {
-        self.command(Command::Upcoming(id, run, current)).await;
+        self.command(Command::Upcoming(id, run, current, false))
+            .await;
+    }
+    async fn switch_copy(&self, id: u64, run: BackendRun, current: ItemKey) {
+        self.command(Command::Upcoming(id, run, current, true))
+            .await;
     }
     async fn seek_to_item(&self, key: ItemKey, position: i64) {
         self.command(Command::Item(key, position)).await;
@@ -479,8 +497,8 @@ impl Backend for LocalBackend {
     async fn pause(&self) {
         self.command(Command::Transport(false)).await;
     }
-    async fn seek_to(&self, position: i64) {
-        self.command(Command::Seek(position)).await;
+    async fn seek_to(&self, key: ItemKey, position: i64) {
+        self.command(Command::Seek(key, position)).await;
     }
     async fn set_volume(&self, volume: i32) {
         self.shared
@@ -490,8 +508,8 @@ impl Backend for LocalBackend {
     async fn set_normalization(&self, enabled: bool) {
         self.shared.normalization.store(enabled, Ordering::Release);
     }
-    async fn set_repeat_one(&self, one: bool) {
-        self.shared.repeat.store(one, Ordering::Release);
+    async fn set_repeat_one(&self, song: Option<ItemKey>) {
+        *self.shared.repeat.lock().expect("repeat poisoned") = song;
     }
     async fn stop(&self) {
         self.command(Command::Stop).await;
@@ -517,7 +535,6 @@ fn render(
     format: OutputFormat,
     load_id: u64,
 ) -> Render {
-    let callback = shared.clone();
     let mut gain = 1.0_f32;
     let mut applied = 0.0_f32;
     let mut target = 0.0_f32;
@@ -525,7 +542,7 @@ fn render(
     let mut channel = 0_u16;
     // Holds what could not be sent. Dropping it here would free memory in the callback.
     let mut pending = None;
-    let mut render = move |output: &mut [f32]| {
+    Box::new(move |output: &mut [f32]| {
         output.fill(0.0);
         if !shared.playing.load(Ordering::SeqCst) {
             return;
@@ -653,11 +670,6 @@ fn render(
                 }
             }
         }
-    };
-    Box::new(move |output| {
-        callback.in_callback.store(true, Ordering::SeqCst);
-        render(output);
-        callback.in_callback.store(false, Ordering::SeqCst);
     })
 }
 struct Decoded {
@@ -893,18 +905,23 @@ impl Decoded {
         }
     }
 }
-/// An output that is still to be opened, at `Worker::index`.
+/// The same song id means something else on another server.
+fn cache_key(request: &StreamRequest, key: &str) -> String {
+    format!("{key}@{}", request.url.origin().ascii_serialization())
+}
+/// Where to start, at `Worker::index`, once there is an output.
 struct Waiting {
     position: i64,
     play: bool,
-    /// Report the position once open: the engine knows it for a new run, not for a rebuilt output.
+    /// Report the position then: the engine knows it for a new run, not for a rebuilt output.
     report: bool,
 }
 struct Worker {
     resolver: Arc<dyn StreamResolver>,
     persistence: Arc<dyn PlaybackPersistence>,
     cache: AudioCache,
-    sink: Arc<dyn AudioSink>,
+    devices: Devices,
+    replies: std::sync::mpsc::Receiver<Reply>,
     runtime: tokio::runtime::Handle,
     shared: Arc<Shared>,
     events: broadcast::Sender<BackendEvent>,
@@ -915,56 +932,56 @@ struct Worker {
     opened: u64,
     decoder: Option<Decoded>,
     producer: Option<Producer<Message>>,
-    stream: Option<Box<dyn SinkStream>>,
+    /// The open output. It stays for later runs until playback stops or another one is ready.
+    output: Option<Output>,
+    /// The number of the output that is being opened, and how many were.
+    opening: Option<u64>,
+    opens: u64,
     messages: VecDeque<Message>,
     device: Option<String>,
-    lost: Arc<AtomicBool>,
     format: OutputFormat,
     ended: bool,
     prefetch: Option<ItemKey>,
     next_default_check: std::time::Instant,
-    default_name: Option<String>,
+    /// The name of the default device was asked for.
+    checking_default: bool,
     /// The item whose start was reported last, which is all that the engine can know. `None` once
     /// nothing may be reported any more.
     audible: Option<Arc<Mutex<Option<ItemKey>>>>,
     /// The items opened for the present output that can still be heard, with their numbers.
     loaded: VecDeque<(u64, ItemKey)>,
-    /// Set until the devices are free for a new output. Commands apply to it meanwhile.
+    /// Set until there is an output. Commands apply to it meanwhile.
     waiting: Option<Waiting>,
-    /// Silent outputs to close as soon as the devices are free.
-    retired: Vec<Box<dyn SinkStream>>,
+    /// Who waits for [`Command::Settled`].
+    settled: Vec<oneshot::Sender<()>>,
 }
 impl Worker {
     fn emit(&self, event: BackendEvent) {
         let _ = self.events.send(event);
     }
-    /// Silences the output, stops its events and closes it. Afterwards no callback is running, so
-    /// what the last one published stays as it is. Returns the item reported last and whether the
-    /// output was playing.
+    /// Silences the output and stops its events. Afterwards no callback is running, so what the last
+    /// one published stays as it is. Returns the item reported last and whether the output was
+    /// playing.
     fn halt(&mut self) -> (Option<ItemKey>, bool) {
         let playing = self.shared.playing.swap(false, Ordering::SeqCst);
         let playing = self.waiting.as_ref().map_or(playing, |w| w.play);
-        // A callback that starts now sees that nothing plays. One that runs already takes far less
-        // than this; the limit is for a callback that died with its device.
-        let limit = std::time::Instant::now() + Duration::from_millis(100);
-        while self.shared.in_callback.load(Ordering::SeqCst) && std::time::Instant::now() < limit {
-            std::thread::yield_now();
+        if self.output.as_ref().is_some_and(|output| !output.is_idle()) {
+            // Its callback hangs, so it can play nothing any more.
+            self.close_output();
         }
         let audible = self.audible.take();
         let known = audible.and_then(|a| a.lock().expect("audible item poisoned").take());
-        self.retired.extend(self.stream.take());
-        self.close_retired();
         (known, playing)
     }
-    fn close_retired(&mut self) {
-        if !self.retired.is_empty()
-            && let Some(_access) = try_device_access(&*self.sink)
-        {
-            self.retired.clear();
+    fn close_output(&mut self) {
+        if let Some(output) = self.output.take() {
+            output.disable();
         }
     }
     fn stop(&mut self) {
         self.halt();
+        self.close_output();
+        self.opening = None;
         self.waiting = None;
         self.producer = None;
         self.decoder = None;
@@ -985,12 +1002,16 @@ impl Worker {
             .unwrap_or_else(|| self.last_opened());
         (index, self.position())
     }
-    fn start_stream(&mut self) -> Result<(), LocalError> {
+    /// Hands a new run to the output.
+    fn start_run(&mut self) {
+        let Some(output) = &mut self.output else {
+            return;
+        };
         self.shared.rendering.store(false, Ordering::Release);
         self.shared.cut.store(u64::MAX, Ordering::SeqCst);
         self.shared.started.store(self.opened, Ordering::SeqCst);
         self.loaded.clear();
-        self.format = self.sink.format(self.device.as_deref())?;
+        self.format = output.format;
         self.shared
             .sample_rate
             .store(u64::from(self.format.sample_rate), Ordering::Release);
@@ -1020,15 +1041,14 @@ impl Worker {
                 let _ = events.send(event);
             }
         });
-        self.lost.store(false, Ordering::Release);
-        self.stream = Some(self.sink.start(
-            self.device.as_deref(),
-            render(consumer, self.shared.clone(), tx, self.format, self.load),
-            self.lost.clone(),
-        )?);
+        output.play(render(
+            consumer,
+            self.shared.clone(),
+            tx,
+            self.format,
+            self.load,
+        ));
         self.producer = Some(producer);
-        self.default_name = self.sink.default_device_name();
-        Ok(())
     }
     fn open(&mut self, position: i64, repeated: bool) -> Result<(), LocalError> {
         self.opened += 1;
@@ -1113,38 +1133,46 @@ impl Worker {
                     .map_err(|()| io::Error::other("Invalid file URL"))?,
             )?))
         } else {
-            Ok(Box::new(HttpSource::new(
-                request,
-                key.into(),
-                self.cache.clone(),
-            )?))
+            let key = cache_key(&request, key);
+            Ok(Box::new(HttpSource::new(request, key, self.cache.clone())?))
         }
     }
-    /// Rebuilds the output at the item at `index`.
+    /// Starts again at the item at `index`.
     fn restart(&mut self, position: i64) -> Result<(), LocalError> {
         let (_, playing) = self.halt();
         self.reopen(position, playing)
     }
-    /// Rebuilds the output at the song that is really playing and, unless the user `seek`s, at its
-    /// position. The engine may not know this song yet. A seek was meant for the song before it
-    /// then, which is over, so the new song just plays on.
-    fn rebuild(&mut self, seek: Option<i64>) -> Result<(), LocalError> {
+    /// Whether the output is at the item `key`, as far as it is known without stopping it.
+    fn plays(&self, key: &ItemKey) -> bool {
+        let (index, _) = self.heard();
+        self.run.get(index).is_some_and(|item| item.key() == *key)
+    }
+    /// Starts again at the song that is really playing and, unless the user seeks in it, at its
+    /// position. The engine may not know this song yet. A seek was meant for another one then,
+    /// which is over, so this one just plays on.
+    fn rebuild(&mut self, seek: Option<(&ItemKey, i64)>) -> Result<(), LocalError> {
+        let (key, heard, playing) = self.stop_where_heard();
+        let position = seek
+            .filter(|(meant, _)| key.as_ref() == Some(meant))
+            .map_or(heard, |(_, position)| position);
+        self.reopen(position, playing)
+    }
+    /// Halts and makes the song that was really playing the one to go on with. Returns it, its
+    /// position and whether it was playing.
+    fn stop_where_heard(&mut self) -> (Option<ItemKey>, i64, bool) {
         let (known, playing) = self.halt();
         let (index, heard) = self.heard();
         self.index = index;
-        let unreported = self
-            .run
-            .get(index)
-            .map(RunItem::key)
-            .filter(|key| known.is_some_and(|known| known != *key));
-        let seek = seek.filter(|_| unreported.is_none());
-        if let Some(key) = unreported {
+        let key = self.run.get(index).map(RunItem::key);
+        if let Some(key) = &key
+            && known.is_some_and(|known| known != *key)
+        {
             self.emit(BackendEvent::ItemStarted {
                 load_id: self.load,
-                key,
+                key: key.clone(),
             });
         }
-        self.reopen(seek.unwrap_or(heard), playing)
+        (key, heard, playing)
     }
     fn reopen(&mut self, position: i64, play: bool) -> Result<(), LocalError> {
         if play {
@@ -1161,7 +1189,7 @@ impl Worker {
             report: true,
         })
     }
-    /// Opens a new output now or, if another thread uses the devices, once they are free.
+    /// Starts the run at `waiting`, now or once an output is open.
     fn start(&mut self, waiting: Waiting) -> Result<(), LocalError> {
         self.producer = None;
         self.decoder = None;
@@ -1170,24 +1198,21 @@ impl Worker {
         let position = u64::try_from(waiting.position).unwrap_or(0) * rate / 1000;
         self.shared.position.store(position, Ordering::Release);
         self.waiting = Some(waiting);
-        self.open_waiting()
-    }
-    fn open_waiting(&mut self) -> Result<(), LocalError> {
-        let sink = self.sink.clone();
-        if self.waiting.is_none() {
+        if self.output.is_none() {
+            if self.opening.is_none() {
+                self.open_output();
+            }
             return Ok(());
         }
-        let Some(access) = try_device_access(&*sink) else {
-            return Ok(());
-        };
+        self.start_waiting()
+    }
+    fn start_waiting(&mut self) -> Result<(), LocalError> {
         let Some(waiting) = self.waiting.take() else {
             return Ok(());
         };
-        self.retired.clear();
-        self.start_stream()?;
-        drop(access);
+        self.start_run();
         self.open(waiting.position, false)?;
-        self.shared.playing.store(waiting.play, Ordering::Release);
+        self.shared.playing.store(waiting.play, Ordering::SeqCst);
         if waiting.report {
             self.emit(BackendEvent::PositionDiscontinuity {
                 load_id: self.load,
@@ -1196,6 +1221,55 @@ impl Worker {
             });
         }
         Ok(())
+    }
+    /// Asks for an output on the chosen device. The present one plays on until it is there.
+    fn open_output(&mut self) {
+        self.opens += 1;
+        self.opening = Some(self.opens);
+        self.devices
+            .open(self.opens, self.device.clone(), self.shared.clone());
+    }
+    fn on_reply(&mut self, reply: Reply) -> Result<(), LocalError> {
+        match reply {
+            Reply::Default(name) => {
+                self.checking_default = false;
+                if self.device.is_none()
+                    && self.opening.is_none()
+                    && let Some(output) = &self.output
+                    && output.name != name
+                {
+                    self.open_output();
+                }
+            }
+            // Not needed any more: this closes it.
+            Reply::Opened(id, _) if self.opening != Some(id) => {}
+            Reply::Opened(_, Ok(output)) => {
+                self.opening = None;
+                if self.waiting.is_none() {
+                    self.switch_output(Some(output))?;
+                } else {
+                    self.output = Some(output);
+                    self.start_waiting()?;
+                }
+            }
+            Reply::Opened(_, Err(error)) => {
+                self.opening = None;
+                if self.output.is_none() {
+                    return Err(error);
+                }
+                // Some systems open a device only once.
+                self.switch_output(None)?;
+            }
+        }
+        Ok(())
+    }
+    /// Closes the present output and goes on at the same place on `next`, or on one that is still
+    /// to be opened.
+    fn switch_output(&mut self, next: Option<Output>) -> Result<(), LocalError> {
+        let (_, position, playing) = self.stop_where_heard();
+        self.close_output();
+        self.output = next;
+        self.reopen(position, playing)
     }
     /// Replaces the run while a block of two or more songs plays, without restarting the output.
     /// The current song is at `old` in the present run and at `new` in `items`. When the decoder
@@ -1208,7 +1282,7 @@ impl Worker {
             let same = 1 + self.run[old + 1..]
                 .iter()
                 .zip(&items[new + 1..])
-                .take_while(|(a, b)| a == b)
+                .take_while(|(a, b)| a.is_same(b))
                 .count();
             let change = old + same;
             let last_opened = self.last_opened();
@@ -1242,6 +1316,16 @@ impl Worker {
             self.run = items;
             return;
         }
+    }
+    /// Whether the song after the one at `index` belongs to a pair, also with a DJ break between
+    /// them.
+    fn pair_follows(&self, index: usize) -> bool {
+        let mut songs = self.run[index + 1..]
+            .iter()
+            .filter(|item| matches!(item, RunItem::Song { .. }));
+        songs
+            .next()
+            .is_some_and(|song| song.block_end_uid().is_some())
     }
     /// The position in the run of the item opened last.
     fn last_opened(&self) -> usize {
@@ -1303,7 +1387,7 @@ impl Worker {
                     report: false,
                 })?;
             }
-            Command::Upcoming(id, run, _) if id == self.load && self.waiting.is_some() => {
+            Command::Upcoming(id, run, _, _) if id == self.load && self.waiting.is_some() => {
                 // Nothing is decoded yet.
                 let key = self.run.get(self.index).map(RunItem::key);
                 if let Some(index) = run.items.iter().position(|i| Some(i.key()) == key) {
@@ -1311,16 +1395,12 @@ impl Worker {
                     self.run = run.items;
                 }
             }
-            Command::Upcoming(id, run, current) if id == self.load => {
+            Command::Upcoming(id, run, current, keep) if id == self.load => {
                 // Already-decoded look-ahead can contain removed items. Rebuild from consumed
                 // position when the future changes; the usual sliding-only edit retains ring.
                 let new_index = run.items.iter().position(|i| i.key() == current);
                 if let (Some(old), Some(new)) = (self.loaded_index(&current), new_index)
-                    && (run.items[new].block_end_uid().is_some()
-                        || self
-                            .run
-                            .get(old + 1)
-                            .is_some_and(|next| next.block_end_uid().is_some()))
+                    && (keep || run.items[new].block_end_uid().is_some() || self.pair_follows(old))
                 {
                     // The output can already be inside the next block even while the engine
                     // still names its predecessor. The cut handshake preserves either outcome.
@@ -1332,8 +1412,8 @@ impl Worker {
                     let old_tail = &self.run[old..];
                     let new_tail = &run.items[new..];
                     // Appending a sliding window must not restart the audible item or ring.
-                    let changed =
-                        new_tail.len() < old_tail.len() || new_tail[..old_tail.len()] != *old_tail;
+                    let changed = new_tail.len() < old_tail.len()
+                        || !old_tail.iter().zip(new_tail).all(|(a, b)| a.is_same(b));
                     self.run = run.items;
                     if changed {
                         self.index = new;
@@ -1344,15 +1424,17 @@ impl Worker {
                     }
                 }
             }
-            Command::Upcoming(..) => {}
+            Command::Upcoming(..) | Command::Settled => {}
             Command::Item(key, position) => {
                 if let Some(index) = self.run.iter().position(|i| i.key() == key) {
                     self.index = index;
                     self.restart(position)?;
                 }
             }
-            Command::Seek(position) => {
-                self.rebuild(Some(position.max(0)))?;
+            Command::Seek(key, position) => {
+                if self.plays(&key) {
+                    self.rebuild(Some((&key, position.max(0))))?;
+                }
             }
             Command::Stop => {
                 self.stop();
@@ -1361,7 +1443,7 @@ impl Worker {
             Command::Device(name) => {
                 self.device = name;
                 if !self.run.is_empty() {
-                    self.rebuild(None)?;
+                    self.open_output();
                 }
             }
         }
@@ -1419,8 +1501,11 @@ impl Worker {
                         .unwrap_or(i64::MAX),
                         duration_ms: duration,
                     }));
-                let repeat = self.shared.repeat.load(Ordering::Acquire)
-                    && matches!(self.run.get(self.index), Some(RunItem::Song { .. }));
+                // The next song can be decoded already while the one to repeat still plays.
+                let repeat = self.run.get(self.index).is_some_and(|item| {
+                    let song = self.shared.repeat.lock().expect("repeat poisoned");
+                    item.block_end_uid().is_none() && song.as_ref() == Some(&item.key())
+                });
                 if !repeat {
                     self.index += 1;
                 }
@@ -1476,11 +1561,12 @@ impl Worker {
                     return Ok(());
                 }
                 let key = track_key(&track);
-                let mut source = HttpSource::new(request.clone(), key.clone(), cache.clone())?;
+                let cached = cache_key(&request, &key);
+                let mut source = HttpSource::new(request.clone(), cached.clone(), cache.clone())?;
                 source.prefetch()?;
                 if runtime.block_on(persistence.track_gain(&key)).is_none() {
                     let mut decoder = Decoded::open(
-                        Box::new(HttpSource::new(request, key.clone(), cache)?),
+                        Box::new(HttpSource::new(request, cached, cache)?),
                         format,
                         0,
                     )?;
@@ -1497,6 +1583,10 @@ impl Worker {
     fn run(&mut self, rx: &std::sync::mpsc::Receiver<Envelope>) {
         loop {
             match rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(Envelope {
+                    command: Command::Settled,
+                    done,
+                }) => self.settled.push(done),
                 Ok(envelope) => {
                     if let Err(error) = self.handle(envelope.command) {
                         self.error(&error);
@@ -1506,32 +1596,37 @@ impl Worker {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            self.close_retired();
-            if let Err(error) = self.open_waiting() {
-                self.error(&error);
+            while let Ok(reply) = self.replies.try_recv() {
+                if let Err(error) = self.on_reply(reply) {
+                    self.error(&error);
+                }
             }
-            if self.stream.is_some() {
-                if self.lost.swap(false, Ordering::AcqRel) {
-                    self.shared.playing.store(false, Ordering::Release);
+            if self.opening.is_none() {
+                for done in self.settled.drain(..) {
+                    let _ = done.send(());
+                }
+            }
+            if let Some(output) = &mut self.output {
+                output.free_used();
+                if output.lost.swap(false, Ordering::AcqRel) {
+                    self.shared.playing.store(false, Ordering::SeqCst);
                     self.emit(BackendEvent::PlayingChanged {
                         load_id: self.load,
                         is_playing: false,
                         buffering: false,
                         by_player: true,
                     });
-                    if let Err(error) = self.rebuild(None) {
+                    if let Err(error) = self.switch_output(None) {
                         self.error(&error);
                     }
                 }
-                if self.device.is_none() && self.next_default_check <= std::time::Instant::now() {
+                if self.device.is_none()
+                    && !self.checking_default
+                    && self.next_default_check <= std::time::Instant::now()
+                {
                     self.next_default_check = std::time::Instant::now() + Duration::from_secs(1);
-                    let name = try_device_access(&*self.sink)
-                        .map(|_access| self.sink.default_device_name());
-                    if name.is_some_and(|name| name != self.default_name)
-                        && let Err(error) = self.rebuild(None)
-                    {
-                        self.error(&error);
-                    }
+                    self.checking_default = true;
+                    self.devices.check_default();
                 }
                 self.prefetch();
                 if let Err(error) = self.fill() {
@@ -1550,7 +1645,5 @@ impl Worker {
             }
         }
         self.stop();
-        let _access = device_access(&*self.sink);
-        self.retired.clear();
     }
 }

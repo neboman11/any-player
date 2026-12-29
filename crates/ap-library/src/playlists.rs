@@ -204,7 +204,7 @@ impl PlaylistRepository {
                             "UPDATE playlist_tracks SET url=?2 WHERE id=?1",
                             ap_store::rusqlite::params![
                                 row.id,
-                                track.url.as_deref().map(ap_store::strip_plex_token)
+                                track.url.as_deref().map(ap_model::strip_url_credentials)
                             ],
                         )?;
                     }

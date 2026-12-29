@@ -574,7 +574,8 @@ impl ap_playback::ports::StreamResolver for ProvidersAdapter {
             })
         } else {
             Ok(ap_playback::ports::StreamRequest {
-                url: track.url.as_deref().ok_or("No stream URL")?.parse()?,
+                url: ap_model::strip_url_credentials(track.url.as_deref().ok_or("No stream URL")?)
+                    .parse()?,
                 headers: reqwest::header::HeaderMap::new(),
                 allow_invalid_certs: false,
             })

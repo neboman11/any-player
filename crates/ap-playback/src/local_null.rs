@@ -1,5 +1,5 @@
 //! Clocked, device-free sink for headless playback. CaptureSink is preferable for sample tests.
-use super::{AudioSink, LocalError, OutputFormat, Render, SinkStream};
+use super::{AudioSink, LocalError, Opened, OutputFormat, Render, SinkStream};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -36,15 +36,12 @@ impl AudioSink for NullSink {
     fn devices(&self) -> Result<Vec<String>, LocalError> {
         Ok(vec!["Null".into()])
     }
-    fn format(&self, _: Option<&str>) -> Result<OutputFormat, LocalError> {
-        Ok(self.format)
-    }
-    fn start(
+    fn open(
         &self,
         _: Option<&str>,
         mut render: Render,
         _: Arc<AtomicBool>,
-    ) -> Result<Box<dyn SinkStream>, LocalError> {
+    ) -> Result<Opened, LocalError> {
         if self.format.sample_rate == 0 || self.format.channels == 0 {
             return Err(LocalError::Output(
                 "Null sink requires a nonzero rate and channel count".into(),
@@ -67,9 +64,13 @@ impl AudioSink for NullSink {
                     std::thread::sleep(at.saturating_duration_since(Instant::now()));
                 }
             })?;
-        Ok(Box::new(Stream {
-            stop,
-            worker: Some(worker),
-        }))
+        Ok(Opened {
+            stream: Box::new(Stream {
+                stop,
+                worker: Some(worker),
+            }),
+            format,
+            default_name: None,
+        })
     }
 }

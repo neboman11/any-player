@@ -87,6 +87,9 @@ pub fn break_run(pending: &PendingBreak) -> Run {
 /// kind is that of its first playable entry and it ends at the first playable entry of another
 /// kind. Returns `None` when no playable entry exists at or after `from_order_pos`.
 ///
+/// The run also ends before a block of two or more songs that waits for its server
+/// ([`QueueState::waits_for_server`]): the player could only fail to open it.
+///
 /// With a `pending_break`, a `Local` run splices the break right before `before_uid`; a Spotify
 /// run stops before `before_uid` unless it is the run's first item (the engine plays
 /// [`break_run`] before starting a run at the break target).
@@ -116,6 +119,12 @@ pub fn plan_run(
         if entry_kind == BackendKind::Unplayable {
             pos += 1;
             continue;
+        }
+        if let Some(PlanItem::Song { order_pos, .. }) = items.last()
+            && *order_pos < state.block_start(pos)
+            && state.waits_for_server(pos)
+        {
+            break;
         }
         match kind {
             None => kind = Some(entry_kind),

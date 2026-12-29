@@ -16,6 +16,7 @@ aes-gcm = "0.10"
 base64 = "0.22"
 indexmap = { version = "2", features = ["serde"] }
 md-5 = "0.10"
+percent-encoding = "2"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 proptest = "1"
 rand = "0.9"

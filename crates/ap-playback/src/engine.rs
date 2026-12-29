@@ -73,7 +73,8 @@ enum Command {
     Toggle,
     Next,
     Previous,
-    Seek(i64, ChangeOrigin),
+    /// The entry that was shown when the user sought.
+    Seek(i64, ChangeOrigin, Option<u64>),
     SetVolume(i32, ChangeOrigin),
     SetShuffle(bool, ChangeOrigin),
     SetRepeat(RepeatMode, ChangeOrigin),
@@ -169,6 +170,7 @@ impl Engine {
             break_added: 0,
             seek_serial: 0,
             seek_position: 0,
+            seek_key: None,
             strict: false,
             last_cursor: None,
             uid_positions: HashMap::new(),
@@ -181,6 +183,7 @@ impl Engine {
             recorder,
             seek_pending: false,
             finished: None,
+            copy_switched: None,
             next_before_shuffle: None,
         };
         tokio::spawn(run(core, command_rx, event_rx, gate_rx, restored_tx));
@@ -295,7 +298,10 @@ impl Engine {
     }
 
     pub fn seek(&self, position_ms: i64, origin: ChangeOrigin) {
-        self.send(Command::Seek(position_ms, origin));
+        // Synced positions belong to the queue that was sent just before.
+        let shown = self.player.borrow().current_uid;
+        let shown = shown.filter(|_| origin == ChangeOrigin::User);
+        self.send(Command::Seek(position_ms, origin, shown));
     }
 
     pub fn set_volume(&self, percent: i32, origin: ChangeOrigin) {
@@ -354,7 +360,7 @@ struct Applied {
     playing: bool,
     seek: u64,
     volume: i32,
-    repeat: bool,
+    repeat: Option<ItemKey>,
     normalization: bool,
     /// The run finished or failed terminally; the next Play reloads from 0.
     ended: bool,
@@ -393,6 +399,8 @@ struct Core {
     break_added: usize,
     seek_serial: u64,
     seek_position: i64,
+    /// The item that the last seek was meant for.
+    seek_key: Option<ItemKey>,
     strict: bool,
     last_cursor: Option<(u64, Option<u64>)>,
     uid_positions: HashMap<u64, usize>,
@@ -408,6 +416,9 @@ struct Core {
     /// Content version and cursor of the queue whose last song played to its end. Never set by a
     /// failure, where play retries the failed song instead. See [`Core::is_finished`].
     finished: Option<(u64, isize)>,
+    /// The queue before another copy of the current song became current, until the player has gone
+    /// on to the next song.
+    copy_switched: Option<QueueState>,
     /// The last song of the block that was next when shuffle was switched on during the current
     /// song.
     next_before_shuffle: Option<u64>,
@@ -633,6 +644,7 @@ impl Core {
 
     fn invalidate_load(&mut self) {
         self.finished = None;
+        self.copy_switched = None;
         self.generation += 1;
         self.seek_serial += 1;
         self.request_reconcile();
@@ -846,18 +858,22 @@ impl Core {
                 let user = origin == ChangeOrigin::User;
                 if origin == ChangeOrigin::Sync
                     && self.break_item.is_none()
-                    && tracks.iter().eq(self.q.entries.iter().map(|e| &e.track))
-                    && links == self.q.links()
-                    && let Some(moved) = usize::try_from(start)
-                        .ok()
-                        .and_then(|index| QueueOps::move_to_copy(&self.q, index))
+                    && !self.is_finished()
+                    && let Some(start) = usize::try_from(start).ok()
+                    && let Some((next, moved)) =
+                        QueueOps::take_over_details(&self.q, &tracks, &links, start)
                 {
-                    // The other device plays another copy of this song: only what follows changes.
-                    self.q = moved;
-                    self.drop_break();
-                    self.emit(EngineEvent::QueueReplaced);
-                    self.request_reconcile();
-                    self.changed(origin, true);
+                    if next != self.q {
+                        // The song that plays goes on: only what follows it can change.
+                        let before = std::mem::replace(&mut self.q, next);
+                        if moved {
+                            self.drop_break();
+                            self.copy_switched = self.active.as_ref().map(|_| before);
+                        }
+                        self.emit(EngineEvent::QueueReplaced);
+                        self.request_reconcile();
+                        self.changed(origin, true);
+                    }
                     return;
                 }
                 let start = Start {
@@ -935,14 +951,22 @@ impl Core {
             Command::Toggle => self.user_play(),
             Command::Next => self.advance(Advance::Skip),
             Command::Previous => self.previous(),
-            Command::Seek(ms, origin) => self.seek(ms, origin),
+            // The song that was on the screen can have ended since.
+            Command::Seek(_, _, Some(shown)) if self.p.current_uid != Some(shown) => {}
+            Command::Seek(ms, origin, _) => self.seek(ms, origin),
             Command::SetVolume(percent, origin) => {
                 self.p.volume = percent.clamp(0, 100);
                 self.request_reconcile();
                 self.changed(origin, false);
             }
             Command::SetShuffle(on, origin) => {
-                let next = QueueOps::set_shuffle(&self.q, on, &mut self.rng);
+                // A playing break announces its target, which stays next with what was added after it.
+                let announced = self
+                    .break_target
+                    .filter(|_| self.p.active_break.is_some())
+                    .and_then(|uid| self.q.order_pos_of_uid(uid))
+                    .map(|pos| self.q.block_end(pos) + 1 + self.break_added);
+                let next = QueueOps::set_shuffle_after(&self.q, on, announced, &mut self.rng);
                 if next != self.q {
                     // The player may already be moving on to this block.
                     self.next_before_shuffle = self
@@ -953,7 +977,9 @@ impl Core {
                         .map(|pos| self.q.entry_at(self.q.block_end(pos)).uid);
                     let content_changed = next.content_version != self.q.content_version;
                     self.q = next;
-                    self.break_added = 0;
+                    if announced.is_none() {
+                        self.break_added = 0;
+                    }
                     self.validate_break();
                     self.request_reconcile();
                     self.changed(origin, content_changed);
@@ -1053,6 +1079,7 @@ impl Core {
             position = position.min(self.p.duration_ms);
         }
         self.seek_position = position;
+        self.seek_key = self.desired_key();
         self.anchor(position, self.p.duration_ms);
         self.seek_pending = self.active.is_some();
         self.seek_serial += 1;
@@ -1162,6 +1189,26 @@ impl Core {
             Some(next) if next.cursor_pos() == Some(pos) => Overtaken::Accept,
             Some(next) => Overtaken::Continue(next),
             None => Overtaken::Finished,
+        }
+    }
+
+    /// Goes back to the copy that was current before, if the player had already left that one for the
+    /// song after it, `uid`, when another copy became current.
+    fn undo_late_copy_switch(&mut self, uid: u64) {
+        let Some(before) = self.copy_switched.take() else {
+            return;
+        };
+        let current = |q: &QueueState| q.current().map(|e| e.uid);
+        let next = |q: &QueueState| advanced(q, Advance::Ended).as_ref().and_then(current);
+        if before.content_version + 1 == self.q.content_version
+            && current(&before) == current(&self.q)
+            && next(&before) == Some(uid)
+            && next(&self.q) != Some(uid)
+        {
+            self.q = QueueState {
+                content_version: self.q.content_version + 1,
+                ..before
+            };
         }
     }
 
@@ -1429,8 +1476,11 @@ impl Core {
         volume_normalization::effective(self.p.volume, source, self.p.normalization)
     }
 
-    fn desired_repeat(&self) -> bool {
-        QueueOps::loops_current_song(&self.q) && self.break_item.is_none()
+    /// The item that repeats alone.
+    fn desired_repeat(&self) -> Option<ItemKey> {
+        (QueueOps::loops_current_song(&self.q) && self.break_item.is_none())
+            .then(|| self.desired_key())
+            .flatten()
     }
 
     fn backend_run(&self, run: &Run) -> BackendRun {
@@ -1515,7 +1565,13 @@ impl Core {
             .as_ref()
             .is_none_or(|a| a.backend != index || a.id != self.generation || a.key != key);
         if needs_load {
-            if !requested && self.is_finished() {
+            // While its server is not connected the player could only fail to open the song.
+            let waits = self.break_item.is_none()
+                && self
+                    .q
+                    .cursor_pos()
+                    .is_some_and(|pos| self.q.waits_for_server(pos));
+            if !requested && (waits || self.is_finished()) {
                 let old = self.active.take().filter(|a| !a.stopped)?;
                 let b = self.backends[old.backend].clone();
                 return Some(Box::pin(async move { b.stop().await }));
@@ -1545,7 +1601,7 @@ impl Core {
                 playing: requested,
                 seek,
                 volume,
-                repeat,
+                repeat: repeat.clone(),
                 normalization,
                 ended: false,
                 stopped: false,
@@ -1570,6 +1626,11 @@ impl Core {
         if let Some(backend_run) = backend_run {
             a.run = run;
             let id = a.id;
+            if self.copy_switched.is_some() {
+                return Some(Box::pin(async move {
+                    b.switch_copy(id, backend_run, key).await;
+                }));
+            }
             return Some(Box::pin(async move {
                 b.update_upcoming(id, backend_run, key).await;
             }));
@@ -1577,7 +1638,11 @@ impl Core {
         if a.seek != seek {
             a.seek = seek;
             let position = self.seek_position;
-            return Some(Box::pin(async move { b.seek_to(position).await }));
+            // A seek in a song that has ended since is dropped.
+            if self.seek_key.as_ref() == Some(&key) {
+                return Some(Box::pin(async move { b.seek_to(key, position).await }));
+            }
+            self.seek_pending = false;
         }
         if a.playing != requested {
             a.playing = requested;
@@ -1593,7 +1658,7 @@ impl Core {
             return Some(Box::pin(async move { b.set_volume(volume).await }));
         }
         if a.repeat != repeat {
-            a.repeat = repeat;
+            a.repeat.clone_from(&repeat);
             return Some(Box::pin(async move { b.set_repeat_one(repeat).await }));
         }
         if a.normalization != normalization {
@@ -1626,6 +1691,7 @@ impl Core {
                 key: ItemKey::Song(uid),
                 ..
             } => {
+                self.undo_late_copy_switch(uid);
                 let Some(mut pos) = self.order_position(uid) else {
                     return;
                 };
@@ -1794,9 +1860,15 @@ impl Core {
                 self.anchor(position_ms, duration_ms);
             }
             BackendEvent::RunEnded { .. } => {
-                if !applied.ended {
-                    self.advance(Advance::Ended);
+                if applied.ended {
+                    return;
                 }
+                if self.seek_pending && self.seek_key == self.desired_key() {
+                    // The user went back in the song before the player knew that it had ended.
+                    self.invalidate_load();
+                    return;
+                }
+                self.advance(Advance::Ended);
                 return;
             }
             BackendEvent::Error { key, message, .. } => {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::vm::{ProviderForm, ProvidersCommand, ProvidersPort, SettingsCommand, SettingsPort};
 use ap_model::SourceType;
-use ap_playback::local::{LocalError, OutputFormat, Render, SinkStream};
+use ap_playback::local::{LocalError, Opened, Render};
 use ap_playback::ports::{ConnectionGate, StreamResolver};
 use ap_store::secrets::{MemoryBackend, SecretAccount, Secrets};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -307,16 +307,13 @@ impl AudioSink for SlowList {
         }
         self.output.devices()
     }
-    fn format(&self, device: Option<&str>) -> std::result::Result<OutputFormat, LocalError> {
-        self.output.format(device)
-    }
-    fn start(
+    fn open(
         &self,
         device: Option<&str>,
         render: Render,
         lost: Arc<AtomicBool>,
-    ) -> std::result::Result<Box<dyn SinkStream>, LocalError> {
-        self.output.start(device, render, lost)
+    ) -> std::result::Result<Opened, LocalError> {
+        self.output.open(device, render, lost)
     }
 }
 #[tokio::test]

@@ -28,21 +28,22 @@ pub(crate) fn encode(queue: &QueueState) -> JsonElement {
     )
 }
 
-/// The indices into `queue` that `data` links to the next track. Items that do not match the
-/// queue are dropped. `None` when the sender does not know song pairs.
-pub(crate) fn decode(data: &JsonElement, queue: &[Track]) -> Option<BTreeSet<usize>> {
+/// The positions that `data` links to the next track. `pair` gives the position of the song that was
+/// sent at an index, the song and the one after it. Items that do not match them are dropped.
+/// `None` when the sender does not know song pairs.
+pub(crate) fn decode<'a>(
+    data: &JsonElement,
+    pair: impl Fn(usize) -> Option<(usize, &'a Track, &'a Track)>,
+) -> Option<BTreeSet<usize>> {
     let items = field(data, "queue_links").as_array()?;
     Some(
         items
             .iter()
             .filter_map(|item| {
-                let index = field(item, "index").as_index()?;
-                let [first, second] = queue.get(index..)?.get(..2)? else {
-                    return None;
-                };
+                let (position, first, second) = pair(field(item, "index").as_index()?)?;
                 (names(item, "first_source", "first_track_id", first)
                     && names(item, "second_source", "second_track_id", second))
-                .then_some(index)
+                .then_some(position)
             })
             .collect(),
     )

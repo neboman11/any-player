@@ -8,7 +8,8 @@ use ap_store::rusqlite::{Connection, params};
 use ap_store::{Db, StoreError, playlists, queue};
 use common::{LegacySchema, TestEnv, dump, track, write_legacy_db};
 
-const NEW_TABLES: [&str; 13] = [
+const NEW_TABLES: [&str; 14] = [
+    "sync_playlist_answer",
     "playlist_song_links",
     "sync_pairs_restored",
     "play_outbox",
@@ -24,8 +25,10 @@ const NEW_TABLES: [&str; 13] = [
     "track_gain",
 ];
 
-/// Undoes migration 3 → 4 on a file written by this build.
+/// Undoes the migrations after version 3 on a file written by this build.
 const DOWNGRADE_TO_V3: &str = "
+    DROP TABLE sync_playlist_answer;
+    ALTER TABLE sync_base DROP COLUMN had_pairs;
     DROP TABLE playlist_song_links;
     DROP TABLE sync_pairs_restored;
     ALTER TABLE queue_entries DROP COLUMN linked_to_next;
@@ -83,6 +86,38 @@ async fn migrating_version_two_preserves_settings_and_adds_an_empty_outbox() {
 }
 
 #[tokio::test]
+async fn migration_five_knows_whether_the_agreed_playlists_had_pairs() {
+    for paired in [false, true] {
+        let env = TestEnv::new();
+        let path = env.paths.db_path();
+        drop(env.db().await);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "DROP TABLE sync_playlist_answer;
+             ALTER TABLE sync_base DROP COLUMN had_pairs;
+             INSERT INTO sync_base VALUES ('playlists', 't', 'r', 'l'), ('settings', 't', 'r', 'l');
+             INSERT INTO custom_playlists (id, name, created_at, updated_at) VALUES ('p', 'P', 1, 1);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        if paired {
+            old.execute_batch(
+                "INSERT INTO playlist_song_links VALUES ('p', 'plex', 'a', 'plex', 'b')",
+            )
+            .unwrap();
+        }
+        drop(old);
+        let db = Db::open(&path).await.unwrap();
+        let had_pairs = db
+            .read(|c| ap_store::sync_state::playlists_base_had_pairs(c, "t"))
+            .await
+            .unwrap();
+        assert_eq!(had_pairs, paired);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM sync_base").await, 2);
+    }
+}
+
+#[tokio::test]
 async fn migrates_v3_to_v4_keeping_queue_and_playlists() {
     let env = TestEnv::new();
     let path = env.paths.db_path();
@@ -115,7 +150,7 @@ async fn migrates_v3_to_v4_keeping_queue_and_playlists() {
     let before = dump(&path);
 
     let db = Db::open(&path).await.unwrap();
-    assert_eq!(pragma_i64(&path, "user_version"), 4);
+    assert_eq!(pragma_i64(&path, "user_version"), SCHEMA_VERSION);
     let expected: Vec<String> = before
         .into_iter()
         .map(|row| {

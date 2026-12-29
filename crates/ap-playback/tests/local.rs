@@ -7,7 +7,7 @@ mod support;
 use ap_model::{BackendKind, SourceType};
 use ap_playback::StreamRequest;
 use ap_playback::local::http::{AudioCache, HttpSource, RANGE_BYTES};
-use ap_playback::local::{LocalError, OutputFormat, Render, SinkStream};
+use ap_playback::local::{LocalError, Opened, Render, SinkStream};
 use ap_playback::{
     AudioSink, Backend, BackendEvent, BackendRun, CaptureSink, ChangeOrigin, ItemKey, LocalBackend,
     RunItem,
@@ -184,6 +184,7 @@ async fn wait_worker() {
 /// completed command proves another step ran, however slow the machine is. A step yields up
 /// to 1024 frames, so 16 cover the ring. The stale load ID makes the command a no-op.
 async fn wait_buffered(backend: &LocalBackend) {
+    backend.output_settled().await;
     for _ in 0..16 {
         backend
             .update_upcoming(u64::MAX, run(&[]), ItemKey::Song(0))
@@ -360,7 +361,7 @@ async fn gapless_boundaries_at_consumed_sample_and_repeat_one() {
     .await
     .expect("second song must start");
     backend.stop().await;
-    backend.set_repeat_one(true).await;
+    backend.set_repeat_one(Some(ItemKey::Song(1))).await;
     backend
         .load(10, run(&[&first.url]), 0, 0, true, ChangeOrigin::User)
         .await;
@@ -812,7 +813,7 @@ async fn seek_pause_volume_and_normalization_ramp() {
     backend.pause().await;
     sink.pump(800);
     assert_eq!(backend.position_ms(), 100);
-    backend.seek_to(1000).await;
+    backend.seek_to(ItemKey::Song(1), 1000).await;
     backend.play(ChangeOrigin::User).await;
     wait_buffered(&backend).await;
     sink.pump(800);
@@ -991,6 +992,7 @@ async fn output_switch_as_a_song_starts_keeps_that_song_and_its_position() {
     let (backend, sink, free) = unreported_start_of_song_2().await;
     let mut events = backend.subscribe();
     backend.select_output_device(Some("other".into())).await;
+    backend.output_settled().await;
     assert_eq!(backend.position_ms(), 5);
     let reported = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
     assert_eq!(started_songs(&reported), [2], "the engine must learn it");
@@ -1003,7 +1005,7 @@ async fn output_switch_as_a_song_starts_keeps_that_song_and_its_position() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn seek_as_the_next_song_starts_does_not_reopen_the_old_song() {
     let (backend, sink, free) = unreported_start_of_song_2().await;
-    backend.seek_to(100).await;
+    backend.seek_to(ItemKey::Song(1), 100).await;
     free.send(()).unwrap();
     wait_buffered(&backend).await;
     let samples = sink.pump(800);
@@ -1068,124 +1070,575 @@ async fn update_with_changed_song_details_ends() {
         backend.stop().await;
     }
 }
-/// A sink whose device list takes until it is released. Notes when two uses of the devices overlap.
-#[derive(Clone)]
-struct SlowDevices {
-    output: CaptureSink,
-    state: Arc<SlowState>,
+/// What a system call of [`HungDevices`] does.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Call {
+    List,
+    Open,
+    CheckDefault,
+    Close,
 }
+/// Sound system whose calls hang while they are blocked. Every opened device has an output of its
+/// own, which can be pumped.
+#[derive(Clone, Default)]
+struct HungDevices(Arc<HungState>);
 #[derive(Default)]
-struct SlowState {
+struct HungState {
     uses: std::sync::atomic::AtomicUsize,
     overlapped: AtomicBool,
-    listing: AtomicBool,
-    released: AtomicBool,
+    blocked: Mutex<std::collections::HashSet<Call>>,
+    hanging: Mutex<Vec<Call>>,
+    default: Mutex<String>,
+    refused: Mutex<std::collections::HashSet<String>>,
+    /// Like some systems, opens a device only while no other one is open.
+    exclusive: AtomicBool,
+    open: std::sync::atomic::AtomicUsize,
+    /// The name and output of everything that was opened, and its "lost" flag.
+    outputs: Mutex<Vec<(String, CaptureSink, Arc<AtomicBool>)>>,
+    access: Mutex<()>,
 }
-impl SlowState {
-    fn using<T>(&self, action: impl FnOnce() -> T) -> T {
+impl HungState {
+    fn call<T>(&self, call: Call, action: impl FnOnce() -> T) -> T {
         if self.uses.fetch_add(1, Ordering::SeqCst) > 0 {
             self.overlapped.store(true, Ordering::SeqCst);
         }
+        self.hanging.lock().unwrap().push(call);
+        while self.blocked.lock().unwrap().contains(&call) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.hanging.lock().unwrap().retain(|c| *c != call);
         let result = action();
         self.uses.fetch_sub(1, Ordering::SeqCst);
         result
     }
-}
-/// Lets the list finish when the test ends, also when it fails.
-struct Release(Arc<SlowState>);
-impl Drop for Release {
-    fn drop(&mut self) {
-        self.0.released.store(true, Ordering::SeqCst);
+    fn output(&self, index: usize) -> CaptureSink {
+        self.outputs.lock().unwrap()[index].1.clone()
     }
-}
-struct SlowStream(Option<Box<dyn SinkStream>>, Arc<SlowState>);
-impl SinkStream for SlowStream {}
-impl Drop for SlowStream {
-    fn drop(&mut self) {
-        self.1.using(|| self.0 = None);
+    fn opened(&self) -> Vec<String> {
+        let outputs = self.outputs.lock().unwrap();
+        outputs.iter().map(|o| o.0.clone()).collect()
     }
-}
-impl AudioSink for SlowDevices {
-    fn devices(&self) -> Result<Vec<String>, LocalError> {
-        self.state.using(|| {
-            self.state.listing.store(true, Ordering::SeqCst);
-            while !self.state.released.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
+    async fn until_hanging(&self, call: Call) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.hanging.lock().unwrap().contains(&call) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            self.output.devices()
         })
+        .await
+        .expect("the call must be made");
     }
-    fn format(&self, device: Option<&str>) -> Result<OutputFormat, LocalError> {
-        self.state.using(|| self.output.format(device))
+}
+struct HungStream(Option<Box<dyn SinkStream>>, Arc<HungState>);
+impl SinkStream for HungStream {}
+impl Drop for HungStream {
+    fn drop(&mut self) {
+        self.1.call(Call::Close, || self.0 = None);
+        self.1.open.fetch_sub(1, Ordering::SeqCst);
     }
-    fn start(
+}
+impl AudioSink for HungDevices {
+    fn devices(&self) -> Result<Vec<String>, LocalError> {
+        self.0.call(Call::List, || Ok(vec!["Speakers".into()]))
+    }
+    fn open(
         &self,
         device: Option<&str>,
         render: Render,
         lost: Arc<AtomicBool>,
-    ) -> Result<Box<dyn SinkStream>, LocalError> {
-        let stream = self
-            .state
-            .using(|| self.output.start(device, render, lost))?;
-        Ok(Box::new(SlowStream(Some(stream), self.state.clone())))
+    ) -> Result<Opened, LocalError> {
+        self.0.call(Call::Open, || {
+            let default = self.0.default.lock().unwrap().clone();
+            let name = device.unwrap_or(&default).to_owned();
+            let busy =
+                self.0.exclusive.load(Ordering::SeqCst) && self.0.open.load(Ordering::SeqCst) > 0;
+            if busy || self.0.refused.lock().unwrap().contains(&name) {
+                return Err(LocalError::Output(format!("{name} is busy")));
+            }
+            let sink = CaptureSink::new(8000, 1);
+            let opened = sink.open(device, render, lost.clone())?;
+            self.0.open.fetch_add(1, Ordering::SeqCst);
+            let mut outputs = self.0.outputs.lock().unwrap();
+            outputs.push((name.clone(), sink, lost));
+            Ok(Opened {
+                stream: Box::new(HungStream(Some(opened.stream), self.0.clone())),
+                default_name: device.is_none().then_some(name),
+                ..opened
+            })
+        })
     }
     fn default_device_name(&self) -> Option<String> {
-        self.state.using(|| None)
+        self.0.call(Call::CheckDefault, || {
+            Some(self.0.default.lock().unwrap().clone())
+        })
+    }
+    fn device_access(&self) -> &Mutex<()> {
+        &self.0.access
     }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slow_device_list_overlaps_nothing_and_blocks_no_playback_command() {
-    let songs = [3277, 6554].map(|value| file_url(&wav(16_000, 8000, value)));
+/// Makes calls hang until dropped, also when the test fails.
+struct Block(Arc<HungState>);
+impl Block {
+    fn new(state: &Arc<HungState>, calls: &[Call]) -> Self {
+        state.blocked.lock().unwrap().extend(calls);
+        Self(state.clone())
+    }
+}
+impl Drop for Block {
+    fn drop(&mut self) {
+        self.0.blocked.lock().unwrap().clear();
+    }
+}
+/// Songs 1 (0.1) and 2 (0.2) of 5 seconds each, for a backend on a sound system that can hang.
+fn on_hung_devices() -> (Arc<LocalBackend>, Arc<HungState>, BackendRun) {
+    let songs = [3277, 6554].map(|value| file_url(&wav(40_000, 8000, value)));
     let songs = run(&[&songs[0], &songs[1]]);
-    let slow = SlowDevices {
-        output: CaptureSink::new(8000, 1),
-        state: Arc::default(),
-    };
+    let devices = HungDevices::default();
+    *devices.0.default.lock().unwrap() = "Speakers".into();
     let backend = LocalBackend::new(
         Arc::new(Resolver),
         Arc::new(Memory::default()),
         cache(),
-        Arc::new(slow.clone()),
+        Arc::new(devices.clone()),
     );
-    let backend = Arc::new(backend.unwrap());
-    let release = Release(slow.state.clone());
-    let overlapped = || slow.state.overlapped.load(Ordering::SeqCst);
+    (Arc::new(backend.unwrap()), devices.0, songs)
+}
+/// Runs every playback command, none of which may wait for the sound system.
+async fn use_all_commands(backend: &LocalBackend, songs: &BackendRun, id: u64) {
     let user = ChangeOrigin::User;
-    backend.load(1, songs.clone(), 0, 0, true, user).await;
-    wait_buffered(&backend).await;
-    slow.output.pump(800);
-    let lister = backend.clone();
-    let list = tokio::task::spawn_blocking(move || lister.output_devices());
-    while !slow.state.listing.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(1)).await;
+    let started = std::time::Instant::now();
+    backend.pause().await;
+    backend.play(user).await;
+    backend.seek_to(ItemKey::Song(1), 2000).await;
+    backend.seek_to_item(ItemKey::Song(2), 100).await;
+    backend.stop().await;
+    backend.load(id, songs.clone(), 0, 0, false, user).await;
+    backend
+        .update_upcoming(id, songs.clone(), ItemKey::Song(1))
+        .await;
+    backend.seek_to(ItemKey::Song(1), 1000).await;
+    backend.play(user).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(1), "commands took {took:?}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_hanging_device_call_holds_up_a_playback_command() {
+    for call in [Call::List, Call::Open, Call::CheckDefault, Call::Close] {
+        let (backend, state, songs) = on_hung_devices();
+        let user = ChangeOrigin::User;
+        if call != Call::Open {
+            backend.load(1, songs.clone(), 0, 0, true, user).await;
+            wait_buffered(&backend).await;
+            state.output(0).pump(800);
+        }
+        let block = Block::new(&state, &[call]);
+        let mut list = None;
+        match call {
+            Call::List => {
+                let lister = backend.clone();
+                list = Some(tokio::task::spawn_blocking(move || lister.output_devices()));
+            }
+            Call::Open => backend.load(1, songs.clone(), 0, 0, true, user).await,
+            Call::CheckDefault => {}
+            Call::Close => backend.stop().await,
+        }
+        state.until_hanging(call).await;
+        use_all_commands(&backend, &songs, 2).await;
+        // The hanging call lasts for several seconds, and the commands still count afterwards.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        use_all_commands(&backend, &songs, 3).await;
+        assert_eq!(backend.position_ms(), 1000, "{call:?}");
+        assert!(!state.overlapped.load(Ordering::SeqCst), "{call:?}");
+        drop(block);
+        if let Some(list) = list {
+            assert_eq!(list.await.unwrap().unwrap(), ["Speakers"]);
+        }
+        wait_buffered(&backend).await;
+        let last = state.opened().len() - 1;
+        let samples = state.output(last).pump(800);
+        assert_samples(&samples[80..], 0.1);
+        assert_eq!(backend.position_ms(), 1100, "{call:?}");
+        assert!(!state.overlapped.load(Ordering::SeqCst), "{call:?}");
+        backend.stop().await;
     }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn playback_goes_on_while_the_device_list_hangs() {
+    let (backend, state, songs) = on_hung_devices();
+    let user = ChangeOrigin::User;
+    backend.load(1, songs, 0, 0, true, user).await;
+    wait_buffered(&backend).await;
+    let output = state.output(0);
+    output.pump(800);
+    let _block = Block::new(&state, &[Call::List]);
+    let lister = backend.clone();
+    let _list = tokio::task::spawn_blocking(move || lister.output_devices());
+    state.until_hanging(Call::List).await;
+    // Songs change and the position moves on the output that is open already.
+    backend.seek_to(ItemKey::Song(1), 1000).await;
+    wait_buffered(&backend).await;
+    assert_samples(&output.pump(800)[80..], 0.1);
+    assert_eq!(backend.position_ms(), 1100);
+    backend.seek_to_item(ItemKey::Song(2), 0).await;
+    wait_buffered(&backend).await;
+    assert_samples(&output.pump(800)[80..], 0.2);
+    // Nor does it run dry when the default device is due to be checked.
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_buffered(&backend).await;
+        assert_samples(&output.pump(800), 0.2);
+    }
+    assert_eq!(state.opened(), ["Speakers"]);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_present_output_plays_on_until_the_new_one_is_open() {
+    for by_user in [true, false] {
+        let (backend, state, songs) = on_hung_devices();
+        backend.load(1, songs, 0, 0, true, ChangeOrigin::User).await;
+        wait_buffered(&backend).await;
+        let old = state.output(0);
+        old.pump(800);
+        let block = Block::new(&state, &[Call::Open]);
+        if by_user {
+            backend
+                .select_output_device(Some("Headphones".into()))
+                .await;
+        } else {
+            *state.default.lock().unwrap() = "Headphones".into();
+        }
+        state.until_hanging(Call::Open).await;
+        for _ in 0..5 {
+            // The stale update proves that the decoder goes on filling the buffer.
+            for _ in 0..16 {
+                let nothing = run(&[]);
+                backend
+                    .update_upcoming(u64::MAX, nothing, ItemKey::Song(0))
+                    .await;
+            }
+            assert_samples(&old.pump(1600), 0.1);
+        }
+        assert!(old.is_started());
+        assert_eq!(backend.position_ms(), 1100);
+        drop(block);
+        wait_buffered(&backend).await;
+        assert_eq!(state.opened(), ["Speakers", "Headphones"]);
+        // The new one goes on exactly there, and the old one is silent.
+        assert_eq!(backend.position_ms(), 1100);
+        let samples = state.output(1).pump(800);
+        assert_samples(&samples[80..], 0.1);
+        assert_samples(&old.pump(80), 0.0);
+        assert_eq!(backend.position_ms(), 1200);
+        assert!(!state.overlapped.load(Ordering::SeqCst));
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_system_that_opens_one_device_at_a_time_can_switch_too() {
+    let (backend, state, songs) = on_hung_devices();
+    state.exclusive.store(true, Ordering::SeqCst);
+    let mut events = backend.subscribe();
+    backend.load(1, songs, 0, 0, true, ChangeOrigin::User).await;
+    wait_buffered(&backend).await;
+    state.output(0).pump(800);
+    backend
+        .select_output_device(Some("Headphones".into()))
+        .await;
+    wait_buffered(&backend).await;
+    assert_eq!(state.opened(), ["Speakers", "Headphones"]);
+    assert_samples(&state.output(1).pump(800)[80..], 0.1);
+    assert_eq!(backend.position_ms(), 200);
+    let error = |e: &BackendEvent| matches!(e, BackendEvent::Error { .. });
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| error(&e)));
+    // A device that cannot be opened at all is still an error.
+    state.refused.lock().unwrap().insert("Broken".into());
+    backend.select_output_device(Some("Broken".into())).await;
+    backend.output_settled().await;
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| error(&e)));
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_device_pauses_and_the_song_goes_on_at_the_same_place() {
+    let (backend, state, songs) = on_hung_devices();
+    let mut events = backend.subscribe();
+    let user = ChangeOrigin::User;
+    backend.load(1, songs, 0, 0, true, user).await;
+    wait_buffered(&backend).await;
+    state.output(0).pump(800);
+    state.outputs.lock().unwrap()[0]
+        .2
+        .store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(5), async {
-        backend.pause().await;
-        backend.play(user).await;
-        // Long enough for a check of the default output, which is due every second.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert!(!overlapped(), "the default output must not be checked now");
-        // These need a new output, which has to wait. What comes later still counts.
-        backend.seek_to(1000).await;
-        assert!(!overlapped(), "no output may be opened or closed now");
-        assert_eq!(backend.position_ms(), 1000);
-        assert_samples(&slow.output.pump(80), 0.0);
-        backend.pause().await;
-        backend.load(2, songs.clone(), 1, 0, false, user).await;
-        backend.seek_to(500).await;
-        backend.update_upcoming(2, songs, ItemKey::Song(2)).await;
-        backend.play(user).await;
+        while state.opened().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     })
     .await
-    .expect("the device list must not hold up playback commands");
-    assert!(!list.is_finished());
-    drop(release);
-    assert_eq!(list.await.unwrap().unwrap(), ["Capture"]);
-    wait_worker().await;
+    .expect("another output must be opened");
     wait_buffered(&backend).await;
-    let samples = slow.output.pump(800);
-    assert_samples(&samples[80..], 0.2);
-    assert_eq!(backend.position_ms(), 600);
-    backend.stop().await;
-    assert!(!overlapped());
+    let paused = std::iter::from_fn(|| events.try_recv().ok()).any(|e| {
+        matches!(
+            e,
+            BackendEvent::PlayingChanged {
+                is_playing: false,
+                by_player: true,
+                ..
+            }
+        )
+    });
+    assert!(paused);
+    assert_samples(&state.output(1).pump(80), 0.0);
+    backend.play(user).await;
+    assert_samples(&state.output(1).pump(800)[80..], 0.1);
+    assert_eq!(backend.position_ms(), 200);
+}
+
+/// The engine on the real local backend, playing `tracks` (uids from 1).
+async fn engine_playing(
+    tracks: Vec<ap_model::Track>,
+    links: &[usize],
+) -> (ap_playback::Engine, Arc<LocalBackend>, CaptureSink) {
+    let (backend, sink, memory) = setup();
+    let backend = Arc::new(backend);
+    let engine = ap_playback::Engine::spawn(ap_playback::EngineDeps {
+        backends: vec![backend.clone()],
+        persistence: memory,
+        gate: support::Gate::new(),
+    });
+    engine.await_restored().await;
+    engine.set_volume(100, ChangeOrigin::User);
+    let links = links.iter().copied().collect();
+    engine.set_queue_linked(tracks, links, 0, ChangeOrigin::User, true);
+    wait_audible(&sink).await;
+    wait_buffered(&backend).await;
+    (engine, backend, sink)
+}
+/// `levels` as songs of `frames` samples, by name.
+fn songs_with_levels(levels: &[(&str, i16)], frames: usize) -> Vec<ap_model::Track> {
+    levels
+        .iter()
+        .map(|(name, level)| {
+            let mut track = track(name, SourceType::Plex);
+            track.url = Some(file_url(&wav(frames, 8000, *level)));
+            track
+        })
+        .collect()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_to_another_copy_never_interrupts_the_song() {
+    let songs = songs_with_levels(&[("p", 1638), ("a", 3277), ("x", 6554), ("y", 9830)], 8000);
+    let [p, a, x, y] = <[_; 4]>::try_from(songs).unwrap();
+    // From the end of a pair to a single copy, and between single ones.
+    for links in [&[0][..], &[]] {
+        let queue = vec![p.clone(), a.clone(), x.clone(), a.clone(), y.clone()];
+        let (engine, backend, sink) = engine_playing(queue.clone(), links).await;
+        // The first sample was heard already.
+        let mut samples = vec![0.0];
+        while samples.len() < 12_000 {
+            wait_buffered(&backend).await;
+            samples.extend(sink.pump(100));
+        }
+        let mut shown = engine.queue();
+        shown.wait_for(|q| q.cursor == 1).await.unwrap();
+        // The other device sends its own addresses and titles.
+        let mut sent = queue;
+        for track in &mut sent {
+            track.title.push_str(" (other)");
+        }
+        let linked = links.iter().copied().collect();
+        engine.set_queue_linked(sent, linked, 3, ChangeOrigin::Sync, false);
+        shown.wait_for(|q| q.cursor == 3).await.unwrap();
+        engine.flush().await;
+        while samples.len() < 8000 + 8000 + 4000 {
+            wait_buffered(&backend).await;
+            samples.extend(sink.pump(100));
+        }
+        assert_samples(&samples[8000..15_999], 0.1);
+        // Then the song after that copy plays.
+        let next = samples[16_000..].iter().position(|s| *s != 0.0).unwrap();
+        assert_samples(&samples[16_000 + next + 80..], 0.3);
+        backend.stop().await;
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_after_a_break_before_a_pair_does_not_restart_anything() {
+    let songs = [3277, 6554, 9830].map(|value| file_url(&wav(1200, 8000, value)));
+    let songs = run(&[&songs[0], &songs[1], &songs[2], &songs[0]]);
+    let dj = RunItem::Break {
+        break_id: "dj".into(),
+        path: file_url(&wav(400, 8000, 13107)),
+    };
+    let with_break = |uids: &[u64]| {
+        let mut run = with_block(&songs, uids, Some((2, 3)));
+        run.items.insert(1, dj.clone());
+        run
+    };
+    // The output is in the break, or already in the pair, while the engine still names song 1.
+    for (heard, rest) in [
+        (1240, &[(360, 0.4), (1200, 0.2), (1200, 0.3)][..]),
+        (1640, &[(1160, 0.2), (1200, 0.3)]),
+    ] {
+        let (backend, sink, _) = setup();
+        let loaded = with_break(&[1, 2, 3]);
+        backend
+            .load(1, loaded, 0, 0, true, ChangeOrigin::User)
+            .await;
+        wait_buffered(&backend).await;
+        sink.pump(heard);
+        // Song 4 is added in front of the pair.
+        let edited = with_block(&songs, &[1, 4, 2, 3], Some((2, 3)));
+        backend.update_upcoming(1, edited, ItemKey::Song(1)).await;
+        wait_buffered(&backend).await;
+        let samples = sink.pump(rest.iter().map(|(frames, _)| frames).sum());
+        let mut at = 0;
+        for (frames, level) in rest {
+            assert_samples(&samples[at..at + frames], *level);
+            at += frames;
+        }
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeating_a_song_does_not_repeat_the_next_one() {
+    // While song 1 plays, song 2 is being decoded already.
+    let songs = [(8000, 3277), (800, 6554), (8000, 9830)]
+        .map(|(frames, value)| file_url(&wav(frames, 8000, value)));
+    let songs = run(&[&songs[0], &songs[1], &songs[2]]);
+    let (backend, sink, _) = setup();
+    backend
+        .load(
+            1,
+            with_block(&songs, &[1, 2, 3], Some((2, 3))),
+            0,
+            7000,
+            true,
+            ChangeOrigin::User,
+        )
+        .await;
+    backend.output_settled().await;
+    backend.set_repeat_one(Some(ItemKey::Song(1))).await;
+    // Whichever song the decoder is at now, song 2 plays once.
+    let mut samples = vec![];
+    while samples.len() < 16_000 {
+        wait_buffered(&backend).await;
+        samples.extend(sink.pump(400));
+    }
+    let second = samples.iter().filter(|s| (**s - 0.2).abs() < 0.001).count();
+    assert!(second <= 800, "song 2 played {second} samples");
+    // A song of a pair never repeats alone.
+    backend
+        .load(
+            2,
+            with_block(&songs, &[2, 3], Some((2, 3))),
+            0,
+            0,
+            true,
+            ChangeOrigin::User,
+        )
+        .await;
+    backend.set_repeat_one(Some(ItemKey::Song(2))).await;
+    let mut samples = vec![];
+    while samples.len() < 4000 {
+        wait_buffered(&backend).await;
+        samples.extend(sink.pump(400));
+    }
+    assert_samples(&samples[80..800], 0.2);
+    assert_samples(&samples[800..], 0.3);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_song_details_restart_nothing() {
+    let songs = [3277, 6554, 9830].map(|value| file_url(&wav(8000, 8000, value)));
+    let songs = run(&[&songs[0], &songs[1], &songs[2]]);
+    let (backend, sink, _) = setup();
+    let mut events = backend.subscribe();
+    let loaded = with_block(&songs, &[1, 2], None);
+    backend
+        .load(1, loaded, 0, 0, true, ChangeOrigin::User)
+        .await;
+    wait_buffered(&backend).await;
+    let mut samples = sink.pump(3000);
+    let mut edited = with_block(&songs, &[1, 2, 3], None);
+    for item in &mut edited.items {
+        if let RunItem::Song { track, .. } = item {
+            track.title = "Renamed".into();
+        }
+    }
+    backend.update_upcoming(1, edited, ItemKey::Song(1)).await;
+    while samples.len() < 24_000 {
+        wait_buffered(&backend).await;
+        samples.extend(sink.pump(400));
+    }
+    for (i, level) in [0.1, 0.2, 0.3].into_iter().enumerate() {
+        assert_samples(&samples[(i * 8000).max(80)..(i + 1) * 8000], level);
+    }
+    assert_eq!(started_songs(&until_run_end(&mut events).await), [1, 2, 3]);
+}
+/// Knows no address for songs without one, like the app without a connection.
+struct Disconnected;
+#[async_trait::async_trait]
+impl ap_playback::StreamResolver for Disconnected {
+    async fn resolve(
+        &self,
+        track: &ap_model::Track,
+    ) -> Result<StreamRequest, ap_playback::ports::BoxError> {
+        Ok(StreamRequest {
+            url: track.url.as_deref().ok_or("No stream URL")?.parse()?,
+            headers: reqwest::header::HeaderMap::default(),
+            allow_invalid_certs: false,
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn playback_waits_at_a_pair_of_a_disconnected_server() {
+    let mut songs = songs_with_levels(&[("x", 3277), ("c", 6554)], 1600);
+    for (at, id) in [(1, "p"), (2, "q")] {
+        let mut track = track(id, SourceType::Jellyfin);
+        track.url = None;
+        songs.insert(at, track);
+    }
+    let sink = CaptureSink::new(8000, 1);
+    let backend = LocalBackend::new(
+        Arc::new(Disconnected),
+        Arc::new(Memory::default()),
+        cache(),
+        Arc::new(sink.clone()),
+    );
+    let gate = support::Gate::new();
+    *gate.disabled_source.lock().unwrap() = Some(SourceType::Jellyfin);
+    *gate.disabled.lock().unwrap() = Some("Jellyfin".into());
+    let backend = Arc::new(backend.unwrap());
+    let engine = ap_playback::Engine::spawn(ap_playback::EngineDeps {
+        backends: vec![backend.clone()],
+        persistence: Arc::new(Memory::default()),
+        gate,
+    });
+    engine.await_restored().await;
+    engine.set_volume(100, ChangeOrigin::User);
+    engine.set_queue_linked(songs, [1].into(), 0, ChangeOrigin::User, true);
+    wait_audible(&sink).await;
+    let mut player = engine.player();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while player.borrow_and_update().play_requested {
+            wait_buffered(&backend).await;
+            sink.pump(400);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("playback must pause");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    engine.flush().await;
+    let queue = engine.queue().borrow().clone();
+    assert_eq!(queue.current().unwrap().track.id, "p");
+    let player = engine.player().borrow().clone();
+    assert_eq!(player.error, None);
+    assert_eq!(player.status, ap_model::PlaybackStateType::Paused);
+    assert!(player.disabled_reason.unwrap().contains("Jellyfin"));
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_songs_of_another_server_are_not_played() {
+    let servers = [3277, 6554].map(|value| Server::new(wav(1600, 8000, value), true));
+    let (backend, sink, _) = setup();
+    for (id, server, level) in [(1, &servers[0], 0.1), (2, &servers[1], 0.2)] {
+        backend
+            .load(id, run(&[&server.url]), 0, 0, true, ChangeOrigin::User)
+            .await;
+        wait_buffered(&backend).await;
+        assert_samples(&sink.pump(1500)[80..], level);
+    }
 }

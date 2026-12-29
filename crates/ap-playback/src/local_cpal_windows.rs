@@ -1,7 +1,7 @@
 //! CPAL 0.16 caches its WASAPI enumerator globally, but its COM apartment is
 //! thread-local. Keep every native call and stream on one process-lifetime thread:
 //! short-lived decoder/UI threads must never invalidate that cached enumerator.
-use super::{AudioSink, LocalError, NativeCpalSink, OutputFormat, Render, SinkStream};
+use super::{AudioSink, LocalError, NativeCpalSink, Opened, OutputFormat, Render, SinkStream};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, atomic::AtomicBool, mpsc};
 
@@ -9,14 +9,19 @@ type Reply<T> = mpsc::SyncSender<T>;
 enum Command {
     Devices(Reply<Result<Vec<String>, LocalError>>),
     Default(Reply<Option<String>>),
-    Format(Option<String>, Reply<Result<OutputFormat, LocalError>>),
-    Start(
+    Open(
         Option<String>,
         Render,
         Arc<AtomicBool>,
-        Reply<Result<u64, LocalError>>,
+        Reply<Result<Opening, LocalError>>,
     ),
-    Stop(u64, Reply<()>),
+    Close(u64, Reply<()>),
+}
+/// What [`Opened`] says about a stream that stays on the owner thread.
+struct Opening {
+    id: u64,
+    format: OutputFormat,
+    default_name: Option<String>,
 }
 
 /// Uses `sink` on a thread of its own, one command after the other.
@@ -35,21 +40,22 @@ fn spawn_owner(sink: impl AudioSink) -> mpsc::Sender<Command> {
                     Command::Default(reply) => {
                         let _ = reply.send(sink.default_device_name());
                     }
-                    Command::Format(name, reply) => {
-                        let _ = reply.send(sink.format(name.as_deref()));
-                    }
-                    Command::Start(name, render, lost, reply) => {
-                        let result = sink.start(name.as_deref(), render, lost).map(|stream| {
+                    Command::Open(name, render, lost, reply) => {
+                        let result = sink.open(name.as_deref(), render, lost).map(|opened| {
                             let id = next_id;
                             next_id += 1;
-                            streams.insert(id, stream);
-                            id
+                            streams.insert(id, opened.stream);
+                            Opening {
+                                id,
+                                format: opened.format,
+                                default_name: opened.default_name,
+                            }
                         });
-                        if let Err(mpsc::SendError(Ok(id))) = reply.send(result) {
-                            streams.remove(&id);
+                        if let Err(mpsc::SendError(Ok(opening))) = reply.send(result) {
+                            streams.remove(&opening.id);
                         }
                     }
-                    Command::Stop(id, reply) => {
+                    Command::Close(id, reply) => {
                         streams.remove(&id);
                         let _ = reply.send(());
                     }
@@ -60,10 +66,15 @@ fn spawn_owner(sink: impl AudioSink) -> mpsc::Sender<Command> {
     tx
 }
 
-fn request<T>(owner: &mpsc::Sender<Command>, command: impl FnOnce(Reply<T>) -> Command) -> T {
+/// Fails when the owner thread is gone.
+fn request<T>(
+    owner: &mpsc::Sender<Command>,
+    command: impl FnOnce(Reply<T>) -> Command,
+) -> Result<T, LocalError> {
+    let gone = || LocalError::Output("The Windows audio thread has stopped".into());
     let (tx, rx) = mpsc::sync_channel(1);
-    owner.send(command(tx)).expect("WASAPI owner stopped");
-    rx.recv().expect("WASAPI owner dropped response")
+    owner.send(command(tx)).map_err(|_| gone())?;
+    rx.recv().map_err(|_| gone())
 }
 
 pub struct CpalSink {
@@ -83,31 +94,31 @@ struct Stream(u64, mpsc::Sender<Command>);
 impl SinkStream for Stream {}
 impl Drop for Stream {
     fn drop(&mut self) {
-        request(&self.1, |reply| Command::Stop(self.0, reply));
+        // Nothing is left to close when the owner is gone.
+        let _ = request(&self.1, |reply| Command::Close(self.0, reply));
     }
 }
 impl AudioSink for CpalSink {
     fn devices(&self) -> Result<Vec<String>, LocalError> {
-        request(&self.owner, Command::Devices)
+        request(&self.owner, Command::Devices)?
     }
     fn default_device_name(&self) -> Option<String> {
-        request(&self.owner, Command::Default)
+        request(&self.owner, Command::Default).ok().flatten()
     }
-    fn format(&self, name: Option<&str>) -> Result<OutputFormat, LocalError> {
-        request(&self.owner, |reply| {
-            Command::Format(name.map(str::to_owned), reply)
-        })
-    }
-    fn start(
+    fn open(
         &self,
         name: Option<&str>,
         render: Render,
         lost: Arc<AtomicBool>,
-    ) -> Result<Box<dyn SinkStream>, LocalError> {
-        request(&self.owner, |reply| {
-            Command::Start(name.map(str::to_owned), render, lost, reply)
+    ) -> Result<Opened, LocalError> {
+        let opening = request(&self.owner, |reply| {
+            Command::Open(name.map(str::to_owned), render, lost, reply)
+        })??;
+        Ok(Opened {
+            stream: Box::new(Stream(opening.id, self.owner.clone())),
+            format: opening.format,
+            default_name: opening.default_name,
         })
-        .map(|id| Box::new(Stream(id, self.owner.clone())) as Box<dyn SinkStream>)
     }
 }
 
@@ -140,18 +151,21 @@ mod tests {
             self.used();
             Ok(vec![])
         }
-        fn format(&self, _: Option<&str>) -> Result<OutputFormat, LocalError> {
-            self.used();
-            Err(LocalError::Output("none".into()))
-        }
-        fn start(
+        fn open(
             &self,
             _: Option<&str>,
             _: Render,
             _: Arc<AtomicBool>,
-        ) -> Result<Box<dyn SinkStream>, LocalError> {
+        ) -> Result<Opened, LocalError> {
             self.used();
-            Ok(Box::new(Unused))
+            Ok(Opened {
+                stream: Box::new(Unused),
+                format: OutputFormat {
+                    sample_rate: 44_100,
+                    channels: 1,
+                },
+                default_name: Some("Speakers".into()),
+            })
         }
         fn default_device_name(&self) -> Option<String> {
             self.used();
@@ -179,8 +193,10 @@ mod tests {
                 let sink = sink.clone();
                 std::thread::spawn(move || {
                     let _ = sink.devices();
-                    let _ = sink.format(None);
-                    drop(sink.start(None, Box::new(|_| {}), Arc::default()));
+                    let opened = sink.open(None, Box::new(|_| {}), Arc::default());
+                    let opened = opened.unwrap();
+                    assert_eq!(opened.format.sample_rate, 44_100);
+                    assert_eq!(opened.default_name.as_deref(), Some("Speakers"));
                 })
             })
             .collect();
@@ -188,8 +204,43 @@ mod tests {
             thread.join().unwrap();
         }
         let threads = native.threads.lock().unwrap();
-        assert_eq!(threads.len(), 18);
+        assert_eq!(threads.len(), 14);
         assert!(threads.iter().all(|thread| *thread == threads[0]));
         assert_ne!(threads[0], std::thread::current().id());
+    }
+
+    /// Dies on the first request, as an owner would whose driver panics.
+    struct Broken;
+    impl AudioSink for Broken {
+        fn devices(&self) -> Result<Vec<String>, LocalError> {
+            panic!("driver fault")
+        }
+        fn open(
+            &self,
+            _: Option<&str>,
+            _: Render,
+            _: Arc<AtomicBool>,
+        ) -> Result<Opened, LocalError> {
+            Ok(Opened {
+                stream: Box::new(Unused),
+                format: OutputFormat {
+                    sample_rate: 1,
+                    channels: 1,
+                },
+                default_name: None,
+            })
+        }
+    }
+    #[test]
+    fn a_dead_owner_is_an_error_and_never_a_panic() {
+        let sink = CpalSink {
+            owner: spawn_owner(Broken),
+        };
+        let open = || sink.open(None, Box::new(|_| {}), Arc::default());
+        let opened = open().unwrap();
+        assert!(sink.devices().is_err());
+        assert!(sink.default_device_name().is_none());
+        assert!(open().is_err());
+        drop(opened);
     }
 }

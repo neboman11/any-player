@@ -3,7 +3,7 @@
 //!
 //! Track lists are keyed by an owner: [`provider_owner_key`] (`p:<SOURCE>:<id>`) or
 //! [`union_owner_key`] (`u:<id>`). `cached_playlists.source` holds the lowercase serial name.
-//! Plex tokens are stripped from every stored URL.
+//! Credentials are stripped from every stored URL.
 
 use ap_model::{Playlist, SourceType, Track};
 use rusqlite::{Connection, OptionalExtension, Row, params};

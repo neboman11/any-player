@@ -41,7 +41,7 @@ mod util;
 pub use db::{Db, in_tx};
 pub use error::{Result, StoreError};
 pub use paths::Paths;
-pub use sanitize::{persisted_track_json, strip_plex_token};
+pub use sanitize::persisted_track_json;
 pub use secrets::{
     KeyringBackend, MemoryBackend, SecretAccount, SecretBackend, Secrets, SecretsError,
     SecretsState,

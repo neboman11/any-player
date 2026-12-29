@@ -464,7 +464,7 @@ fn metadata(queue: &QueueState, state: &PlayerState) -> Metadata {
             title: entry.track.title.clone(),
             artist: Some(entry.track.artist.clone()),
             album: entry.track.album.clone(),
-            art_url: entry.track.image_url.clone(),
+            art_url: entry.track.without_credentials().image_url.clone(),
             duration: positive_duration(state.duration_ms)
                 .or_else(|| entry.track.duration_ms.and_then(positive_duration)),
         },

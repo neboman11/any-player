@@ -12,6 +12,7 @@ use ap_model::json::JsonElement;
 use ap_model::{
     ColumnPreferences, CustomPlaylist, PlaybackStatus, PlaylistTrack, PlaylistType, RepeatMode,
     SongKey, SongLink, SourceType, UnionPlaylistSource,
+    credentials::{strip_in_place, strip_server_credentials},
     ids::name_uuid_from_bytes,
     song_links,
     text::cmp_utf16,
@@ -449,11 +450,15 @@ impl TransferService {
             } else {
                 None
             };
+            let server_url = c.server_url.map(|url| match mode {
+                ExportMode::Portable => strip_server_credentials(&url).into_owned(),
+                ExportMode::Private => url,
+            });
             data.connections.insert(
                 source,
                 ExportedConnection {
                     source,
-                    server_url: c.server_url,
+                    server_url,
                     username: c.username,
                     api_key: if source == SourceType::Jellyfin {
                         token.clone()
@@ -466,7 +471,13 @@ impl TransferService {
                 },
             );
         }
-        data.playback_state = playback;
+        data.playback_state = playback.map(|mut playback| {
+            let tracks = playback.queue.iter_mut().chain(&mut playback.ordered_queue);
+            for track in tracks.chain(&mut playback.current_track) {
+                track.strip_credentials();
+            }
+            playback
+        });
         sort_links(&mut data.playlist_links);
         let plain = AnyPlayerStateEnvelope::new(
             created_at,
@@ -543,7 +554,12 @@ impl TransferService {
                     .shift_remove(&c.source)
                     .unwrap_or_else(|| StoredConnection::new(c.source));
                 if let Some(url) = c.server_url.as_ref().filter(|s| !s.trim().is_empty()) {
-                    local.server_url = Some(url.clone());
+                    // Only an encrypted file may bring credentials along.
+                    if passphrase.is_some() {
+                        set_server_url(&mut local, url);
+                    } else {
+                        set_server_url(&mut local, &strip_server_credentials(url));
+                    }
                 }
                 if c.username.is_some() {
                     local.username.clone_from(&c.username);
@@ -657,11 +673,20 @@ impl TransferService {
             let mut local = stored
                 .shift_remove(&update.source)
                 .unwrap_or_else(|| StoredConnection::new(update.source));
-            local.server_url = Some(update.server_url);
+            set_server_url(&mut local, &update.server_url);
             self.connections.put(local.clone()).await?;
             stored.insert(update.source, local);
         }
         Ok(())
+    }
+}
+
+/// Takes over an address that was sent without credentials, unless the present one differs from it
+/// only in these.
+fn set_server_url(connection: &mut StoredConnection, url: &str) {
+    let known = connection.server_url.as_deref();
+    if known.is_none_or(|known| strip_server_credentials(known) != url) {
+        connection.server_url = Some(url.to_owned());
     }
 }
 
@@ -833,7 +858,19 @@ fn snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStat
     {
         data.column_preferences = serde_json::from_str(&raw)?;
     }
+    strip_addresses(&mut data);
     Ok(data)
+}
+
+/// Older versions and other devices put provider tokens into addresses.
+fn strip_addresses(data: &mut AnyPlayerStateData) {
+    for playlist in &mut data.custom_playlists {
+        strip_in_place(&mut playlist.image_url);
+    }
+    for track in &mut data.playlist_tracks {
+        strip_in_place(&mut track.url);
+        strip_in_place(&mut track.image_url);
+    }
 }
 
 fn apply(c: &Connection, data: &AnyPlayerStateData, replace_all: bool) -> ap_store::Result<()> {
@@ -895,7 +932,7 @@ fn apply(c: &Connection, data: &AnyPlayerStateData, replace_all: bool) -> ap_sto
         }
     }
     for t in &data.playlist_tracks {
-        c.execute("INSERT INTO playlist_tracks (playlist_id,track_source,track_id,position,added_at,title,artist,album,duration_ms,image_url,wire_id,added_at_iso,url) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![t.playlist_id,t.track_source.serial_name(),t.track_id,t.position,sql_epoch(&t.added_at)?,t.title,t.artist,t.album,t.duration_ms,t.image_url.as_deref().map(ap_store::strip_plex_token),t.id,t.added_at,t.url.as_deref().map(ap_store::strip_plex_token)])?;
+        c.execute("INSERT INTO playlist_tracks (playlist_id,track_source,track_id,position,added_at,title,artist,album,duration_ms,image_url,wire_id,added_at_iso,url) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![t.playlist_id,t.track_source.serial_name(),t.track_id,t.position,sql_epoch(&t.added_at)?,t.title,t.artist,t.album,t.duration_ms,t.image_url.as_deref().map(ap_model::strip_url_credentials),t.id,t.added_at,t.url.as_deref().map(ap_model::strip_url_credentials)])?;
     }
     for s in &data.union_playlist_sources {
         c.execute("INSERT INTO union_playlist_sources (union_playlist_id,source_type,source_playlist_id,position,added_at,wire_id,added_at_iso) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![s.union_playlist_id,s.source_type.serial_name(),s.source_playlist_id,s.position,sql_epoch(&s.added_at)?,s.id,s.added_at])?;
@@ -1060,7 +1097,7 @@ pub fn export_provider_config_json_conn(
             .and_then(|c| c.server_url.as_ref())
             .filter(|s| !s.trim().is_empty())
             .map(|s| ConfigServer {
-                base_url: Some(s.clone()),
+                base_url: Some(strip_server_credentials(s).into_owned()),
             })
     };
     exact_json(&ConfigProviderConfigs {
@@ -1263,6 +1300,7 @@ fn import_config_conn(
         {
             summary.connections_imported += 1;
             if !dry_run {
+                let server_url = strip_server_credentials(&server_url).into_owned();
                 summary
                     .connection_updates
                     .push(ConnectionUpdate { source, server_url });
