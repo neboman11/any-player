@@ -682,8 +682,9 @@ The behavior follows Android §5.5 point by point:
     set `conflict_pending` and show the choice dialog ("Server already has synced data - choose which side to keep.").
     Otherwise push local and confirm.
   - Cancel stops realtime updates and pushes until the next Connect or app start.
-- **Pull** (Settings button): when local playlists exist and playlist sync is on, ask "Confirm playlist overwrite"
-  with three choices: Continue / Keep this device's playlists / Cancel.
+- **Pull** (Settings button): when local playlists exist and playlist sync is on, ask "Which
+  playlists do you want to keep?" with three choices: Keep server playlists / Keep this device's playlists / Cancel. The
+  same question appears when both sides changed (§9.5). After Cancel only Pull, Connect or a further change brings it back.
 - **Pushes**:
   - App state:
     - Pushed only after a non-empty queue has been observed since restore.
@@ -772,7 +773,9 @@ seek when |Δ| > 2500 ms → play/pause.
   - Import uses REPLACE_ALL through the shared importer, with deterministic ids so a repeated pull is idempotent.
     (Legacy desktop regenerated UUIDs and re-prompted on every pull.)
   - Merge: one function (`playlist_merge.rs`) decides on every path, with the same rules as Android. In this order:
-    - Both sides hold the same playlists: record the base. Fields that only repeat a default do not count.
+    - Both sides hold the same playlists: record the base. Fields that only repeat a default do not count, nor does
+      `track_count` of `union` playlists, which every device counts itself. The base holds each side with its own count.
+      If anything else differs, the counts are compared like everything else.
     - Connecting to an account without playlists: upload, unless both sides changed since the base.
     - The user has answered for exactly these two versions: do that. Any change of either side makes the answer void.
     - The server lost all playlists: ask.
@@ -783,7 +786,7 @@ seek when |Δ| > 2500 ms → play/pause.
       start or a new connection.
   - An answer (keep local, use server, not now) is stored for the account until it is carried out, so it survives a
     failed upload, a lost reply and a restart. "Not now" keeps these two versions from being asked about again, except
-    after Pull in Settings.
+    after Pull or Connect in Settings.
   - "Use server" for playlists imports playlists only.
   - An import keeps the stream and artwork addresses that the same songs have in the same playlist here, unless the
     received one leads to the connected server and is not just the address that this device sends for its own. Copies

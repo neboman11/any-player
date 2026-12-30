@@ -923,7 +923,7 @@ impl SyncPort for DemoServices {
             SyncCommand::Pull => {
                 s.question += 1;
                 s.overwrite = true;
-                s.status = "Confirm playlist overwrite".into();
+                s.status = "Which playlists do you want to keep?".into();
             }
             SyncCommand::Resolve { question, .. }
                 if question != s.question || !(s.conflict || s.overwrite) => {}

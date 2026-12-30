@@ -168,9 +168,14 @@ fn navigate_every_page_and_dialog_with_fake_engine() {
                 if !ui.get_sync_overwrite() {
                     return;
                 }
-                visible(&ui, "Confirm playlist overwrite");
-                visible(&ui, "Continue");
+                visible(&ui, "Which playlists do you want to keep?");
+                visible(
+                    &ui,
+                    "This device and the server have different playlists. The playlists you don't keep will be replaced.",
+                );
+                visible(&ui, "Keep server playlists");
                 visible(&ui, "Keep this device's playlists");
+                visible(&ui, "Cancel");
                 slint::quit_event_loop().unwrap();
             }
             _ => unreachable!(),

@@ -1982,6 +1982,61 @@ mod tests {
         assert_eq!(labels("Keep this device's playlists"), 0);
     }
 
+    /// However it came up, and at the smallest size of the window.
+    #[test]
+    fn a_question_about_playlists_can_be_answered_on_every_page() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        let ui = window();
+        ui.window().set_size(slint::LogicalSize::new(800.0, 560.0));
+        let sent = Rc::new(RefCell::new(vec![]));
+        let answers = sent.clone();
+        ui.on_action(move |action, key, number| {
+            answers
+                .borrow_mut()
+                .push((action.to_string(), key.to_string(), number));
+        });
+        let buttons = [
+            "Keep server playlists",
+            "Keep this device's playlists",
+            "Cancel",
+        ];
+        let mut question = 0;
+        for page in 0..4 {
+            for (number, label) in (0..).zip(buttons) {
+                question += 1;
+                ui.set_page(page);
+                show_question(
+                    &ui,
+                    &SyncSnapshot {
+                        overwrite: true,
+                        question,
+                        ..SyncSnapshot::default()
+                    },
+                );
+                // The next page is opened while it is on the screen.
+                ui.set_page((page + 1) % 4);
+                let find = |label| ElementHandle::find_by_accessible_label(&ui, label).next();
+                assert!(
+                    find("Which playlists do you want to keep?").is_some(),
+                    "{page}"
+                );
+                let button = find(label).expect(label);
+                let bottom = button.absolute_position().y + button.size().height;
+                assert!(bottom <= 560.0, "{page} {label}");
+                button.mock_single_click(PointerEventButton::Left);
+                let answer = ("sync-resolve".to_owned(), question.to_string(), number);
+                assert_eq!(sent.take(), [answer], "{page} {label}");
+                show_question(&ui, &SyncSnapshot::default());
+                assert_eq!(
+                    ElementHandle::find_by_accessible_label(&ui, label).count(),
+                    0,
+                    "{page} {label}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn dj_row_follows_then_row() {
         let tracks = songs(&["A", "B", "C", "D", "X"]);

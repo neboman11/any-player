@@ -383,3 +383,46 @@ async fn the_audio_cache_can_tell_libraries_and_accounts_apart() {
     assert_eq!(seen[0], seen[1], "the same connection");
     assert!(seen[0] != seen[2] && seen[0] != seen[3] && seen[2] != seen[3]);
 }
+
+/// The window shows what this port says. Nobody has pressed a button here.
+#[tokio::test]
+async fn a_conflict_at_the_start_reaches_the_window_by_itself() {
+    let server = MockServer::start().await;
+    let snapshot = serde_json::json!({"version": 1, "playlists": [{
+        "playlist": {"id": "phone", "name": "Phone", "created_at": 1, "updated_at": 1,
+                     "track_count": 0, "playlist_type": "standard"},
+        "tracks": [], "union_sources": [],
+    }]});
+    Mock::given(path("/v1/snapshot"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(snapshot))
+        .mount(&server)
+        .await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = ap_store::paths::Paths::rooted(temp.path());
+    let secrets = Arc::new(Secrets::new(Arc::new(MemoryBackend::new())));
+    let (services, _) = crate::startup::boot(&paths, secrets, no_audio())
+        .await
+        .unwrap();
+    let insert = |c: &mut ap_store::rusqlite::Connection| {
+        let new =
+            ap_store::playlists::NewPlaylist::new("Desktop", ap_model::PlaylistType::Standard);
+        ap_store::playlists::create_playlist(c, &new)
+    };
+    services.db.call(insert).await.unwrap();
+    services
+        .settings_store
+        .update(|s| {
+            s.sync.server_target = server.uri();
+            s.sync.domains.playlists = true;
+        })
+        .await
+        .unwrap();
+    let mut shown = services.ports().sync.subscribe();
+    assert!(!shown.borrow().overwrite);
+    services.start_deferred();
+    let asked = shown.wait_for(|s| s.overwrite);
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), asked).await;
+    let asked = asked.expect("the question must come up").unwrap().clone();
+    assert!(asked.question > 0);
+    assert!(!asked.conflict);
+}

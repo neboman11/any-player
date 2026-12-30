@@ -4365,3 +4365,158 @@ async fn connecting_again_asks_when_the_server_lost_the_playlists_that_were_edit
         }
     }
 }
+
+/// Cancel puts the question off for everything that happens by itself, but not for the button.
+#[tokio::test]
+async fn connecting_again_after_cancel_brings_the_question_back() {
+    for restart in [false, true] {
+        for keep_local in [true, false] {
+            let case = format!("{restart} {keep_local}");
+            let mut rig = Rig::synced_playlists().await;
+            rig.rename("Desktop").await;
+            let emptied = playlists_snapshot(2, json("[]"));
+            rig.snapshot(&emptied);
+            rig.actor.command(Command::Connect).await.unwrap();
+            assert!(rig.asked(), "{case}");
+            for _ in 0..2 {
+                let question = rig.question();
+                rig.dismiss().await;
+                for first in FIRSTS {
+                    if restart {
+                        rig.restart();
+                    }
+                    rig.first(first, &emptied, None).await;
+                    rig.receive_playlists(3).await;
+                    rig.upload_playlists().await;
+                    rig.merge(&emptied).await;
+                    assert!(!rig.asked(), "{case} {first:?}");
+                }
+                rig.actor.command(Command::Connect).await.unwrap();
+                assert!(rig.asked(), "{case}");
+                assert_eq!(rig.status(), PAUSED, "{case}");
+                if !restart {
+                    assert_ne!(rig.question(), question, "{case}");
+                }
+            }
+            assert_eq!(rig.pushed_playlists(), [], "{case}");
+            assert_eq!(rig.local().await, named("Desktop", false), "{case}");
+            rig.answer(keep_local).await;
+            assert!(!rig.asked(), "{case}");
+            let kept = &[named("Desktop", false)][..usize::from(keep_local)];
+            assert_eq!(rig.pushed_playlists(), kept, "{case}");
+            if !keep_local {
+                assert_eq!(rig.local_playlists().await, json("[]"), "{case}");
+            }
+        }
+    }
+}
+
+/// A standard playlist and a combined one of it with the stored song count `count`.
+fn combined(name: &str, count: i64, standard_count: i64) -> JsonElement {
+    let standard = playlists_payload("Base", &[]).to_string();
+    let standard = standard.replace(
+        r#""track_count":3"#,
+        &format!(r#""track_count":{standard_count}"#),
+    );
+    json(&format!(
+        r#"{},{{"playlist":{{"id":"u","name":"{name}","created_at":1700000000,"updated_at":1700000000,"track_count":{count},"playlist_type":"union","is_distinct":false}},"tracks":[],"union_sources":[{{"id":1,"union_playlist_id":"u","source_type":"custom","source_playlist_id":"p","position":0,"added_at":1700000000}}]}}]"#,
+        standard.strip_suffix(']').unwrap()
+    ))
+}
+/// Every device counts the songs of a combined playlist itself, which is no edit by the user.
+#[tokio::test]
+async fn song_counts_of_combined_playlists_alone_cause_no_question_and_no_upload() {
+    // The counts here and on the server, which were 3 when both sides agreed.
+    for (here, there) in [(5, 3), (3, 4), (5, 4)] {
+        for agreement in ["present", "old", "none"] {
+            for first in FIRSTS.map(Some).into_iter().chain([None]) {
+                let case = format!("{here} {there} {agreement} {first:?}");
+                if (here == 3 || agreement == "none")
+                    && matches!(first, Some(First::Upload | First::TurnedOn))
+                {
+                    // Without a difference here, or an agreement, these do not read the server.
+                    continue;
+                }
+                let mut rig = Rig::playlists().await;
+                let agreed = playlists_snapshot(1, combined("Both", 3, 3));
+                rig.snapshot(&agreed);
+                rig.merge(&agreed).await;
+                match agreement {
+                    "old" => {
+                        rig.sql("UPDATE sync_base SET remote_sig = substr(remote_sig, 3)")
+                            .await;
+                    }
+                    "none" => rig.sql("DELETE FROM sync_base").await,
+                    _ => {}
+                }
+                if here == 5 {
+                    rig.sql("UPDATE custom_playlists SET track_count = 5 WHERE id = 'u'")
+                        .await;
+                }
+                let before = rig.local_playlists().await;
+                let server = playlists_snapshot(2, combined("Both", there, 3));
+                rig.snapshot(&server);
+                rig.restart();
+                if let Some(first) = first {
+                    rig.first(first, &server, None).await;
+                } else {
+                    rig.actor.command(Command::Connect).await.unwrap();
+                }
+                for _ in 0..2 {
+                    assert!(!rig.asked(), "{case}");
+                    assert!(!rig.actor.state.borrow().conflict_pending, "{case}");
+                    assert_eq!(rig.pushes("playlists").len(), 0, "{case}");
+                    assert_eq!(rig.local_playlists().await, before, "{case}");
+                    // Each side with its own count, in the present format.
+                    let base = rig.playlists_base().await;
+                    assert_eq!(base.local, signatures::playlists(Some(&before)), "{case}");
+                    assert_eq!(base.remote, Remote::of(&server).signature, "{case}");
+                    assert!(rig.agreement().await.0.starts_with("2:"), "{case}");
+                    rig.go_on().await;
+                }
+                // An edit by the user still goes its way, on either side.
+                rig.rename("Edited").await;
+                rig.upload_playlists().await;
+                assert!(!rig.asked(), "{case}");
+                assert_eq!(rig.pushes("playlists").len(), 1, "{case}");
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn song_counts_change_nothing_when_anything_else_differs() {
+    for first in FIRSTS {
+        // The combined playlist on the server: its name, its count and the count of the standard one.
+        for (edited, name, count, standard, asks) in [
+            // The phone has renamed it; what is stored here is what was agreed.
+            (false, "Phone", 3, 3, false),
+            (false, "Phone", 4, 3, false),
+            // The count of another kind of playlist is an ordinary difference.
+            (false, "Both", 3, 4, false),
+            // Both have renamed something.
+            (true, "Phone", 3, 3, true),
+            (true, "Phone", 4, 3, true),
+        ] {
+            if matches!(first, First::Upload | First::TurnedOn) && !edited {
+                // Without a difference here these do not read the server.
+                continue;
+            }
+            let case = format!("{first:?} {edited} {name} {count} {standard}");
+            let mut rig = Rig::playlists().await;
+            let agreed = playlists_snapshot(1, combined("Both", 3, 3));
+            rig.snapshot(&agreed);
+            rig.merge(&agreed).await;
+            let server = playlists_snapshot(2, combined(name, count, standard));
+            rig.restart();
+            rig.first(first, &server, edited.then_some("Desktop")).await;
+            assert_eq!(rig.asked(), asks, "{case}");
+            assert_eq!(rig.pushes("playlists").len(), 0, "{case}");
+            let local = signatures::playlists(Some(&rig.local_playlists().await));
+            // As this device writes it.
+            let sent = combined(name, count, standard).to_string();
+            let sent = json(&sent.replace(r#","is_distinct":false"#, ""));
+            let taken = local == signatures::playlists(Some(&sent));
+            assert_eq!(taken, !asks, "{case}");
+        }
+    }
+}

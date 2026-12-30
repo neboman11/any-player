@@ -851,9 +851,10 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding:20px;spacing:12px;
                 if root.sync-conflict || root.sync-overwrite: VerticalLayout {
-                    Label {text:root.sync-conflict?"Server already has synced data - choose which side to keep.":"Confirm playlist overwrite";wrap:word-wrap;}
+                    Label {text:root.sync-conflict?"Server already has synced data - choose which side to keep.":"Which playlists do you want to keep?";wrap:word-wrap;}
+                    if !root.sync-conflict: Label {text:"This device and the server have different playlists. The playlists you don't keep will be replaced.";wrap:word-wrap;}
                     if root.sync-question-changed: Label {text:"The data has changed since you were asked. Please choose again.";wrap:word-wrap;}
-                    Button {text:root.sync-conflict?"Keep server data":"Continue";enabled:!root.sync-question-new;clicked=>{root.answer-sync(0);}}
+                    Button {text:root.sync-conflict?"Keep server data":"Keep server playlists";enabled:!root.sync-question-new;clicked=>{root.answer-sync(0);}}
                     Button {text:"Keep this device's playlists";enabled:!root.sync-question-new;clicked=>{root.answer-sync(1);}}
                     Button {text:"Cancel";enabled:!root.sync-question-new;clicked=>{root.answer-sync(2);}}
                 }

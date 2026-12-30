@@ -1857,7 +1857,11 @@ fn a_hanging_sound_system_does_not_keep_the_app_from_quitting() {
                 let block = Block::new(&state, &[call]);
                 match call {
                     // The app lists on a thread of its own, too.
-                    Call::List => drop(std::thread::spawn(move || backend.output_devices())),
+                    Call::List => {
+                        std::thread::spawn(move || backend.output_devices());
+                        // The output waits behind the list only if the list is first.
+                        state.until_hanging(call).await;
+                    }
                     Call::Close => backend.stop().await,
                     _ => {}
                 }

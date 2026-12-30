@@ -1409,6 +1409,8 @@ impl Actor {
             snapshot,
             target,
             Apply {
+                // Only the Connect button gets here with it.
+                explicit: seed_playlists,
                 realtime,
                 playlist_preflight: true,
                 seed_playlists,

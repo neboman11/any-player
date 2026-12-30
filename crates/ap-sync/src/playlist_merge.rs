@@ -5,7 +5,7 @@
 //!
 //! | State | Step |
 //! |---|---|
-//! | Both sides hold the same playlists | [`Step::Agreed`] |
+//! | Both sides hold the same playlists, apart from the song counts of combined ones | [`Step::Agreed`] |
 //! | Connecting to an account without playlists, unless both changed | [`Step::Upload`] |
 //! | Answered for exactly these two: keep local | [`Step::Upload`] |
 //! | Answered for exactly these two: use server | [`Step::Apply`] |
@@ -23,12 +23,15 @@
 //! signature which that version computed has not changed. Every step that settles the playlists records
 //! the base in the present format; until then the old one stays.
 //!
+//! Every device counts the songs of a combined playlist itself. The base records each side with its own
+//! count, and a count is an ordinary difference as soon as there is another one.
+//!
 //! Connecting asks about all data of an account at once, except where [`agree_if_same`] finds
 //! [`Step::Agreed`].
 //!
 //! An answer stays stored until its step has succeeded, so an upload that failed, or whose reply
 //! was lost, is decided the same way next time, also after a restart.
-use crate::{field, pair_restore::restore_pairs};
+use crate::{field, pair_restore::restore_pairs, text};
 use ap_library::{
     LibraryError,
     transfer::{export_playlists_json_conn, old_playlists_signature_conn},
@@ -135,6 +138,22 @@ fn apart_from_artwork(playlists: &JsonElement) -> String {
                         row.shift_remove("image_url");
                     }
                 }
+            }
+        }
+    }
+    signatures::playlists(Some(&playlists))
+}
+
+/// The signature without the song counts of combined playlists, which every device makes itself.
+fn apart_from_combined_counts(playlists: &JsonElement) -> String {
+    let mut playlists = playlists.clone();
+    if let JsonElement::Array(entries) = &mut playlists {
+        for entry in entries {
+            if let JsonElement::Object(entry) = entry
+                && let Some(JsonElement::Object(playlist)) = entry.get_mut("playlist")
+                && playlist.get("playlist_type").and_then(text) == Some("union")
+            {
+                playlist.shift_remove("track_count");
             }
         }
     }
@@ -255,7 +274,12 @@ pub(crate) fn decide(
             .as_ref()
             .is_some_and(|b| b.local != compared.local && b.remote != compared.remote);
         let mut answer = None;
-        let step = if compared.local == compared.remote || compared.local == remote.rewritten {
+        let same = compared.local == compared.remote
+            || compared.local == remote.rewritten
+            || remote.as_local.as_ref().is_some_and(|remote| {
+                apart_from_combined_counts(remote) == apart_from_combined_counts(&local)
+            });
+        let step = if same {
             agree(conn, target, &compared, remote_pairs)?;
             Step::Agreed
         } else if seed && remote.is_empty() && !both_changed {

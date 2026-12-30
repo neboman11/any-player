@@ -233,8 +233,16 @@ fn is_at_server(url: &str, server: &str) -> bool {
 /// server or a picture.
 #[must_use]
 pub fn is_sent_form(received: Option<&str>, known: &str) -> bool {
-    received == shareable_url(known, true).as_deref()
-        || received == Some(&*strip_url_credentials(known))
+    let [shared, stripped] = sent_forms(known);
+    received == shared.as_deref() || received == stripped.as_deref()
+}
+
+/// The address `known` as this version sends it, if it does, and as older ones did.
+fn sent_forms(known: &str) -> [Option<Cow<'_, str>>; 2] {
+    [
+        shareable_url(known, true),
+        Some(strip_url_credentials(known)),
+    ]
 }
 
 /// Keeps the address `known` that this device uses, unless the `received` one leads to the
@@ -259,10 +267,26 @@ pub fn match_copies<'a, K: Eq + Hash>(
     received: impl Iterator<Item = (K, Option<&'a str>)>,
     known: impl Iterator<Item = (K, Option<&'a str>)>,
 ) -> Vec<Option<usize>> {
-    // Each copy with whether it has been found.
+    struct Copy<'a> {
+        index: usize,
+        picture: Option<&'a str>,
+        /// What this and older versions send for the picture, if there are other copies.
+        sent: [Option<Cow<'a, str>>; 2],
+        found: bool,
+    }
     let mut copies: HashMap<_, Vec<_>> = HashMap::new();
-    for (i, (key, picture)) in known.enumerate() {
-        copies.entry(key).or_default().push((i, picture, false));
+    for (index, (key, picture)) in known.enumerate() {
+        copies.entry(key).or_default().push(Copy {
+            index,
+            picture,
+            sent: [None, None],
+            found: false,
+        });
+    }
+    for copy in copies.values_mut().filter(|c| c.len() > 1).flatten() {
+        if let Some(picture) = copy.picture {
+            copy.sent = sent_forms(picture);
+        }
     }
     let received: Vec<_> = received.collect();
     let mut found = vec![None; received.len()];
@@ -274,16 +298,19 @@ pub fn match_copies<'a, K: Eq + Hash>(
             let Some(copies) = copies.get_mut(key) else {
                 continue;
             };
-            if by_picture && copies.len() == 1 {
-                continue;
-            }
-            let first = copies[0].0;
-            let free = copies.iter_mut().find(|(_, known, taken)| {
-                !taken && (!by_picture || known.is_some_and(|known| is_sent_form(*picture, known)))
+            let first = copies[0].index;
+            let free = copies.iter_mut().find(|copy| {
+                let sent = || {
+                    copy.sent
+                        .iter()
+                        .flatten()
+                        .any(|sent| Some(&**sent) == *picture)
+                };
+                !copy.found && (!by_picture || sent())
             });
-            if let Some((i, _, taken)) = free {
-                *taken = true;
-                *found = Some(*i);
+            if let Some(copy) = free {
+                copy.found = true;
+                *found = Some(copy.index);
             } else if !by_picture {
                 *found = Some(first);
             }
@@ -745,5 +772,26 @@ mod tests {
             "https://h:1/plex"
         );
         assert_eq!(strip_server_credentials("http://h/"), "http://h/");
+    }
+
+    #[test]
+    fn many_copies_of_one_song_are_matched_quickly() {
+        let picture = |host: &str, i| format!("http://{host}/{i}.jpg?w=1&proxy=LOCAL");
+        let known: Vec<_> = (0..1000).map(|i| picture("h", i)).collect();
+        let shared: Vec<_> = known
+            .iter()
+            .rev()
+            .map(|url| shareable_url(url, true).unwrap())
+            .collect();
+        let unknown: Vec<_> = (0..1000).map(|i| picture("other", i)).collect();
+        let known = || known.iter().map(|url| ("song", Some(url.as_str())));
+        let started = std::time::Instant::now();
+        let reversed = match_copies(shared.iter().map(|url| ("song", Some(&**url))), known());
+        assert!(reversed.into_iter().eq((0..1000).rev().map(Some)));
+        let in_order = match_copies(unknown.iter().map(|url| ("song", Some(&**url))), known());
+        assert!(in_order.into_iter().eq((0..1000).map(Some)));
+        // Takes far less; reading every address for every copy takes many times this.
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
     }
 }
