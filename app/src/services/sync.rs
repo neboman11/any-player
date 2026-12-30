@@ -57,6 +57,7 @@ impl SyncAdapter {
             connected: state.confirmed,
             conflict: state.conflict_pending,
             overwrite: state.playlist_confirmation_required,
+            question: state.question,
             status: state.status,
             import_status: state.import_status.unwrap_or_default(),
         });
@@ -96,11 +97,11 @@ impl SyncPort for SyncAdapter {
                     .map_err(error)?;
             }
             SyncCommand::Connect => self.engine.connect(),
-            SyncCommand::Pull => self.engine.pull(self.state.borrow().overwrite),
-            SyncCommand::Resolve(choice) => match choice {
-                SyncChoice::Server => self.engine.resolve_conflict(false),
-                SyncChoice::Device => self.engine.resolve_conflict(true),
-                SyncChoice::Cancel => self.engine.dismiss_conflict(),
+            SyncCommand::Pull => self.engine.pull(),
+            SyncCommand::Resolve { question, choice } => match choice {
+                SyncChoice::Server => self.engine.resolve_conflict(question, false),
+                SyncChoice::Device => self.engine.resolve_conflict(question, true),
+                SyncChoice::Cancel => self.engine.dismiss_conflict(question),
             },
         }
         self.publish();

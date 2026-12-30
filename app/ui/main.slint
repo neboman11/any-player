@@ -1,6 +1,6 @@
 import { Button as NativeButton, CheckBox, LineEdit, Slider, ComboBox, ScrollView, ListView, AboutSlint, VerticalBox, HorizontalBox, GroupBox, TextEdit, Palette } from "std-widgets.slint";
 
-export struct TrackRow { key: string, title: string, artist: string, album: string, duration: string, source: string, quality: string, index: int, image-url: string }
+export struct TrackRow { key: string, title: string, artist: string, album: string, duration: string, source: string, quality: string, index: int, image-url: string, block: bool, title-start: string, title-rest: string }
 export struct QueueArt { image: image, present: bool }
 export struct CardRow { id: string, name: string, detail: string }
 export struct ColumnRow { key: string, label: string, width: length }
@@ -11,6 +11,105 @@ global Theme {
     out property <color> accent: #159a83;
     out property <color> muted: Palette.foreground.with-alpha(0.65);
     out property <color> surface: Palette.foreground.with-alpha(0.045);
+}
+// What moves the position slider, from its begin to its end.
+enum SeekGesture { none, pointer, keys }
+// The std Slider does not say when a drag or a held key begins. Pointer and keys share one gesture,
+// which ends with one seek or none. It is given up when the slider or the window loses the focus.
+component PositionSlider inherits Rectangle {
+    in-out property <float> value <=> slider.value;
+    in property <int> page;
+    callback seek-start();
+    callback seek-cancel();
+    callback seek(float);
+    property <SeekGesture> gesture: SeekGesture.none;
+    // The keys that are down.
+    property <bool> left;
+    property <bool> right;
+    property <bool> home;
+    property <bool> end;
+    function set-key(key: string, down: bool) {
+        if (key == Key.LeftArrow) { root.left = down; }
+        else if (key == Key.RightArrow) { root.right = down; }
+        else if (key == Key.Home) { root.home = down; }
+        else if (key == Key.End) { root.end = down; }
+    }
+    pure function is-down(key: string) -> bool {
+        (key == Key.LeftArrow && root.left) || (key == Key.RightArrow && root.right) || (key == Key.Home && root.home) || (key == Key.End && root.end)
+    }
+    pure function is-seek-key(key: string) -> bool {
+        key == Key.LeftArrow || key == Key.RightArrow || key == Key.Home || key == Key.End
+    }
+    function finish() {
+        root.gesture = SeekGesture.none;
+        // The loss of the focus may not have been noticed yet.
+        if (slider.has-focus) { root.seek(root.value); } else { root.seek-cancel(); }
+    }
+    function cancel() {
+        if (root.gesture != SeekGesture.none) { root.gesture = SeekGesture.none; root.seek-cancel(); }
+    }
+    changed page => { root.cancel(); }
+    min-height: slider.min-height;
+    horizontal-stretch: 1;
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (!root.is-seek-key(event.text)) { return reject; }
+            if (root.gesture == SeekGesture.none && !event.repeat && !root.is-down(event.text)) {
+                root.gesture = SeekGesture.keys;
+                root.seek-start();
+            }
+            root.set-key(event.text, true);
+            // Without a gesture of its own a key moves nothing.
+            root.gesture == SeekGesture.keys ? reject : accept
+        }
+        capture-key-released(event) => {
+            root.set-key(event.text, false);
+            if (root.gesture == SeekGesture.keys && !root.left && !root.right && !root.home && !root.end) { root.finish(); }
+            reject
+        }
+        slider := Slider {
+            width: 100%;
+            height: 100%;
+            maximum: 100;
+            accessible-label: "Playback position";
+            changed has-focus => {
+                if (!self.has-focus) {
+                    root.left = false; root.right = false; root.home = false; root.end = false;
+                    root.cancel();
+                }
+            }
+        }
+    }
+    touch := TouchArea {
+        property <length> handle: 20px;
+        property <float> from;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.cancel) {
+                if (root.gesture == SeekGesture.pointer) { root.cancel(); }
+                return;
+            }
+            if (event.button != PointerEventButton.left) { return; }
+            if (event.kind == PointerEventKind.down) {
+                // It takes over from a held key.
+                if (root.gesture == SeekGesture.none) { root.seek-start(); }
+                root.gesture = SeekGesture.pointer;
+                slider.focus();
+                if (abs(self.mouse-x - self.handle / 2 - (self.width - self.handle) * root.value / 100) > self.handle / 2) {
+                    root.value = clamp(self.mouse-x / self.width * 100, 0, 100);
+                }
+                self.from = root.value;
+            } else if (root.gesture == SeekGesture.pointer && event.kind == PointerEventKind.up) {
+                root.finish();
+            }
+        }
+        moved => {
+            if (root.gesture == SeekGesture.pointer) {
+                root.value = clamp(self.from + (self.mouse-x - self.pressed-x) / (self.width - self.handle) * 100, 0, 100);
+            }
+        }
+    }
 }
 component IconButton inherits Rectangle {
     in property <image> icon;
@@ -59,6 +158,19 @@ component Label inherits Text {
     color: Palette.foreground;
     accessible-role: text;
     accessible-label: self.text;
+}
+// One line that ends in an ellipsis when it is too long, and is as high as all of its characters
+// need. Slint measures lines by the default font only and then cuts off characters that come from a
+// taller one, but it measures the last line it keeps when it drops others: hence the second line.
+component WholeLine inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 0px;
+    in property <int> font-weight: 400;
+    in property <color> ink: Palette.foreground;
+    min-width: 0px; preferred-width: line.preferred-width; horizontal-stretch: 1;
+    min-height: ruler.preferred-height; preferred-height: ruler.preferred-height;
+    ruler := Text { visible: false; width: 100000px; wrap: char-wrap; max-lines: 1; text: root.text + "\n."; font-size: root.font-size; font-weight: root.font-weight; accessible-role: none; }
+    line := Text { width: parent.width; height: parent.height; overflow: elide; text: root.text; font-size: root.font-size; font-weight: root.font-weight; color: root.ink; accessible-role: none; }
 }
 // One column-width model for header and rows: the same fixed lead/actions widths and the same
 // stretch weights, laid out with zero spacing (cells pad their own text) so hidden columns take
@@ -202,6 +314,8 @@ export component MainWindow inherits Window {
     default-font-size: 13px;
     forward-focus: keyboard-scope;
     in-out property <int> page: 0;
+    // The slider that is held can be on the page that closes.
+    changed page => { root.seek-cancel(); }
     in-out property <int> settings-tab: 0;
     in-out property <int> catalog-tab: 0;
     in-out property <int> search-tab: 0;
@@ -250,6 +364,9 @@ export component MainWindow inherits Window {
     in-out property <[QueueArt]> queue-art;
     in-out property <int> queue-first;
     in-out property <int> queue-last;
+    // All rows of the queue are equally high, so that a position in the list tells the row. They
+    // grow when the two title lines of a pair do not fit, which depends on the fonts.
+    in-out property <length> queue-row-height: 64px;
     callback queue-window(int, int);
     callback thumbnail-ready(string, image, bool);
     callback thumbnail-requested(string);
@@ -273,6 +390,16 @@ export component MainWindow inherits Window {
     in-out property <string> sync-status;
     in-out property <bool> sync-conflict;
     in-out property <bool> sync-overwrite;
+    // The number of the question in the dialog, and of the last one that was answered.
+    in-out property <string> sync-question;
+    in-out property <string> sync-answered;
+    // The question replaced another one. A second click meant for that one must not answer it.
+    in-out property <bool> sync-question-changed;
+    in-out property <bool> sync-question-new;
+    function answer-sync(choice: int) {
+        if !root.sync-question-new {root.sync-answered = root.sync-question; root.action("sync-resolve", root.sync-question, choice);}
+    }
+    Timer {interval:1s;running:root.sync-question-new;triggered=>{root.sync-question-new=false;}}
     in-out property <bool> sync-app: true;
     in-out property <bool> sync-playlists: true;
     in-out property <bool> sync-providers: true;
@@ -315,6 +442,9 @@ export component MainWindow inherits Window {
     callback track-action(string, string, int);
     callback search-action(string, string, int);
     callback sort(string);
+    // A drag, or a held key, from its begin to its end. The progress does not change on its own then.
+    callback seek-start();
+    callback seek-cancel();
     callback seek(float);
     callback volume-change(float);
     callback sync-commit(string, string);
@@ -329,7 +459,7 @@ export component MainWindow inherits Window {
 
     keyboard-scope := FocusScope {
         capture-key-pressed(event) => {
-            if event.text == Key.Escape {root.dialog="";if root.sync-conflict || root.sync-overwrite {root.action("sync-resolve","",2);}return accept;}
+            if event.text == Key.Escape {root.dialog="";if root.sync-conflict || root.sync-overwrite {root.answer-sync(2);}return accept;}
             return reject;
         }
         key-pressed(event) => {
@@ -417,7 +547,7 @@ export component MainWindow inherits Window {
                                 Label { text: root.playback-error; wrap: word-wrap; horizontal-stretch: 1; }
                                 Button { text: "×"; accessible-label: "Dismiss playback error"; clicked => { root.action("dismiss-playback-error", "", 0); } }
                             }
-                            Slider { value: root.progress; maximum: 100; accessible-label: "Playback position"; released => {root.seek(self.value);} }
+                            PositionSlider { value <=> root.progress; seek-start => {root.seek-start();} seek-cancel => {root.seek-cancel();} seek(v) => {root.seek(v);} }
                             Label { text: root.position-text; color: Theme.muted; horizontal-alignment: center; }
                             HorizontalLayout {
                                 alignment: center; spacing: 16px; height: 56px;
@@ -442,31 +572,57 @@ export component MainWindow inherits Window {
                                     Button { text: "History"; checked: root.history; clicked => {root.history=true;root.action("queue","",1);} }
                                 }
                                 queue-list := ListView {
-                                    changed content-y => {
-                                        root.queue-first = max(0, floor(-self.content-y / 64px) - 1);
-                                        root.queue-last = ceil((-self.content-y + self.height) / 64px) + 1;
+                                    function update-window() {
+                                        root.queue-first = max(0, floor(-self.content-y / root.queue-row-height) - 1);
+                                        root.queue-last = ceil((-self.content-y + self.height) / root.queue-row-height) + 1;
                                         root.request-queue-art();
                                     }
-                                    changed height => {
-                                        root.queue-last = ceil((-self.content-y + self.height) / 64px) + 1;
-                                        root.request-queue-art();
-                                    }
+                                    private property <length> row-height: root.queue-row-height;
+                                    changed content-y => { self.update-window(); }
+                                    changed height => { self.update-window(); }
+                                    changed row-height => { self.update-window(); }
                                     for row[index] in root.queue: Rectangle {
-                                        height: 64px; border-radius: 8px;
+                                        height: root.queue-row-height; border-radius: 8px;
                                         background: queue-hit.has-hover ? Theme.accent.with-alpha(0.12) : transparent;
-                                        queue-hit := TouchArea { accessible-role: button; accessible-label: "Jump to " + row.title; enabled: row.key != "dj"; clicked => {root.action("jump",row.key,0);} }
+                                        queue-hit := TouchArea { accessible-role: button; accessible-label: row.key == "then" ? row.title : "Jump to " + row.title; accessible-enabled: self.enabled; enabled: row.key != "dj" && row.key != "then"; clicked => {root.action("jump",row.key,0);} }
                                         HorizontalLayout {
                                             padding: 8px; spacing: 8px;
                                             Cover { width: 40px; height: 40px; border-radius: 6px; variant: row.index; art: root.queue-art[index].image; present: root.queue-art[index].present; }
-                                            VerticalLayout {
+                                            if !row.block: VerticalLayout {
                                                 alignment: center; spacing: 4px;
                                                 Label { text: row.title; overflow: elide; font-weight: 600; }
                                                 Label { text: row.quality == "" ? row.artist : row.artist + " · " + row.quality; overflow: elide; color: Theme.muted; font-size: 11px; }
                                             }
+                                            // The first song on one line and the others on the next. Slint cannot shorten a
+                                            // wrapped text whose characters come from several fonts, as the arrow does: it puts
+                                            // an ellipsis behind each part of the last line.
+                                            if row.block: Rectangle {
+                                                // Up to the edges of the row, for fonts that need the space.
+                                                private property <length> needed: block-text.preferred-height + 8px;
+                                                function make-room() { if self.needed > root.queue-row-height { root.queue-row-height = self.needed; } }
+                                                init => { self.make-room(); }
+                                                changed needed => { self.make-room(); }
+                                                min-width: 0px; preferred-width: block-text.preferred-width; horizontal-stretch: 1;
+                                                min-height: 0px; preferred-height: 0px;
+                                                block-text := VerticalLayout {
+                                                    width: parent.width; height: self.preferred-height; y: (parent.height - self.height) / 2;
+                                                    VerticalLayout {
+                                                        accessible-role: text; accessible-label: row.title;
+                                                        WholeLine { text: row.title-rest == "" ? row.title : row.title-start; font-weight: 600; }
+                                                        if row.title-rest != "": WholeLine { text: row.title-rest; font-weight: 600; }
+                                                    }
+                                                    WholeLine { text: row.quality == "" ? row.artist : row.artist + " · " + row.quality; ink: Theme.muted; font-size: 11px; accessible-role: text; accessible-label: self.text; }
+                                                }
+                                            }
                                             Label { text: row.duration; color: Theme.muted; font-size: 11px; vertical-alignment: center; width: 32px; }
-                                            IconButton { icon: @image-url("icons/next.svg"); label: "Play next " + row.title; reveal: queue-hit.has-hover; enabled: row.key != "dj"; clicked => {root.action("queue-next",row.key,0);} }
+                                            Rectangle {
+                                                width: 36px; height: 36px;
+                                                // A disabled button lets clicks through, which would start the block.
+                                                block-hit := TouchArea { enabled: row.block && queue-hit.enabled; }
+                                                IconButton { icon: @image-url("icons/next.svg"); label: "Play next " + row.title; reveal: queue-hit.has-hover || block-hit.has-hover; enabled: row.key != "dj" && row.key != "then" && !row.block; clicked => {root.action("queue-next",row.key,0);} }
+                                            }
                                         }
-                                        ContextMenuArea { Menu { MenuItem {title: "Play next"; enabled: row.key != "dj"; activated => {root.action("queue-next",row.key,0);} } } }
+                                        ContextMenuArea { Menu { MenuItem {title: "Play next"; enabled: row.key != "dj" && row.key != "then" && !row.block; activated => {root.action("queue-next",row.key,0);} } } }
                                     }
                                 }
                             }
@@ -595,7 +751,9 @@ export component MainWindow inherits Window {
                                 }}
                                 GroupBox {title:"Playback";VerticalBox {
                                     CheckBox {text:"Normalize Audio Across Providers";checked:root.normalize;toggled=>{root.action("normalize","",self.checked?1:0);}}
-                                    ComboBox {model:root.outputs;current-value:root.output-device;accessible-label:"Output device";selected(value)=>{root.action("output",value,0);}}
+                                    // Created with the list: a list that arrives later would select its first device.
+                                    if root.outputs.length == 0: Label {text:"No output devices found yet";color:Theme.muted;vertical-alignment:center;}
+                                    if root.outputs.length > 0: ComboBox {model:root.outputs;current-value:root.output-device;accessible-label:"Output device";selected(value)=>{root.action("output",value,0);}}
                                 }}
                                 GroupBox {title:"Transfer";VerticalBox {
                                     CheckBox {text:"PRIVATE (include encrypted secrets)";checked <=> root.transfer-private;}
@@ -668,7 +826,7 @@ export component MainWindow inherits Window {
                 IconButton {icon:@image-url("icons/prev.svg");label:"Previous";clicked=>{root.action("previous","",0);}}
                 IconButton {icon:root.playing?@image-url("icons/pause.svg"):@image-url("icons/play.svg");label:root.playing?"Pause":"Play";primary:true;enabled:root.disabled-reason=="";clicked=>{root.action("toggle","",0);}}
                 IconButton {icon:@image-url("icons/next.svg");label:"Next";clicked=>{root.action("next","",0);}}
-                Slider {value:root.progress;maximum:100;accessible-label:"Playback position";released=>{root.seek(self.value);}}
+                PositionSlider {value<=>root.progress;page:root.page;seek-start=>{root.seek-start();}seek-cancel=>{root.seek-cancel();}seek(v)=>{root.seek(v);}}
                 Image {source:@image-url("icons/volume.svg");colorize:Theme.muted;width:18px;}
                 Slider {width:88px;value:root.volume;maximum:100;accessible-label:"Volume";changed(v)=>{root.volume-change(v);}}
             }
@@ -693,10 +851,12 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 padding:20px;spacing:12px;
                 if root.sync-conflict || root.sync-overwrite: VerticalLayout {
-                    Label {text:root.sync-conflict?"Server already has synced data - choose which side to keep.":"Confirm playlist overwrite";wrap:word-wrap;}
-                    Button {text:root.sync-conflict?"Keep server data":"Continue";clicked=>{root.action("sync-resolve","",0);}}
-                    Button {text:"Keep this device's playlists";clicked=>{root.action("sync-resolve","",1);}}
-                    Button {text:"Cancel";clicked=>{root.action("sync-resolve","",2);}}
+                    Label {text:root.sync-conflict?"Server already has synced data - choose which side to keep.":"Which playlists do you want to keep?";wrap:word-wrap;}
+                    if !root.sync-conflict: Label {text:"This device and the server have different playlists. The playlists you don't keep will be replaced.";wrap:word-wrap;}
+                    if root.sync-question-changed: Label {text:"The data has changed since you were asked. Please choose again.";wrap:word-wrap;}
+                    Button {text:root.sync-conflict?"Keep server data":"Keep server playlists";enabled:!root.sync-question-new;clicked=>{root.answer-sync(0);}}
+                    Button {text:"Keep this device's playlists";enabled:!root.sync-question-new;clicked=>{root.answer-sync(1);}}
+                    Button {text:"Cancel";enabled:!root.sync-question-new;clicked=>{root.answer-sync(2);}}
                 }
                 if root.dialog == "create" || root.dialog == "edit": VerticalLayout {
                     Label {text:root.dialog=="create"?"Create New Playlist":"Edit Playlist";font-size:24px;}

@@ -1,7 +1,8 @@
 mod support;
 use ap_library::{CatalogRepository, PlaylistRepository};
-use ap_model::{PlaylistType, SourceType};
+use ap_model::{PlaylistType, SongKey, SongLink, SourceType, Track};
 use std::{
+    collections::BTreeSet,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -259,4 +260,156 @@ async fn nested_custom_unions_expand_only_one_level_and_local_urls_survive() {
         repo.cached_tracks(&third.id).await.unwrap(),
         [] as [ap_model::Track; 0]
     );
+}
+
+async fn set_link(db: &ap_store::Db, playlist: &str, first: &Track, second: &Track) {
+    let playlist = playlist.to_owned();
+    let link = SongLink {
+        first: SongKey::of(first),
+        second: SongKey::of(second),
+    };
+    db.call(move |c| ap_store::song_links::replace(c, &playlist, &[link]))
+        .await
+        .unwrap();
+}
+fn ids(tracks: &[Track]) -> Vec<&str> {
+    tracks.iter().map(|t| t.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn playback_selection_arranges_pairs() {
+    let (_dir, db) = database().await;
+    let catalog = CatalogRepository::new(db.clone(), vec![]).await.unwrap();
+    let repo = PlaylistRepository::new(db.clone(), catalog).await.unwrap();
+    let p = repo.create("p", PlaylistType::Standard).await.unwrap();
+    let [a, b, x] = ["a", "b", "x"].map(|id| track(id, SourceType::Plex));
+    repo.add_tracks(&p.id, vec![b.clone(), x, a.clone()])
+        .await
+        .unwrap();
+
+    let unpaired = repo.playback_selection(&p.id, Some(1)).await.unwrap();
+    assert_eq!(ids(&unpaired.tracks), ["b", "x", "a"]);
+    assert_eq!(unpaired.start_index, 1);
+    assert!(unpaired.links.is_empty());
+
+    set_link(&db, &p.id, &a, &b).await;
+    for (tapped, start) in [
+        (Some(0), 2),
+        (Some(1), 0),
+        (Some(2), 1),
+        (Some(9), 0),
+        (None, 0),
+    ] {
+        let selection = repo.playback_selection(&p.id, tapped).await.unwrap();
+        assert_eq!(ids(&selection.tracks), ["x", "a", "b"]);
+        assert_eq!(selection.links, BTreeSet::from([1]));
+        assert_eq!(selection.start_index, start, "tapped {tapped:?}");
+    }
+    assert_eq!(
+        ids(&repo.cached_tracks(&p.id).await.unwrap()),
+        ["b", "x", "a"],
+        "the saved order does not change"
+    );
+}
+
+#[tokio::test]
+async fn distinct_selection_follows_kept_copy() {
+    let (_dir, db) = database().await;
+    let catalog = CatalogRepository::new(db.clone(), vec![]).await.unwrap();
+    let repo = PlaylistRepository::new(db.clone(), catalog).await.unwrap();
+    let p = repo.create("p", PlaylistType::Standard).await.unwrap();
+    let mut a_copy = track("a2", SourceType::Jellyfin);
+    let [mut a, b, x] = ["a", "b", "x"].map(|id| track(id, SourceType::Plex));
+    a.title = "Same".into();
+    a_copy.title = "same".into();
+    let tracks = vec![b.clone(), a.clone(), x, a_copy.clone()];
+    repo.add_tracks(&p.id, tracks.clone()).await.unwrap();
+    repo.set_distinct(&p.id, true).await.unwrap();
+    let kept = ap_model::dedupe::deduplicate_tracks(tracks).items;
+    let kept_a = kept.iter().find(|t| t.id.starts_with('a')).unwrap();
+    let dropped_a = if kept_a.id == "a" { &a_copy } else { &a };
+
+    // The link names the copy that deduplication drops.
+    set_link(&db, &p.id, dropped_a, &b).await;
+    for tapped in [1, 3] {
+        let selection = repo.playback_selection(&p.id, Some(tapped)).await.unwrap();
+        assert_eq!(selection.tracks.len(), 3);
+        let start = selection.start_index;
+        assert_eq!(selection.tracks[start].id, kept_a.id);
+        assert_eq!(selection.tracks[start + 1].id, "b");
+        assert_eq!(selection.links, BTreeSet::from([start]));
+    }
+}
+
+#[tokio::test]
+async fn combined_playlist_keeps_links_when_sources_change() {
+    let (_dir, db) = database().await;
+    let fake = Arc::new(Fake::new(SourceType::Plex));
+    let [a, b] = ["a", "b"].map(|id| track(id, SourceType::Plex));
+    fake.tracks.lock().unwrap().extend([
+        ("one".into(), vec![b.clone()]),
+        ("two".into(), vec![a.clone()]),
+    ]);
+    let catalog = CatalogRepository::new(db.clone(), vec![fake])
+        .await
+        .unwrap();
+    let repo = PlaylistRepository::new(db.clone(), catalog).await.unwrap();
+    let union = repo.create("u", PlaylistType::Union).await.unwrap();
+    let sources = vec![
+        (SourceType::Plex, "one".to_owned()),
+        (SourceType::Plex, "two".to_owned()),
+    ];
+    repo.replace_union_sources(&union.id, sources.clone())
+        .await
+        .unwrap();
+    set_link(&db, &union.id, &a, &b).await;
+    let paired = repo.playback_selection(&union.id, Some(0)).await.unwrap();
+    assert_eq!(ids(&paired.tracks), ["a", "b"]);
+    assert_eq!(paired.links, BTreeSet::from([0]));
+    assert_eq!(paired.start_index, 1);
+
+    let rows = repo.union_sources(&union.id).await.unwrap();
+    repo.remove_union_source(&union.id, rows[1].id)
+        .await
+        .unwrap();
+    let alone = repo.playback_selection(&union.id, Some(0)).await.unwrap();
+    assert_eq!(ids(&alone.tracks), ["b"]);
+    assert!(alone.links.is_empty());
+
+    repo.replace_union_sources(&union.id, sources)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.playback_selection(&union.id, Some(0)).await.unwrap(),
+        paired
+    );
+}
+
+#[tokio::test]
+async fn provider_selection_has_no_links() {
+    let (_dir, db) = database().await;
+    let fake = Arc::new(Fake::new(SourceType::Plex));
+    let [a, b] = ["a", "b"].map(|id| track(id, SourceType::Plex));
+    fake.tracks
+        .lock()
+        .unwrap()
+        .insert("same-id".into(), vec![b.clone(), a.clone()]);
+    let catalog = CatalogRepository::new(db.clone(), vec![fake])
+        .await
+        .unwrap();
+    let repo = PlaylistRepository::new(db.clone(), catalog).await.unwrap();
+    db.call(|c| {
+        let mut own = ap_store::playlists::NewPlaylist::new("own", PlaylistType::Standard);
+        own.id = Some("same-id".into());
+        ap_store::playlists::create_playlist(c, &own)
+    })
+    .await
+    .unwrap();
+    set_link(&db, "same-id", &a, &b).await;
+    let selection = repo
+        .provider_playback_selection(SourceType::Plex, "same-id", Some(0))
+        .await
+        .unwrap();
+    assert_eq!(ids(&selection.tracks), ["b", "a"]);
+    assert!(selection.links.is_empty());
 }

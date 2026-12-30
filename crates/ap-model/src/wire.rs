@@ -6,6 +6,8 @@
 //! defaults; unknown keys are ignored. Compact `serde_json` output escapes strings exactly like
 //! kotlinx (see `json::write_quoted`).
 
+use std::collections::HashSet;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -87,10 +89,11 @@ fn is_default_kdf(v: &str) -> bool {
     v == ENCRYPTION_KDF
 }
 
-/// The `any-player-state` transfer file.
+/// The `any-player-state` transfer file. `L` is the form of its song pairs: files are read and
+/// verified with the pairs as written, then converted to [`PlaylistSongLink`]s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnyPlayerStateEnvelope {
+#[serde(rename_all = "camelCase", bound(deserialize = "L: Deserialize<'de>"))]
+pub struct AnyPlayerStateEnvelope<L = PlaylistSongLink> {
     #[serde(default = "default_format", skip_serializing_if = "is_default_format")]
     pub format: String,
     #[serde(
@@ -100,7 +103,7 @@ pub struct AnyPlayerStateEnvelope {
     pub version: i32,
     pub created_at: String,
     pub source_app: SourceAppInfo,
-    pub data: AnyPlayerStateData,
+    pub data: AnyPlayerStateData<L>,
     pub integrity: Integrity,
 }
 
@@ -111,9 +114,10 @@ pub struct SourceAppInfo {
     pub app_version: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AnyPlayerStateData {
+/// `L` as in [`AnyPlayerStateEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", bound(deserialize = "L: Deserialize<'de>"))]
+pub struct AnyPlayerStateData<L = PlaylistSongLink> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_playlists: Vec<CustomPlaylist>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -127,6 +131,75 @@ pub struct AnyPlayerStateData {
     pub connections: IndexMap<SourceType, ExportedConnection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback_state: Option<PlaybackStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlist_links: Vec<L>,
+}
+
+// Not derived: that would require `L: Default`.
+impl<L> Default for AnyPlayerStateData<L> {
+    fn default() -> Self {
+        Self {
+            custom_playlists: Vec::new(),
+            playlist_tracks: Vec::new(),
+            union_playlist_sources: Vec::new(),
+            column_preferences: IndexMap::new(),
+            connections: IndexMap::new(),
+            playback_state: None,
+            playlist_links: Vec::new(),
+        }
+    }
+}
+
+/// Two songs of a playlist that play back to back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StateSongPair", into = "StateSongPair")]
+pub struct PlaylistSongLink {
+    pub playlist_id: String,
+    pub first_source: SourceType,
+    pub first_track_id: String,
+    pub second_source: SourceType,
+    pub second_track_id: String,
+}
+
+/// The only wire form of [`PlaylistSongLink`]. Sources stay text, so a file with a source this
+/// version does not know can still be verified.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StateSongPair {
+    playlist_id: String,
+    first_source: String,
+    first_track_id: String,
+    second_source: String,
+    second_track_id: String,
+}
+
+impl From<PlaylistSongLink> for StateSongPair {
+    fn from(link: PlaylistSongLink) -> Self {
+        Self {
+            playlist_id: link.playlist_id,
+            first_source: link.first_source.serial_name().to_owned(),
+            first_track_id: link.first_track_id,
+            second_source: link.second_source.serial_name().to_owned(),
+            second_track_id: link.second_track_id,
+        }
+    }
+}
+
+impl TryFrom<StateSongPair> for PlaylistSongLink {
+    type Error = &'static str;
+
+    /// Fails only when a source is unknown.
+    fn try_from(pair: StateSongPair) -> Result<Self, Self::Error> {
+        let source =
+            |text: &str| parse_config_source_type(text).ok_or("unknown source in song pair");
+        Ok(Self {
+            first_source: source(&pair.first_source)?,
+            second_source: source(&pair.second_source)?,
+            playlist_id: pair.playlist_id,
+            first_track_id: pair.first_track_id,
+            second_track_id: pair.second_track_id,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +263,8 @@ pub enum StateFileError {
     UnsupportedVersion(i32),
     #[error("Integrity check failed")]
     IntegrityFailed,
+    #[error("Malformed reference: song pair points to missing playlist {0}")]
+    PairPlaylistMissing(String),
     #[error(transparent)]
     Crypto(#[from] CryptoError),
 }
@@ -211,7 +286,9 @@ impl AnyPlayerStateEnvelope {
         envelope.integrity.sha256 = envelope.compute_integrity();
         envelope
     }
+}
 
+impl<L: Clone + Serialize> AnyPlayerStateEnvelope<L> {
     /// Compact AppJson text.
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -231,12 +308,23 @@ impl AnyPlayerStateEnvelope {
     }
 }
 
-/// Android `decodeAndVerify`: detects encryption, decrypts with `passphrase`, decodes and checks
-/// format, version and integrity.
+/// [`decode_state_file`] without the number of skipped pairs.
 pub fn decode_and_verify(
     raw: &str,
     passphrase: Option<&str>,
 ) -> Result<AnyPlayerStateEnvelope, StateFileError> {
+    decode_state_file(raw, passphrase).map(|(envelope, _)| envelope)
+}
+
+/// Android `decodeAndVerify`: detects encryption, decrypts with `passphrase`, decodes and checks
+/// format, version and integrity.
+///
+/// Also returns how many song pairs were skipped because of an unknown source. They count for the
+/// integrity check, so after skipping any, the envelope no longer matches its own hash.
+pub fn decode_state_file(
+    raw: &str,
+    passphrase: Option<&str>,
+) -> Result<(AnyPlayerStateEnvelope, usize), StateFileError> {
     let root = JsonElement::parse(raw)?;
     let root = root.as_object().ok_or(StateFileError::NotAnObject)?;
     let primitive = |key: &str| -> Result<Option<&JsonElement>, StateFileError> {
@@ -267,7 +355,7 @@ pub fn decode_and_verify(
     } else {
         raw
     };
-    let envelope: AnyPlayerStateEnvelope = serde_json::from_str(plain)?;
+    let envelope: AnyPlayerStateEnvelope<StateSongPair> = serde_json::from_str(plain)?;
     if envelope.format != ANY_PLAYER_STATE_FORMAT {
         return Err(StateFileError::InvalidFormat);
     }
@@ -277,7 +365,45 @@ pub fn decode_and_verify(
     if envelope.compute_integrity() != envelope.integrity.sha256 {
         return Err(StateFileError::IntegrityFailed);
     }
-    Ok(envelope)
+    resolve_pairs(envelope)
+}
+
+/// Converts the pairs of a verified file, skipping and counting those with an unknown source.
+fn resolve_pairs(
+    envelope: AnyPlayerStateEnvelope<StateSongPair>,
+) -> Result<(AnyPlayerStateEnvelope, usize), StateFileError> {
+    let data = envelope.data;
+    let playlist_ids: HashSet<&str> = data
+        .custom_playlists
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    let pair_count = data.playlist_links.len();
+    let mut playlist_links = Vec::with_capacity(pair_count);
+    for pair in data.playlist_links {
+        if !playlist_ids.contains(pair.playlist_id.as_str()) {
+            return Err(StateFileError::PairPlaylistMissing(pair.playlist_id));
+        }
+        playlist_links.extend(PlaylistSongLink::try_from(pair).ok());
+    }
+    let skipped = pair_count - playlist_links.len();
+    let envelope = AnyPlayerStateEnvelope {
+        format: envelope.format,
+        version: envelope.version,
+        created_at: envelope.created_at,
+        source_app: envelope.source_app,
+        data: AnyPlayerStateData {
+            custom_playlists: data.custom_playlists,
+            playlist_tracks: data.playlist_tracks,
+            union_playlist_sources: data.union_playlist_sources,
+            column_preferences: data.column_preferences,
+            connections: data.connections,
+            playback_state: data.playback_state,
+            playlist_links,
+        },
+        integrity: envelope.integrity,
+    };
+    Ok((envelope, skipped))
 }
 
 // ---- Config file (`export_version` 1) ----
@@ -322,6 +448,18 @@ pub struct ConfigCustomPlaylist {
     pub tracks: Vec<ConfigTrack>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub union_sources: Vec<ConfigUnionSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<ConfigSongPair>,
+}
+
+/// Config-file form of [`PlaylistSongLink`]. Sources are free text; see
+/// [`parse_config_source_type`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSongPair {
+    pub first_source: String,
+    pub first_track_id: String,
+    pub second_source: String,
+    pub second_track_id: String,
 }
 
 /// Timestamps are epoch seconds.

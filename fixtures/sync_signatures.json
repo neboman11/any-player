@@ -200,6 +200,166 @@
             "shuffle": false,
             "repeat": "off",
             "expected": "bd605aa3dd4cfba2a3ceef8dc77209c0763d1c90b74a4d64a13956098de80e4d"
+        },
+        {
+            "name": "linked_queue",
+            "current": {
+                "id": "a",
+                "title": "Title a",
+                "artist": "Artist",
+                "source": "spotify"
+            },
+            "queue": [
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "b",
+                    "title": "Title b",
+                    "artist": "Artist",
+                    "source": "spotify"
+                }
+            ],
+            "shuffle": false,
+            "repeat": "off",
+            "links": [
+                0
+            ],
+            "expected": "8f62e171efd607663926d9846eaa675b7e6307b2891025753a39fa95d05060fc"
+        },
+        {
+            "name": "linked_queue_current_prepended",
+            "current": {
+                "id": "z",
+                "title": "Title z",
+                "artist": "Artist",
+                "source": "spotify"
+            },
+            "queue": [
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "b",
+                    "title": "Title b",
+                    "artist": "Artist",
+                    "source": "spotify"
+                }
+            ],
+            "shuffle": false,
+            "repeat": "off",
+            "links": [
+                0
+            ],
+            "expected": "5b9e396eeee44a7cc286b13f0093f80acc957f95cedf60033e39f907d3703cd8"
+        },
+        {
+            "name": "repeated_current_first_copy",
+            "current": {
+                "id": "a",
+                "title": "Title a",
+                "artist": "Artist",
+                "source": "spotify"
+            },
+            "queue": [
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "b",
+                    "title": "Title b",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                }
+            ],
+            "shuffle": false,
+            "repeat": "off",
+            "current_index": 0,
+            "expected": "7b7863d41d9d1884d4e4ca566b7047eaf669b405c8ea550fa690570c550538ee"
+        },
+        {
+            "name": "repeated_current_last_copy",
+            "current": {
+                "id": "a",
+                "title": "Title a",
+                "artist": "Artist",
+                "source": "spotify"
+            },
+            "queue": [
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "b",
+                    "title": "Title b",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                }
+            ],
+            "shuffle": false,
+            "repeat": "off",
+            "current_index": 2,
+            "expected": "1c17d20b881840b508d4b5ed8eb3dc92bc2f862c1d8dfc8b7ea380b4ae46d461"
+        },
+        {
+            "name": "repeated_current_linked",
+            "current": {
+                "id": "a",
+                "title": "Title a",
+                "artist": "Artist",
+                "source": "spotify"
+            },
+            "queue": [
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "b",
+                    "title": "Title b",
+                    "artist": "Artist",
+                    "source": "spotify"
+                },
+                {
+                    "id": "a",
+                    "title": "Title a",
+                    "artist": "Artist",
+                    "source": "spotify"
+                }
+            ],
+            "shuffle": true,
+            "repeat": "one",
+            "links": [
+                1
+            ],
+            "current_index": 2,
+            "expected": "f1f78fcb55069ddf22161c13b88d13af4b1ce66b11e7f09136e0b28df5589247"
         }
     ],
     "playlists": [
@@ -398,6 +558,45 @@
                 }
             ],
             "expected": "c2412bec507011797687b42d5bbf8d6125c859695a0fa0e744fd775ab281b19b"
+        },
+        {
+            "name": "unsorted_pairs",
+            "input_text": "[{\"playlist\":{\"id\":\"p\"},\"pairs\":[{\"first_source\":\"plex\",\"first_track_id\":\"\",\"second_source\":\"spotify\",\"second_track_id\":\"c\"},{\"first_source\":\"plex\",\"first_track_id\":\"𐀀\",\"second_source\":\"spotify\",\"second_track_id\":\"b\"}]}]",
+            "input": [
+                {
+                    "playlist": {
+                        "id": "p"
+                    },
+                    "pairs": [
+                        {
+                            "first_source": "plex",
+                            "first_track_id": "",
+                            "second_source": "spotify",
+                            "second_track_id": "c"
+                        },
+                        {
+                            "first_source": "plex",
+                            "first_track_id": "𐀀",
+                            "second_source": "spotify",
+                            "second_track_id": "b"
+                        }
+                    ]
+                }
+            ],
+            "expected": "94a404ac2fccf162eff9734bc7ce105c1473e719a483d6cf3dec2207ed5cd250"
+        },
+        {
+            "name": "empty_pairs",
+            "input_text": "[{\"playlist\":{\"id\":\"p\"},\"pairs\":[]}]",
+            "input": [
+                {
+                    "playlist": {
+                        "id": "p"
+                    },
+                    "pairs": []
+                }
+            ],
+            "expected": "52e1b7470cddb17c9af46d4e37cdb99a0fc4e7d4d64440674f20b70afd8839e3"
         }
     ],
     "settings": [

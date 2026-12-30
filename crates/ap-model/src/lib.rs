@@ -4,6 +4,7 @@
 //! Byte compatibility with Android is pinned by the golden vectors in `fixtures/`.
 
 pub mod break_schedule;
+pub mod credentials;
 pub mod dedupe;
 pub mod enums;
 pub mod ids;
@@ -12,12 +13,16 @@ pub mod models;
 pub mod planning;
 pub mod queue;
 pub mod signatures;
+pub mod song_links;
 pub mod text;
 pub mod transfer_crypto;
 pub mod volume_normalization;
 pub mod wire;
 
 pub use break_schedule::{BreakSchedule, ScheduleEvent};
+pub use credentials::{
+    shareable_server, shareable_url, strip_server_credentials, strip_url_credentials,
+};
 pub use enums::{PlaybackStateType, PlaylistType, RepeatMode, SourceType};
 pub use ids::{
     is_valid_spotify_track_id, name_uuid_from_bytes, normalize_playlist_id,
@@ -29,4 +34,5 @@ pub use models::{
     ProviderConnectionProfile, Track, UnionPlaylistSource,
 };
 pub use planning::{BackendKind, PendingBreak, PlanItem, Run, backend_for, break_run, plan_run};
-pub use queue::{Previous, QueueEntry, QueueOps, QueueState};
+pub use queue::{Previous, QueueEntry, QueueOps, QueueState, Start};
+pub use song_links::{ArrangedTracks, CheckedLinks, SongKey, SongLink};

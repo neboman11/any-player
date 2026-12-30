@@ -20,5 +20,5 @@ pub use http::{
 };
 pub use jellyfin::{JellyfinClient, JellyfinConfig, JellyfinUser};
 pub use plex::{PlexClient, PlexConfig};
-pub use provider::{MediaRequest, ProviderClient, Validation, strip_url_tokens};
+pub use provider::{MediaRequest, ProviderClient, Validation};
 pub use spotify::{SpotifyClient, SpotifyPlayerApi, SpotifyTokenProvider, TokenSink};

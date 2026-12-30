@@ -163,7 +163,7 @@ impl ImageCache for DiskImageCache {
         let (url, headers) = request.map_or_else(
             || {
                 (
-                    ap_providers::provider::strip_url_tokens(url),
+                    ap_model::strip_url_credentials(url).into_owned(),
                     reqwest::header::HeaderMap::new(),
                 )
             },

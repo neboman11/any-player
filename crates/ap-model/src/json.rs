@@ -108,6 +108,19 @@ impl JsonElement {
         content.parse::<f64>().ok().map(|d| d as i64)
     }
 
+    /// The value of a whole, non-negative number that fits Kotlin's `Int`, written with digits
+    /// only: no quotes, fraction, exponent or sign.
+    #[must_use]
+    pub fn as_index(&self) -> Option<usize> {
+        let Self::Number(digits) = self else {
+            return None;
+        };
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        usize::try_from(digits.parse::<i32>().ok()?).ok()
+    }
+
     /// Compact kotlinx text.
     pub fn write_to(&self, out: &mut String) {
         match self {

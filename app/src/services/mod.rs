@@ -9,12 +9,12 @@ pub mod settings;
 pub mod spotify;
 pub mod sync;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 use crate::vm::{self, Result, ServiceError};
 use ap_playback::{
     Engine,
     engine::EngineDeps,
-    local::{CpalSink, LocalBackend, http::AudioCache},
+    local::{AudioSink, LocalBackend, http::AudioCache},
 };
 use ap_store::{Db, paths::Paths, secrets::Secrets, settings::SettingsStore};
 use std::sync::Arc;
@@ -44,7 +44,11 @@ pub struct ProductionServices {
     deferred: std::sync::atomic::AtomicBool,
 }
 impl ProductionServices {
-    pub async fn build(paths: &Paths, secrets: Arc<Secrets>) -> Result<Arc<Self>> {
+    pub async fn build(
+        paths: &Paths,
+        secrets: Arc<Secrets>,
+        output: Arc<dyn AudioSink>,
+    ) -> Result<Arc<Self>> {
         paths.ensure_dirs().map_err(error)?;
         let legacy_db = crate::startup::legacy_schema_present(&paths.db_path());
         let db = Db::open(paths.db_path()).await.map_err(error)?;
@@ -85,7 +89,7 @@ impl ProductionServices {
                 providers.clone(),
                 persistence.clone(),
                 AudioCache::new(paths.audio_cache_dir()).map_err(error)?,
-                Arc::new(CpalSink),
+                output,
             )
             .map_err(error)?,
         );

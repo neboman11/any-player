@@ -5,18 +5,23 @@
 //! [`SyncEngine::connect`]; edits alone never redirect an already-confirmed account. Observe
 //! [`SyncUiState`] for account conflict and playlist overwrite choices. Dismissing an account
 //! conflict disables automatic synchronization until Connect or the next application start;
-//! dismissing a playlist choice pauses only that domain.
+//! dismissing a playlist choice pauses only that domain and holds until either side changes. The
+//! rules for playlists are listed in `playlist_merge`.
 //!
 //! Playback pushes originate only from discrete user changes, after observing a nonempty queue
 //! since restore, with a 3.5-second remote-apply echo guard and two-second minimum interval.
 //! Domain exports compare against credential-keyed SQLite bases; playlist comparison, import
 //! and base recording share one writer transaction. Provider URL side effects occur only after
-//! its commit. Transport parses response text directly into [`ap_model::json::JsonElement`],
-//! preserving numeric literals needed for Android-compatible canonical signatures.
+//! its commit. Before the first playlist merge or upload with an account, song pairs that older
+//! versions dropped are copied back from it. Transport parses response text directly into
+//! [`ap_model::json::JsonElement`], preserving numeric literals needed for Android-compatible canonical signatures.
 mod client;
 mod engine;
 mod network;
+mod pair_restore;
+mod playlist_merge;
 mod plays;
+mod queue_links;
 use ap_model::json::JsonElement;
 pub use client::{SyncClient, SyncResponse, SyncSocket, SyncTarget, SyncUpdate};
 pub use engine::{SyncDeps, SyncEngine, SyncUiState};
@@ -58,6 +63,12 @@ pub enum SyncError {
     Unavailable,
     #[error("credential persistence failed: {0}")]
     Credentials(String),
+}
+impl SyncError {
+    /// The server refused a write because its data had changed since it was read.
+    fn is_version_conflict(&self) -> bool {
+        matches!(self, Self::Http(e) if e.status() == Some(reqwest::StatusCode::CONFLICT))
+    }
 }
 impl From<tokio_tungstenite::tungstenite::Error> for SyncError {
     fn from(error: tokio_tungstenite::tungstenite::Error) -> Self {

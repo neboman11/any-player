@@ -3,33 +3,43 @@
 //! enter it through transfer. Playback settings are returned, not applied to a live player.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
-    fmt,
+    fmt, iter,
     sync::Arc,
 };
 
 use ap_model::json::JsonElement;
 use ap_model::{
     ColumnPreferences, CustomPlaylist, PlaybackStatus, PlaylistTrack, PlaylistType, RepeatMode,
-    SourceType, UnionPlaylistSource,
+    SongKey, SongLink, SourceType, UnionPlaylistSource,
+    credentials::{
+        is_sent_form, keep_usable, match_copies, share_in_place, shareable_server, strip_in_place,
+        strip_server_credentials,
+    },
     ids::name_uuid_from_bytes,
+    signatures, song_links,
+    text::cmp_utf16,
     wire::{
         AnyPlayerStateData, AnyPlayerStateEnvelope, CONFIG_EXPORT_VERSION, ConfigCustomPlaylist,
-        ConfigFile, ConfigPlaylistEntry, ConfigProviderConfigs, ConfigServer, ConfigTrack,
-        ConfigUnionSource, ExportedConnection, SourceAppInfo, config_track_row_id,
-        config_union_source_row_id, decode_and_verify, parse_config_playlist_type,
-        parse_config_source_type,
+        ConfigFile, ConfigPlaylistEntry, ConfigProviderConfigs, ConfigServer, ConfigSongPair,
+        ConfigTrack, ConfigUnionSource, ExportedConnection, PlaylistSongLink, SourceAppInfo,
+        config_track_row_id, config_union_source_row_id, decode_state_file,
+        parse_config_playlist_type, parse_config_source_type,
     },
 };
 use ap_store::{
     Db, StoreError, catalog, in_tx, playlists as store,
     rusqlite::{Connection, OptionalExtension, params},
+    song_links as link_store,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use indexmap::IndexMap;
 
 use crate::{LibraryError, Result};
+
+const UNKNOWN_PAIR_SOURCE: &str = "Unknown source in song pair; skipped";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportMode {
@@ -133,6 +143,74 @@ pub struct PlaylistImportPlan {
     pub summary: ImportSummary,
 }
 
+/// Splits a wire link into its playlist id and the link.
+fn split_link(link: PlaylistSongLink) -> (String, SongLink) {
+    let song = |source, id| SongKey { source, id };
+    (
+        link.playlist_id,
+        SongLink {
+            first: song(link.first_source, link.first_track_id),
+            second: song(link.second_source, link.second_track_id),
+        },
+    )
+}
+
+fn join_link(playlist_id: String, link: SongLink) -> PlaylistSongLink {
+    PlaylistSongLink {
+        playlist_id,
+        first_source: link.first.source,
+        first_track_id: link.first.id,
+        second_source: link.second.source,
+        second_track_id: link.second.id,
+    }
+}
+
+/// `None` when a source is unknown.
+fn parse_pair(pair: ConfigSongPair) -> Option<SongLink> {
+    Some(SongLink {
+        first: SongKey {
+            source: parse_config_source_type(&pair.first_source)?,
+            id: pair.first_track_id,
+        },
+        second: SongKey {
+            source: parse_config_source_type(&pair.second_source)?,
+            id: pair.second_track_id,
+        },
+    })
+}
+
+/// Links by playlist, in first-playlist encounter order.
+fn group_links(
+    links: impl IntoIterator<Item = PlaylistSongLink>,
+) -> IndexMap<String, Vec<SongLink>> {
+    let mut groups = IndexMap::<_, Vec<_>>::new();
+    for (id, link) in links.into_iter().map(split_link) {
+        groups.entry(id).or_default().push(link);
+    }
+    groups
+}
+
+/// Validates the incoming links of each playlist and adds a warning for each rejected one.
+fn check_incoming_links(
+    links: Vec<PlaylistSongLink>,
+    playlists: &[CustomPlaylist],
+    warnings: &mut Vec<String>,
+) -> Result<IndexMap<String, Vec<SongLink>>> {
+    let mut groups = group_links(links);
+    for (id, links) in &mut groups {
+        let playlist = playlists.iter().find(|p| &p.id == id).ok_or_else(|| {
+            LibraryError::Invalid(format!(
+                "Malformed reference: song pair points to missing playlist {id}"
+            ))
+        })?;
+        let checked = song_links::check(links);
+        let warning = format!("Skipped invalid song pair in playlist '{}'", playlist.name);
+        warnings.extend(iter::repeat_n(warning, checked.rejected.len()));
+        *links = checked.kept;
+    }
+    Ok(groups)
+}
+
 /// Pure Android `planPlaylistImport`, including deterministic collision remapping and stable
 /// normalization of gapped/colliding positions. Child references must belong to this payload.
 pub fn plan_playlist_import(
@@ -150,13 +228,35 @@ pub fn plan_playlist_import(
     let mut remap = HashMap::new();
     let mut summary = ImportSummary::default();
     let mut data = incoming;
+    let links = check_incoming_links(
+        std::mem::take(&mut data.playlist_links),
+        &data.custom_playlists,
+        &mut summary.warnings,
+    )?;
+    let local_links = if policy == MergePolicy::MergeKeepLocal {
+        group_links(existing.playlist_links.iter().cloned())
+    } else {
+        IndexMap::new()
+    };
+    let same_links = |id: &str| {
+        let local = local_links.get(id).map(|links| song_links::check(links));
+        let local = local.as_ref().map_or(&[][..], |checked| &checked.kept);
+        local == links.get(id).map_or(&[][..], Vec::as_slice)
+    };
     let remapped = |id: &str| format!("{id}_{suffix}_{}", name_uuid_from_bytes(id.as_bytes()));
+    // A file from a device that kept both versions already holds a playlist with the id of the copy.
+    let mut taken: HashSet<String> = data.custom_playlists.iter().map(|p| p.id.clone()).collect();
     for p in &mut data.custom_playlists {
         match local.get(p.id.as_str()) {
             None => summary.playlists_added += 1,
             Some(_) if policy != MergePolicy::MergeKeepLocal => summary.playlists_updated += 1,
-            Some(old) if old.name != p.name || old.updated_at != p.updated_at => {
-                let id = remapped(&p.id);
+            Some(old)
+                if old.name != p.name || old.updated_at != p.updated_at || !same_links(&p.id) =>
+            {
+                let mut id = remapped(&p.id);
+                while !taken.insert(id.clone()) {
+                    id = remapped(&id);
+                }
                 remap.insert(p.id.clone(), id.clone());
                 p.id = id;
                 summary.playlists_added += 1;
@@ -213,6 +313,15 @@ pub fn plan_playlist_import(
             summary.union_sources_added += 1;
         }
     }
+    data.playlist_links = links
+        .into_iter()
+        .flat_map(|(id, links)| {
+            let id = remap.get(&id).cloned().unwrap_or(id);
+            links
+                .into_iter()
+                .map(move |link| join_link(id.clone(), link))
+        })
+        .collect();
     let ids: HashSet<_> = data
         .custom_playlists
         .iter()
@@ -285,6 +394,12 @@ impl TransferService {
     pub async fn snapshot(&self) -> Result<AnyPlayerStateData> {
         Ok(self.db.call(|c| in_tx(c, |c| snapshot(c, true))).await?)
     }
+    /// The addresses of the servers that this device has a connection for.
+    pub async fn servers(&self) -> Result<Vec<(SourceType, String)>> {
+        let stored = self.connections.snapshot().await?;
+        let server = |(source, c): (_, StoredConnection)| Some((source, c.server_url?));
+        Ok(stored.into_iter().filter_map(server).collect())
+    }
     pub async fn import_data(
         &self,
         data: AnyPlayerStateData,
@@ -294,6 +409,7 @@ impl TransferService {
         validate_custom_references: bool,
     ) -> Result<ImportSummary> {
         let suffix = suffix.to_owned();
+        let servers = self.servers().await?;
         Ok(self
             .db
             .call(move |c| {
@@ -304,6 +420,7 @@ impl TransferService {
                     dry_run,
                     &suffix,
                     validate_custom_references,
+                    &servers,
                 )
                 .map_err(|e| StoreError::Invalid(e.to_string()))
             })
@@ -339,17 +456,22 @@ impl TransferService {
             ));
         }
         let mut data = self.snapshot().await?;
+        share_addresses(&mut data);
         for (source, c) in self.connections.snapshot().await? {
             let token = if mode == ExportMode::Private && source != SourceType::Spotify {
                 c.token
             } else {
                 None
             };
+            let server_url = c.server_url.and_then(|url| match mode {
+                ExportMode::Portable => shareable_server(&url).map(Cow::into_owned),
+                ExportMode::Private => Some(url),
+            });
             data.connections.insert(
                 source,
                 ExportedConnection {
                     source,
-                    server_url: c.server_url,
+                    server_url,
                     username: c.username,
                     api_key: if source == SourceType::Jellyfin {
                         token.clone()
@@ -362,7 +484,16 @@ impl TransferService {
                 },
             );
         }
-        data.playback_state = playback;
+        data.playback_state = playback.map(|mut playback| {
+            let tracks = playback.queue.iter_mut().chain(&mut playback.ordered_queue);
+            for track in tracks.chain(&mut playback.current_track) {
+                if let Cow::Owned(clean) = track.for_sharing() {
+                    *track = clean;
+                }
+            }
+            playback
+        });
+        sort_links(&mut data.playlist_links);
         let plain = AnyPlayerStateEnvelope::new(
             created_at,
             SourceAppInfo {
@@ -401,13 +532,17 @@ impl TransferService {
     ) -> Result<ImportSummary> {
         let raw = raw.to_owned();
         let pass = passphrase.map(str::to_owned);
-        let envelope =
-            tokio::task::spawn_blocking(move || decode_and_verify(&raw, pass.as_deref()))
+        let (envelope, skipped_pairs) =
+            tokio::task::spawn_blocking(move || decode_state_file(&raw, pass.as_deref()))
                 .await
                 .map_err(|e| LibraryError::Invalid(e.to_string()))??;
         let mut summary = self
             .import_data(envelope.data.clone(), policy, dry_run, "import", true)
             .await?;
+        summary.warnings.extend(iter::repeat_n(
+            UNKNOWN_PAIR_SOURCE.to_owned(),
+            skipped_pairs,
+        ));
         let mut stored = self.connections.snapshot().await?;
         for c in envelope.data.connections.values() {
             let token = if passphrase.is_some() {
@@ -434,7 +569,12 @@ impl TransferService {
                     .shift_remove(&c.source)
                     .unwrap_or_else(|| StoredConnection::new(c.source));
                 if let Some(url) = c.server_url.as_ref().filter(|s| !s.trim().is_empty()) {
-                    local.server_url = Some(url.clone());
+                    // Only an encrypted file may bring credentials along.
+                    if passphrase.is_some() {
+                        set_server_url(&mut local, url);
+                    } else {
+                        set_server_url(&mut local, &strip_server_credentials(url));
+                    }
                 }
                 if c.username.is_some() {
                     local.username.clone_from(&c.username);
@@ -483,12 +623,14 @@ impl TransferService {
             .map_err(Into::into)
     }
     pub async fn export_config(&self) -> Result<String> {
+        let mut data = self.snapshot().await?;
+        share_addresses(&mut data);
         let config = ConfigFile {
             export_version: CONFIG_EXPORT_VERSION,
             provider_configs: serde_json::from_str(
                 &self.export_provider_config_json().await?.to_string(),
             )?,
-            custom_playlists: config_entries(self.snapshot().await?)?,
+            custom_playlists: config_entries(data)?,
         };
         Ok(serde_json::to_string(&config)?)
     }
@@ -516,11 +658,12 @@ impl TransferService {
         policy: MergePolicy,
         dry_run: bool,
     ) -> Result<ImportSummary> {
+        let servers = self.servers().await?;
         let mut summary = self
             .db
             .call(move |c| {
                 in_tx(c, |c| {
-                    import_config_conn(c, config, policy, dry_run)
+                    import_config_conn(c, config, policy, dry_run, &servers)
                         .map_err(|e| StoreError::Invalid(e.to_string()))
                 })
             })
@@ -548,12 +691,30 @@ impl TransferService {
             let mut local = stored
                 .shift_remove(&update.source)
                 .unwrap_or_else(|| StoredConnection::new(update.source));
-            local.server_url = Some(update.server_url);
+            set_server_url(&mut local, &update.server_url);
             self.connections.put(local.clone()).await?;
             stored.insert(update.source, local);
         }
         Ok(())
     }
+}
+
+/// Takes over an address that was sent without credentials, unless the present one differs from it
+/// only in these.
+fn set_server_url(connection: &mut StoredConnection, url: &str) {
+    let known = connection.server_url.as_deref();
+    if known.is_none_or(|known| strip_server_credentials(known) != url) {
+        connection.server_url = Some(url.to_owned());
+    }
+}
+
+/// Link order over the whole list; the playlist id only breaks ties.
+fn sort_links(links: &mut Vec<PlaylistSongLink>) {
+    let mut split: Vec<_> = std::mem::take(links).into_iter().map(split_link).collect();
+    split.sort_unstable_by(|(a_id, a), (b_id, b)| {
+        song_links::cmp_links(a, b).then_with(|| cmp_utf16(a_id, b_id))
+    });
+    links.extend(split.into_iter().map(|(id, link)| join_link(id, link)));
 }
 
 fn iso(seconds: i64) -> Result<String> {
@@ -574,6 +735,13 @@ fn sql_iso(seconds: i64) -> ap_store::Result<String> {
 }
 
 fn snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStateData> {
+    let mut data = stored_snapshot(c, persist_ids)?;
+    strip_addresses(&mut data);
+    Ok(data)
+}
+
+/// With addresses as stored, which can hold credentials.
+fn stored_snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStateData> {
     let mut data = AnyPlayerStateData::default();
     let mut track_ids = c
         .prepare("SELECT wire_id FROM playlist_tracks WHERE wire_id IS NOT NULL")?
@@ -667,6 +835,11 @@ fn snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStat
                 added_at,
             });
         }
+        data.playlist_links.extend(
+            link_store::list(c, &p.id)?
+                .into_iter()
+                .map(|link| join_link(p.id.clone(), link)),
+        );
         data.custom_playlists.push(CustomPlaylist {
             id: p.id,
             name: p.name,
@@ -713,6 +886,64 @@ fn snapshot(c: &Connection, persist_ids: bool) -> ap_store::Result<AnyPlayerStat
     Ok(data)
 }
 
+/// Older versions and other devices put provider tokens into addresses.
+fn strip_addresses(data: &mut AnyPlayerStateData) {
+    for playlist in &mut data.custom_playlists {
+        strip_in_place(&mut playlist.image_url);
+    }
+    for track in &mut data.playlist_tracks {
+        strip_in_place(&mut track.url);
+        strip_in_place(&mut track.image_url);
+    }
+}
+
+/// Leaves only what may leave this device in the addresses.
+fn share_addresses(data: &mut AnyPlayerStateData) {
+    for playlist in &mut data.custom_playlists {
+        share_in_place(&mut playlist.image_url, true);
+    }
+    for track in &mut data.playlist_tracks {
+        let media_server = matches!(track.track_source, SourceType::Jellyfin | SourceType::Plex);
+        share_in_place(&mut track.url, media_server);
+        share_in_place(&mut track.image_url, media_server);
+    }
+}
+
+/// Keeps the usable addresses that the same songs have in the same playlists here, and pictures of
+/// playlists that come back as this device sends them.
+fn keep_local_addresses(
+    data: &mut AnyPlayerStateData,
+    existing: &AnyPlayerStateData,
+    servers: &[(SourceType, String)],
+) {
+    fn copy(t: &PlaylistTrack) -> ((&str, SourceType, &str), Option<&str>) {
+        let key = (t.playlist_id.as_str(), t.track_source, t.track_id.as_str());
+        (key, t.image_url.as_deref())
+    }
+    for playlist in &mut data.custom_playlists {
+        let known = existing.custom_playlists.iter();
+        let known = known.filter(|p| p.id == playlist.id).find_map(|p| {
+            let url = p.image_url.as_ref()?;
+            is_sent_form(playlist.image_url.as_deref(), url).then_some(url)
+        });
+        if let Some(known) = known {
+            playlist.image_url = Some(known.clone());
+        }
+    }
+    let known = existing.playlist_tracks.iter().map(copy);
+    let copies = match_copies(data.playlist_tracks.iter().map(copy), known);
+    for (track, copy) in data.playlist_tracks.iter_mut().zip(copies) {
+        let Some(copy) = copy else {
+            continue;
+        };
+        let known = &existing.playlist_tracks[copy];
+        let server = servers.iter().find(|(s, _)| *s == track.track_source);
+        let server = server.map(|(_, address)| address.as_str());
+        keep_usable(&mut track.url, known.url.as_deref(), server);
+        keep_usable(&mut track.image_url, known.image_url.as_deref(), server);
+    }
+}
+
 fn apply(c: &Connection, data: &AnyPlayerStateData, replace_all: bool) -> ap_store::Result<()> {
     let incoming: HashSet<_> = data
         .custom_playlists
@@ -726,6 +957,7 @@ fn apply(c: &Connection, data: &AnyPlayerStateData, replace_all: bool) -> ap_sto
             }
         }
     }
+    let links = group_links(data.playlist_links.iter().cloned());
     for p in &data.custom_playlists {
         let sources: Vec<_> = data
             .union_playlist_sources
@@ -765,12 +997,13 @@ fn apply(c: &Connection, data: &AnyPlayerStateData, replace_all: bool) -> ap_sto
             "DELETE FROM union_playlist_sources WHERE union_playlist_id=?1",
             [&p.id],
         )?;
+        link_store::replace(c, &p.id, links.get(&p.id).map_or(&[], Vec::as_slice))?;
         if !keep_cache {
             catalog::remove_owner(c, &catalog::union_owner_key(&p.id))?;
         }
     }
     for t in &data.playlist_tracks {
-        c.execute("INSERT INTO playlist_tracks (playlist_id,track_source,track_id,position,added_at,title,artist,album,duration_ms,image_url,wire_id,added_at_iso,url) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![t.playlist_id,t.track_source.serial_name(),t.track_id,t.position,sql_epoch(&t.added_at)?,t.title,t.artist,t.album,t.duration_ms,t.image_url.as_deref().map(ap_store::strip_plex_token),t.id,t.added_at,t.url.as_deref().map(ap_store::strip_plex_token)])?;
+        c.execute("INSERT INTO playlist_tracks (playlist_id,track_source,track_id,position,added_at,title,artist,album,duration_ms,image_url,wire_id,added_at_iso,url) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![t.playlist_id,t.track_source.serial_name(),t.track_id,t.position,sql_epoch(&t.added_at)?,t.title,t.artist,t.album,t.duration_ms,t.image_url.as_deref().map(ap_model::strip_url_credentials),t.id,t.added_at,t.url.as_deref().map(ap_model::strip_url_credentials)])?;
     }
     for s in &data.union_playlist_sources {
         c.execute("INSERT INTO union_playlist_sources (union_playlist_id,source_type,source_playlist_id,position,added_at,wire_id,added_at_iso) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![s.union_playlist_id,s.source_type.serial_name(),s.source_playlist_id,s.position,sql_epoch(&s.added_at)?,s.id,s.added_at])?;
@@ -838,6 +1071,17 @@ fn config_entries(data: AnyPlayerStateData) -> Result<Vec<ConfigCustomPlaylist>>
                 added_at: epoch(&s.added_at)?,
             });
         }
+        let pairs = data
+            .playlist_links
+            .iter()
+            .filter(|link| link.playlist_id == p.id)
+            .map(|link| ConfigSongPair {
+                first_source: link.first_source.serial_name().into(),
+                first_track_id: link.first_track_id.clone(),
+                second_source: link.second_source.serial_name().into(),
+                second_track_id: link.second_track_id.clone(),
+            })
+            .collect();
         entries.push(ConfigCustomPlaylist {
             playlist: ConfigPlaylistEntry {
                 id: p.id,
@@ -852,6 +1096,7 @@ fn config_entries(data: AnyPlayerStateData) -> Result<Vec<ConfigCustomPlaylist>>
             },
             tracks,
             union_sources,
+            pairs,
         });
     }
     Ok(entries)
@@ -885,6 +1130,7 @@ fn resolve_wire_id(
 
 /// Runs playlist planning and application on the caller's connection. Savepoints compose with
 /// an outer writer transaction, allowing sync compare/import/base recording to commit together.
+/// `servers` are the addresses of the connected ones.
 pub fn import_data_conn(
     c: &Connection,
     data: AnyPlayerStateData,
@@ -892,13 +1138,15 @@ pub fn import_data_conn(
     dry_run: bool,
     suffix: &str,
     validate_custom_references: bool,
+    servers: &[(SourceType, String)],
 ) -> Result<ImportSummary> {
     Ok(in_tx(c, |c| {
         let existing = snapshot(c, !dry_run)?;
-        let plan =
+        let mut plan =
             plan_playlist_import(data, &existing, policy, suffix, validate_custom_references)
                 .map_err(|e| StoreError::Invalid(e.to_string()))?;
         if !dry_run {
+            keep_local_addresses(&mut plan.data, &existing, servers);
             apply(c, &plan.data, policy == MergePolicy::ReplaceAll)?;
         }
         Ok(plan.summary)
@@ -907,8 +1155,17 @@ pub fn import_data_conn(
 
 /// Exact sync playlists payload, evaluated in the caller's transaction.
 pub fn export_playlists_json_conn(c: &Connection) -> Result<JsonElement> {
-    let data = in_tx(c, |c| snapshot(c, true))?;
+    let mut data = in_tx(c, |c| snapshot(c, true))?;
+    share_addresses(&mut data);
     exact_json(&config_entries(data)?)
+}
+
+/// The signature of the playlists as older versions exported them, with addresses as stored. Only
+/// for comparing with a signature that such a version recorded: what is signed can hold credentials
+/// and stays in here.
+pub fn old_playlists_signature_conn(c: &Connection) -> Result<String> {
+    let entries = config_entries(stored_snapshot(c, false)?)?;
+    Ok(signatures::playlists(Some(&exact_json(&entries)?)))
 }
 
 /// Provider URLs live in the application's keyring, not SQLite. Snapshot connections before
@@ -922,8 +1179,9 @@ pub fn export_provider_config_json_conn(
             .get(&source)
             .and_then(|c| c.server_url.as_ref())
             .filter(|s| !s.trim().is_empty())
+            .and_then(|s| shareable_server(s))
             .map(|s| ConfigServer {
-                base_url: Some(s.clone()),
+                base_url: Some(s.into_owned()),
             })
     };
     exact_json(&ConfigProviderConfigs {
@@ -934,17 +1192,74 @@ pub fn export_provider_config_json_conn(
 }
 
 /// Imports config/sync payloads in the caller's transaction. Apply `connection_updates` only
-/// after that transaction commits; dry runs return no side effects.
+/// after that transaction commits; dry runs return no side effects. `servers` are the addresses of
+/// the connected ones.
 pub fn import_json_conn(
     c: &Connection,
     file: &JsonElement,
     policy: MergePolicy,
     dry_run: bool,
+    servers: &[(SourceType, String)],
 ) -> Result<ImportSummary> {
     let config = serde_json::from_str(&file.to_string())?;
     Ok(in_tx(c, |c| {
-        import_config_conn(c, config, policy, dry_run)
+        import_config_conn(c, config, policy, dry_run, servers)
             .map_err(|e| StoreError::Invalid(e.to_string()))
+    })?)
+}
+
+/// The playlist id, the readable pairs of a sync `playlists` entry and the number of pairs with a
+/// source this version does not know; `None` without any.
+fn entry_pairs(entry: &JsonElement) -> Option<(&str, Vec<SongLink>, usize)> {
+    let entry = entry.as_object()?;
+    let JsonElement::String(id) = entry.get("playlist")?.as_object()?.get("id")? else {
+        return None;
+    };
+    let pairs = entry.get("pairs")?.as_array()?;
+    let mut unknown = 0;
+    let links: Vec<_> = pairs
+        .iter()
+        .filter_map(|pair| serde_json::from_str(&pair.to_string()).ok())
+        .filter_map(|pair| {
+            let link = parse_pair(pair);
+            unknown += usize::from(link.is_none());
+            link
+        })
+        .collect();
+    (!links.is_empty() || unknown > 0).then_some((id.as_str(), links, unknown))
+}
+
+/// Copies missing pairs into local playlists with the same id, keeping local links on conflict.
+/// Own playlists only get pairs whose songs they still contain; combined playlists keep links
+/// for songs that can return. Skips malformed pairs without changing anything else, including
+/// `updated_at`. Returns a warning for each pair with an unknown source, as an import does. Runs
+/// in the caller's transaction.
+pub fn import_missing_pairs_conn(c: &Connection, playlists: &JsonElement) -> Result<Vec<String>> {
+    let entries = playlists.as_array().unwrap_or_default();
+    Ok(in_tx(c, |c| {
+        let mut warnings = vec![];
+        for (id, mut links, unknown) in entries.iter().filter_map(entry_pairs) {
+            let Some(playlist) = store::get_playlist(c, id)? else {
+                continue;
+            };
+            warnings.extend(std::iter::repeat_n(UNKNOWN_PAIR_SOURCE.to_owned(), unknown));
+            if playlist.playlist_type == PlaylistType::Standard {
+                let tracks: Vec<_> = store::list_tracks(c, id)?
+                    .iter()
+                    .map(store::PlaylistTrackRecord::to_track)
+                    .collect();
+                links = song_links::active(&links, &tracks);
+            }
+            if !links.is_empty() {
+                let mut local = link_store::list(c, id)?;
+                let count = local.len();
+                song_links::add_missing(&mut local, &links);
+                if local.len() != count {
+                    link_store::replace(c, id, &local)?;
+                }
+            }
+        }
+        Ok(warnings)
     })?)
 }
 
@@ -953,6 +1268,7 @@ fn import_config_conn(
     config: ConfigFile,
     policy: MergePolicy,
     dry_run: bool,
+    servers: &[(SourceType, String)],
 ) -> Result<ImportSummary> {
     if config.export_version != CONFIG_EXPORT_VERSION {
         return Err(LibraryError::Invalid(format!(
@@ -966,6 +1282,13 @@ fn import_config_conn(
     let mut sources = HashMap::<(String, SourceType, String), usize>::new();
     for entry in config.custom_playlists {
         let p = entry.playlist;
+        for pair in entry.pairs {
+            if let Some(link) = parse_pair(pair) {
+                data.playlist_links.push(join_link(p.id.clone(), link));
+            } else {
+                warnings.push(UNKNOWN_PAIR_SOURCE.into());
+            }
+        }
         let kind = parse_config_playlist_type(&p.playlist_type).unwrap_or_else(|| {
             warnings.push(format!(
                 "Unknown playlist_type '{}' for playlist '{}'; defaulted to 'standard'",
@@ -1044,7 +1367,7 @@ fn import_config_conn(
             });
         }
     }
-    let mut summary = import_data_conn(c, data, policy, dry_run, "cfg", false)?;
+    let mut summary = import_data_conn(c, data, policy, dry_run, "cfg", false, servers)?;
     if config
         .provider_configs
         .spotify
@@ -1064,12 +1387,13 @@ fn import_config_conn(
         {
             summary.connections_imported += 1;
             if !dry_run {
+                let server_url = strip_server_credentials(&server_url).into_owned();
                 summary
                     .connection_updates
                     .push(ConnectionUpdate { source, server_url });
             }
         }
     }
-    summary.warnings = warnings;
+    summary.warnings.extend(warnings);
     Ok(summary)
 }

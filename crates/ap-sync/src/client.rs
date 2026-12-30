@@ -208,12 +208,14 @@ impl SyncClient {
         response.data = JsonElement::Object(wrapped);
         Ok(Some(response))
     }
+    /// With `expected_version` the server refuses the write when it holds another version.
     pub async fn push(
         &self,
         target: &SyncTarget,
         namespace: &str,
         client_id: &str,
         data: JsonElement,
+        expected_version: Option<i64>,
     ) -> Result<()> {
         if !matches!(
             namespace,
@@ -221,10 +223,14 @@ impl SyncClient {
         ) {
             return Err(SyncError::Namespace(namespace.to_owned()));
         }
-        let payload = object([
+        let mut payload = object([
             ("client_id", JsonElement::String(client_id.to_owned())),
             ("data", data),
         ]);
+        if let (Some(version), JsonElement::Object(map)) = (expected_version, &mut payload) {
+            let version = JsonElement::Number(version.to_string());
+            map.insert("expected_version".to_owned(), version);
+        }
         self.request(
             reqwest::Method::PUT,
             target,

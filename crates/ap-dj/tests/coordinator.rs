@@ -57,9 +57,9 @@ impl Backend for Fake {
     }
     async fn play(&self, _: ChangeOrigin) {}
     async fn pause(&self) {}
-    async fn seek_to(&self, _: i64) {}
+    async fn seek_to(&self, _: ItemKey, _: i64) {}
     async fn set_volume(&self, _: i32) {}
-    async fn set_repeat_one(&self, _: bool) {}
+    async fn set_repeat_one(&self, _: Option<ItemKey>) {}
     async fn stop(&self) {}
     fn position_ms(&self) -> i64 {
         0

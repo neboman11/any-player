@@ -179,8 +179,9 @@ impl LibraryAdapter {
                 .await
         }
         .map_err(service_error)?;
-        self.inner.engine.set_queue(
+        self.inner.engine.set_queue_linked(
             selection.tracks,
+            selection.links,
             isize::try_from(selection.start_index).unwrap_or_default(),
             ChangeOrigin::User,
             true,
@@ -1067,6 +1068,43 @@ mod tests {
                 .tracks
                 .contains_key(&id)
         );
+    }
+
+    #[tokio::test]
+    async fn playing_a_paired_song_starts_its_pair() {
+        let (_dir, db) = database().await;
+        let catalog = CatalogRepository::new(db.clone(), vec![]).await.unwrap();
+        let playlists = PlaylistRepository::new(db.clone(), catalog.clone())
+            .await
+            .unwrap();
+        let playlist = playlists
+            .create("Paired", PlaylistType::Standard)
+            .await
+            .unwrap();
+        let [b, x, a] = ["b", "x", "a"].map(|id| Track::new(id, id, "Artist", SourceType::Plex));
+        let link = ap_model::SongLink {
+            first: ap_model::SongKey::of(&a),
+            second: ap_model::SongKey::of(&b),
+        };
+        playlists
+            .add_tracks(&playlist.id, vec![b, x, a])
+            .await
+            .unwrap();
+        let id = playlist.id.clone();
+        db.call(move |c| ap_store::song_links::replace(c, &id, &[link]))
+            .await
+            .unwrap();
+        let player = engine();
+        let adapter = LibraryAdapter::new(catalog, playlists, player.clone())
+            .await
+            .unwrap();
+        adapter.play_selection(&playlist.id, 0).await.unwrap();
+        player.flush().await;
+        let queue = player.queue().borrow().clone();
+        let order: Vec<_> = queue.play_order().map(|t| t.id.as_str()).collect();
+        assert_eq!(order, ["x", "a", "b"]);
+        assert_eq!(queue.links(), [1].into());
+        assert_eq!(queue.current().unwrap().track.id, "a");
     }
 
     #[tokio::test]

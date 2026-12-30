@@ -50,13 +50,14 @@ pub fn write_content(conn: &Connection, queue: &QueueState) -> Result<()> {
     in_tx(conn, |conn| {
         conn.execute("DELETE FROM queue_entries", [])?;
         let mut insert = conn.prepare_cached(
-            "INSERT INTO queue_entries (uid, seq, track_json) VALUES (?1, ?2, ?3)",
+            "INSERT INTO queue_entries (uid, seq, track_json, linked_to_next) VALUES (?1, ?2, ?3, ?4)",
         )?;
         for (seq, entry) in queue.entries.iter().enumerate() {
             insert.execute(params![
                 uid_to_sql(entry.uid)?,
                 to_i64(seq),
-                persisted_track_json(&entry.track)?
+                persisted_track_json(&entry.track)?,
+                entry.linked_to_next,
             ])?;
         }
         conn.execute(
@@ -124,16 +125,23 @@ pub fn load(conn: &Connection) -> Result<QueueState> {
         });
     };
 
-    let mut stmt = conn.prepare_cached("SELECT uid, track_json FROM queue_entries ORDER BY seq")?;
+    let mut stmt = conn
+        .prepare_cached("SELECT uid, track_json, linked_to_next FROM queue_entries ORDER BY seq")?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut entries = Vec::with_capacity(rows.len());
-    for (uid, json) in rows {
+    for (uid, json, linked_to_next) in rows {
         let uid = u64::try_from(uid)
             .map_err(|_| StoreError::Corrupt(format!("negative queue uid {uid}")))?;
         let track: Track = serde_json::from_str(&json)?;
-        entries.push(QueueEntry { uid, track });
+        entries.push(QueueEntry {
+            uid,
+            track,
+            linked_to_next,
+        });
     }
 
     let index_of: HashMap<u64, usize> = entries
@@ -170,5 +178,7 @@ pub fn load(conn: &Connection) -> Result<QueueState> {
         play_next_offset: 0,
         content_version: u64::try_from(content_version).unwrap_or(0),
         next_uid,
+        disconnected: Vec::new(),
+        connected: Vec::new(),
     })
 }

@@ -36,7 +36,9 @@ ap-store -> ap-model
 - Network, sync, providers and orchestration run on the tokio runtime owned by `app`.
 - The playback engine, Spotify backend and DJ scheduler are single tokio actor tasks driven by `mpsc` commands.
 - Local audio decode is one OS thread per decoder feeding an `rtrb` ring; the `cpal` output callback never blocks
-  or allocates.
+  allocates or frees.
+- Everything that touches audio devices (listing, opening, checking, closing) holds `AudioSink::device_access()`.
+  Listing can be slow: call `output_devices()` on a blocking thread only. Tests use `NullSink` or `CaptureSink`.
 - On Windows, one process-lifetime WASAPI owner thread handles CPAL device queries and owns output
   streams. CPAL 0.16 caches its COM enumerator globally; creating it on a short-lived caller thread
   leaves later calls using an invalid apartment. Stream-guard drop waits for native teardown.

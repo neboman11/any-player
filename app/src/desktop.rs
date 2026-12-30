@@ -464,7 +464,7 @@ fn metadata(queue: &QueueState, state: &PlayerState) -> Metadata {
             title: entry.track.title.clone(),
             artist: Some(entry.track.artist.clone()),
             album: entry.track.album.clone(),
-            art_url: entry.track.image_url.clone(),
+            art_url: entry.track.without_credentials().image_url.clone(),
             duration: positive_duration(state.duration_ms)
                 .or_else(|| entry.track.duration_ms.and_then(positive_duration)),
         },
@@ -683,7 +683,12 @@ mod tests {
         track.image_url = Some("https://music.test/cover.png".into());
         track.duration_ms = Some(12_345);
         let queue = QueueState {
-            entries: vec![ap_model::QueueEntry { uid: 7, track }].into(),
+            entries: vec![ap_model::QueueEntry {
+                uid: 7,
+                track,
+                linked_to_next: false,
+            }]
+            .into(),
             order: vec![0].into(),
             cursor: 0,
             ..QueueState::default()

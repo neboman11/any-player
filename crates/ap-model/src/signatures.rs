@@ -8,15 +8,20 @@ use crate::json::JsonElement;
 use crate::models::Track;
 use crate::text::{cmp_utf16, kotlin_is_blank, kotlin_trim, sha256_hex};
 
-/// Queue content only (current track, queue, shuffle, repeat), normalized the way remote state
-/// is applied: a current track missing from the queue is prepended. `shuffle` prints as Kotlin
-/// `Boolean?.toString()`; sources print as the uppercase enum name.
+/// Queue content only (current track, queue, shuffle, repeat, links), normalized the way remote
+/// state is applied: a current track missing from the queue is prepended. `shuffle` prints as
+/// Kotlin `Boolean?.toString()`; sources print as the uppercase enum name. `links` are ascending
+/// indices into `queue` of tracks linked to the next one and add nothing when empty.
+/// `current_index` is the position of the current track in `queue`, given only when that holds the
+/// track more than once.
 #[must_use]
 pub fn app_state(
     current: Option<&Track>,
     queue: &[Track],
     shuffle: Option<bool>,
     repeat: &str,
+    links: &[usize],
+    current_index: Option<usize>,
 ) -> String {
     let shuffle = match shuffle {
         Some(true) => "true",
@@ -29,10 +34,16 @@ pub fn app_state(
         repeat.to_owned(),
         current.map(key).unwrap_or_default(),
     ];
-    if let Some(c) = current.filter(|c| !queue.iter().any(|t| t.same_track(c))) {
-        parts.push(key(c));
+    let prepended = current.filter(|c| !queue.iter().any(|t| t.same_track(c)));
+    parts.extend(prepended.into_iter().chain(queue).map(key));
+    if !links.is_empty() {
+        let offset = usize::from(prepended.is_some());
+        let links: Vec<String> = links.iter().map(|i| (i + offset).to_string()).collect();
+        parts.push(format!("links:{}", links.join(",")));
     }
-    parts.extend(queue.iter().map(key));
+    if let Some(index) = current_index {
+        parts.push(format!("current_index:{index}"));
+    }
     sha256_hex(&parts.join("\0"))
 }
 
@@ -79,32 +90,80 @@ fn rows(element: Option<&JsonElement>) -> JsonElement {
     )
 }
 
-fn playlist_id(entry: &IndexMap<String, JsonElement>) -> Option<std::borrow::Cow<'_, str>> {
+/// Song pairs in link order, compared on the wire values so that unknown sources still sign.
+/// `None` when there are none.
+fn pairs(element: Option<&JsonElement>) -> Option<JsonElement> {
+    let mut pairs: Vec<&IndexMap<String, JsonElement>> = element
+        .and_then(JsonElement::as_array)?
+        .iter()
+        .filter_map(JsonElement::as_object)
+        .collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_by(|a, b| {
+        [
+            "first_source",
+            "first_track_id",
+            "second_source",
+            "second_track_id",
+        ]
+        .into_iter()
+        .map(|field| cmp_content(a.get(field), b.get(field)))
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or(Ordering::Equal)
+    });
+    Some(JsonElement::Array(
+        pairs
+            .into_iter()
+            .map(|pair| JsonElement::Object(pair.clone()))
+            .collect(),
+    ))
+}
+
+/// Kotlin's order of nullable strings: a missing or non-primitive value first, then UTF-16.
+fn cmp_content(a: Option<&JsonElement>, b: Option<&JsonElement>) -> Ordering {
+    let a = a.and_then(JsonElement::content_or_null);
+    let b = b.and_then(JsonElement::content_or_null);
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(x), Some(y)) => cmp_utf16(&x, &y),
+    }
+}
+
+fn playlist_id(entry: &IndexMap<String, JsonElement>) -> Option<&JsonElement> {
     entry
         .get("playlist")
         .and_then(JsonElement::as_object)?
-        .get("id")?
-        .content_or_null()
+        .get("id")
 }
 
 /// Playlists namespace content (config-file `custom_playlists` array), independent of the
 /// exporting client's formatting: playlists ordered by id, tracks and union sources by position,
-/// file-local row `id`s and null fields dropped, keys sorted. A missing or non-array namespace
-/// is the empty list.
+/// song pairs in link order, file-local row `id`s, null fields and empty `pairs` dropped, keys
+/// sorted. A missing or non-array namespace is the empty list.
 #[must_use]
 pub fn playlists(playlists: Option<&JsonElement>) -> String {
+    sign_playlists(playlists, true)
+}
+
+/// [`playlists`] as versions computed it that did not know song pairs: `pairs` are signed as they
+/// were received.
+#[must_use]
+pub fn playlists_with_unknown_pairs(playlists: Option<&JsonElement>) -> String {
+    sign_playlists(playlists, false)
+}
+
+fn sign_playlists(playlists: Option<&JsonElement>, pairs_known: bool) -> String {
     let mut entries: Vec<&IndexMap<String, JsonElement>> = playlists
         .and_then(JsonElement::as_array)
         .unwrap_or_default()
         .iter()
         .filter_map(JsonElement::as_object)
         .collect();
-    entries.sort_by(|a, b| match (playlist_id(a), playlist_id(b)) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
-        (Some(x), Some(y)) => cmp_utf16(&x, &y),
-    });
+    entries.sort_by(|a, b| cmp_content(playlist_id(a), playlist_id(b)));
     let normalized = entries
         .into_iter()
         .map(|entry| {
@@ -113,6 +172,13 @@ pub fn playlists(playlists: Option<&JsonElement>) -> String {
             let sources = rows(entry.get("union_sources"));
             e.insert("tracks".to_owned(), tracks);
             e.insert("union_sources".to_owned(), sources);
+            if pairs_known {
+                // The entry's own position does not matter: `canonical` sorts the keys.
+                e.shift_remove("pairs");
+                if let Some(pairs) = pairs(entry.get("pairs")) {
+                    e.insert("pairs".to_owned(), pairs);
+                }
+            }
             JsonElement::Object(e)
         })
         .collect();

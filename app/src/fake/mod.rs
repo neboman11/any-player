@@ -8,7 +8,7 @@ use crate::vm::{
 };
 use ap_model::{
     ColumnPreferences, Previous, ProviderConnectionProfile, QueueOps, QueueState, RepeatMode,
-    SourceType, Track,
+    SongKey, SongLink, SourceType, Start, Track, song_links, wire::PlaylistSongLink,
 };
 use async_trait::async_trait;
 use std::{
@@ -61,6 +61,8 @@ pub struct DemoServices {
     failure: Mutex<Option<String>>,
     failed_providers: Mutex<HashSet<SourceType>>,
     library_writer: Mutex<()>,
+    /// Song pairs of the custom playlists. Lock `library_writer` first.
+    pairs: Mutex<Vec<PlaylistSongLink>>,
     search_writer: Mutex<()>,
     provider_seed: LibrarySnapshot,
 }
@@ -172,6 +174,7 @@ impl DemoServices {
         Self {
             provider_seed: library.clone(),
             playback: watch::channel(PlaybackSnapshot {
+                active_break: None,
                 queue,
                 playing: false,
                 buffering: false,
@@ -254,6 +257,7 @@ impl DemoServices {
             failure: Mutex::new(None),
             failed_providers: Mutex::new(HashSet::new()),
             library_writer: Mutex::new(()),
+            pairs: Mutex::new(Vec::new()),
             search_writer: Mutex::new(()),
         }
     }
@@ -284,6 +288,18 @@ impl DemoServices {
             .take()
             .map_or(Ok(()), |m| Err(ServiceError(m)))
     }
+    fn links(&self, playlist_id: &str) -> Vec<SongLink> {
+        self.pairs
+            .lock()
+            .expect("pairs lock")
+            .iter()
+            .filter(|pair| pair.playlist_id == playlist_id)
+            .map(|pair| SongLink {
+                first: SongKey::new(pair.first_source, &pair.first_track_id),
+                second: SongKey::new(pair.second_source, &pair.second_track_id),
+            })
+            .collect()
+    }
     /// Demo progression advances only at real boundaries; position is extrapolated by the UI.
     pub fn start_progression(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
@@ -292,22 +308,34 @@ impl DemoServices {
             loop {
                 timer.tick().await;
                 let Some(service) = weak.upgrade() else { break };
-                let state = service.playback.borrow().clone();
-                if state.playing
-                    && state
-                        .queue
-                        .current()
-                        .and_then(|e| e.track.duration_ms)
-                        .is_some_and(|d| state.position() >= d)
-                {
-                    if state.queue.repeat == RepeatMode::One {
-                        let _ = service.playback(PlaybackCommand::Seek(0)).await;
-                    } else {
-                        let _ = service.playback(PlaybackCommand::Next).await;
+                service.playback.send_if_modified(|s| {
+                    let ended = s.playing
+                        && s.queue
+                            .current()
+                            .and_then(|e| e.track.duration_ms)
+                            .is_some_and(|d| s.position() >= d);
+                    if ended {
+                        s.position_ms = s.position();
+                        s.at = Instant::now();
+                        if QueueOps::loops_current_song(&s.queue) {
+                            s.position_ms = 0;
+                        } else {
+                            move_or_stop(s, QueueOps::ended(&s.queue));
+                        }
                     }
-                }
+                    ended
+                });
             }
         })
+    }
+}
+/// Starts the current song of `queue`, or stops when there is nothing to move to.
+fn move_or_stop(s: &mut PlaybackSnapshot, queue: Option<QueueState>) {
+    if let Some(queue) = queue {
+        s.queue = queue;
+        s.position_ms = 0;
+    } else {
+        s.playing = false;
     }
 }
 #[async_trait]
@@ -331,14 +359,7 @@ impl PlaybackPort for DemoServices {
                         s.error.clear();
                     }
                 }
-                PlaybackCommand::Next => {
-                    if let Some(queue) = QueueOps::advance(&s.queue, true) {
-                        s.queue = queue;
-                        s.position_ms = 0;
-                    } else {
-                        s.playing = false;
-                    }
-                }
+                PlaybackCommand::Next => move_or_stop(s, QueueOps::skip(&s.queue, true)),
                 PlaybackCommand::Previous => {
                     if let Previous::MoveTo(pos) = QueueOps::previous(&s.queue, s.position_ms) {
                         s.queue = QueueOps::move_cursor(
@@ -349,17 +370,14 @@ impl PlaybackPort for DemoServices {
                     s.position_ms = 0;
                 }
                 PlaybackCommand::Jump(uid) => {
-                    s.queue = QueueOps::jump_to_uid(&s.queue, uid);
+                    s.queue = QueueOps::start_at_uid(&s.queue, uid);
                     s.position_ms = 0;
                     s.playing = true;
                 }
-                PlaybackCommand::Seek(ms) => {
-                    s.position_ms = ms.max(0).min(
-                        s.queue
-                            .current()
-                            .and_then(|e| e.track.duration_ms)
-                            .unwrap_or(i64::MAX),
-                    );
+                PlaybackCommand::Seek(item, ms) => {
+                    if s.item() == Some(item) {
+                        s.position_ms = ms.max(0).min(s.duration().unwrap_or(i64::MAX));
+                    }
                 }
                 PlaybackCommand::Volume(volume) => s.volume = volume.min(100),
                 PlaybackCommand::Shuffle => {
@@ -416,13 +434,26 @@ impl LibraryPort for DemoServices {
                 let (tracks, start) = selected
                     .and_then(|key| crate::vm::library::playback_selection(&rows, key, distinct))
                     .unwrap_or_default();
+                let mut links = self.links(&id);
+                if distinct {
+                    let all: Vec<_> = rows.into_iter().map(|r| r.track).collect();
+                    links = song_links::for_distinct(&all, &tracks, &links);
+                }
+                let arranged = song_links::arrange(&tracks, &links);
+                let start = arranged.order.iter().position(|&i| i == start);
+                let start = Start {
+                    index: isize::try_from(start.unwrap_or_default()).unwrap_or_default(),
+                    random: false,
+                    at_block_head: true,
+                };
+                let tracks: Vec<_> = arranged.order.iter().map(|&i| tracks[i].clone()).collect();
                 self.playback.send_modify(|s| {
-                    s.queue = QueueOps::replace(
+                    s.queue = QueueOps::replace_linked(
                         &s.queue,
                         tracks,
-                        isize::try_from(start).unwrap_or_default(),
+                        &arranged.links,
+                        start,
                         &mut rand::rng(),
-                        false,
                     );
                     s.position_ms = 0;
                     s.playing = !s.queue.entries.is_empty();
@@ -495,6 +526,10 @@ impl LibraryPort for DemoServices {
             }
             LibraryCommand::Delete(id) => {
                 state.catalog.retain(|p| p.id != id);
+                self.pairs
+                    .lock()
+                    .expect("pairs lock")
+                    .retain(|pair| pair.playlist_id != id);
                 state.tracks.remove(&id);
                 state.sources.remove(&id);
                 for sources in state.sources.values_mut() {
@@ -519,7 +554,16 @@ impl LibraryPort for DemoServices {
             }
             LibraryCommand::Remove { id, key } => {
                 if let Some(rows) = state.tracks.get_mut(&id) {
-                    rows.retain(|r| r.key != key);
+                    let removed = rows.extract_if(.., |r| r.key == key).next();
+                    if let Some(song) = removed.map(|r| SongKey::of(&r.track))
+                        && !rows.iter().any(|r| SongKey::of(&r.track) == song)
+                    {
+                        self.pairs.lock().expect("pairs lock").retain(|p| {
+                            p.playlist_id != id
+                                || (SongKey::new(p.first_source, &p.first_track_id) != song
+                                    && SongKey::new(p.second_source, &p.second_track_id) != song)
+                        });
+                    }
                 }
             }
             LibraryCommand::Move { id, key, position } => {
@@ -668,7 +712,11 @@ impl SettingsPort for DemoServices {
         self.check()?;
         match request.kind {
             TransferKind::ExportState | TransferKind::ExportConfig => {
-                let library = self.library.borrow().clone();
+                let (library, pairs) = {
+                    let _writer = self.library_writer.lock().expect("library writer");
+                    let pairs = self.pairs.lock().expect("pairs lock").clone();
+                    (self.library.borrow().clone(), pairs)
+                };
                 let playback = self.playback.borrow().clone();
                 let columns = self.settings.borrow().columns.clone();
                 let kind = request.kind.clone();
@@ -676,10 +724,10 @@ impl SettingsPort for DemoServices {
                 let passphrase = request.passphrase.clone();
                 let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
                     if matches!(kind, TransferKind::ExportConfig) {
-                        return serde_json::to_vec_pretty(&transfer::config(&library))
+                        return serde_json::to_vec_pretty(&transfer::config(&library, &pairs))
                             .map_err(|e| ServiceError(e.to_string()));
                     }
-                    let mut envelope = transfer::state(&library);
+                    let mut envelope = transfer::state(&library, &pairs);
                     envelope.data.column_preferences =
                         columns.into_iter().map(|c| (c.key.clone(), c)).collect();
                     envelope.data.playback_state = Some(ap_model::PlaybackStatus {
@@ -740,7 +788,7 @@ impl SettingsPort for DemoServices {
                     .map_err(|e| ServiceError(e.to_string()))?;
                 let kind = request.kind.clone();
                 let passphrase = request.passphrase.clone();
-                let (incoming, playback, columns) =
+                let ((incoming, pairs), playback, columns) =
                     tokio::task::spawn_blocking(move || -> Result<_> {
                         if matches!(kind, TransferKind::ImportConfig) {
                             let config = serde_json::from_str(&bytes)
@@ -793,6 +841,14 @@ impl SettingsPort for DemoServices {
                     }
                     if let Some(columns) = columns {
                         self.settings.send_modify(|s| s.columns = columns);
+                    }
+                    {
+                        let mut current = self.pairs.lock().expect("pairs lock");
+                        current.retain(|pair| {
+                            !request.replace
+                                && !incoming.catalog.iter().any(|p| p.id == pair.playlist_id)
+                        });
+                        current.extend(pairs);
                     }
                     self.library.send_modify(|s| {
                         if request.replace {
@@ -860,14 +916,19 @@ impl SyncPort for DemoServices {
                 }
             }
             SyncCommand::Connect => {
+                s.question += 1;
                 s.conflict = true;
                 s.status = "Server already has synced data - choose which side to keep.".into();
             }
             SyncCommand::Pull => {
+                s.question += 1;
                 s.overwrite = true;
-                s.status = "Confirm playlist overwrite".into();
+                s.status = "Which playlists do you want to keep?".into();
             }
-            SyncCommand::Resolve(choice) => {
+            SyncCommand::Resolve { question, .. }
+                if question != s.question || !(s.conflict || s.overwrite) => {}
+            SyncCommand::Resolve { choice, .. } => {
+                s.question += 1;
                 s.conflict = false;
                 s.overwrite = false;
                 s.connected = !matches!(choice, SyncChoice::Cancel);

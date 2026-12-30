@@ -20,12 +20,11 @@ pub enum RunItem {
     Song {
         uid: u64,
         track: Track,
+        /// Identifies the entire block, including when only some of it is in this run.
+        block_end_uid: Option<u64>,
     },
     /// A DJ break; `path` is a filesystem path or a `file://` URL of a WAV file.
-    Break {
-        break_id: String,
-        path: String,
-    },
+    Break { break_id: String, path: String },
 }
 
 impl RunItem {
@@ -34,6 +33,31 @@ impl RunItem {
         match self {
             Self::Song { uid, .. } => ItemKey::Song(*uid),
             Self::Break { break_id, .. } => ItemKey::Break(break_id.clone()),
+        }
+    }
+
+    /// The same queue entry with the same song and block. Other details, such as the title, do not
+    /// matter to a player.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Song { track, .. },
+                Self::Song {
+                    track: other_track, ..
+                },
+            ) => {
+                self.key() == other.key()
+                    && track.same_track(other_track)
+                    && self.block_end_uid() == other.block_end_uid()
+            }
+            _ => self == other,
+        }
+    }
+
+    pub(crate) fn block_end_uid(&self) -> Option<u64> {
+        match self {
+            Self::Song { block_end_uid, .. } => *block_end_uid,
+            Self::Break { .. } => None,
         }
     }
 }
@@ -123,17 +147,26 @@ pub trait Backend: Send + Sync + 'static {
     /// The upcoming part of the run changed while `current` keeps playing.
     async fn update_upcoming(&self, load_id: u64, run: BackendRun, current: ItemKey);
 
+    /// Like [`Self::update_upcoming`] when another copy of the song that plays became the current
+    /// one: the song plays on in any case. A song that has started since is not stopped either.
+    async fn switch_copy(&self, load_id: u64, run: BackendRun, current: ItemKey) {
+        self.update_upcoming(load_id, run, current).await;
+    }
+
     /// Moves to another item of the already loaded run without rebuilding it.
     async fn seek_to_item(&self, key: ItemKey, position_ms: i64);
 
     async fn play(&self, origin: ChangeOrigin);
     async fn pause(&self);
-    async fn seek_to(&self, position_ms: i64);
+    /// Seeks in the item `key`; does nothing when the player has already moved on from it.
+    async fn seek_to(&self, key: ItemKey, position_ms: i64);
     /// Normalized output volume 0..=100 (`ap_model::volume_normalization::effective`).
     async fn set_volume(&self, effective_percent: i32);
     /// Whether the desktop-only per-track loudness gain applies (local items only).
     async fn set_normalization(&self, _enabled: bool) {}
-    async fn set_repeat_one(&self, on: bool);
+    /// Plays the item `song`, which is no part of a pair, again and again. Every other item is
+    /// played once.
+    async fn set_repeat_one(&self, song: Option<ItemKey>);
     async fn stop(&self);
 
     /// Optional warm-up before a run is handed over (Spotify device pre-resolution ~20 s before a

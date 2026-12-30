@@ -47,6 +47,7 @@ fn map_tracks(q: &QueueState, f: impl Fn(usize, &QueueEntry) -> Track) -> QueueS
         .map(|(i, e)| QueueEntry {
             uid: e.uid,
             track: f(i, e),
+            linked_to_next: e.linked_to_next,
         })
         .collect();
     QueueState {
@@ -245,6 +246,143 @@ fn queue_replacement_rerolls_and_clears_failure() {
     assert!(!s.failed_on_current);
 }
 
+fn paired_queue(ids: &[&str], links: &[usize]) -> QueueState {
+    QueueOps::replace_linked(
+        &QueueState::default(),
+        ids.iter().map(|id| common::jf(id)).collect(),
+        &links.iter().copied().collect(),
+        ap_model::Start {
+            index: 0,
+            random: false,
+            at_block_head: true,
+        },
+        &mut rng(0),
+    )
+}
+
+fn paired_schedule(q: &QueueState, remaining: i32, anchor_order_pos: isize) -> BreakSchedule {
+    moved(
+        &BreakSchedule {
+            enabled: true,
+            songs_until_break: remaining,
+            anchor_order_pos,
+            order_version: i64::try_from(q.content_version).unwrap(),
+            ..BreakSchedule::default()
+        },
+        q,
+        anchor_order_pos,
+    )
+}
+
+#[test]
+fn break_never_targets_inside_block() {
+    let q = paired_queue(&["x", "a", "b", "c", "y", "z"], &[1, 2]);
+    let s = paired_schedule(&q, 1, 0);
+    assert_eq!(s.target_uid, Some(q.entry_at(4).uid));
+    assert_eq!(s.songs_away(&q), Some(1));
+}
+
+#[test]
+fn block_counts_as_one_song() {
+    let q = paired_queue(&["x", "a", "b", "c", "y", "z"], &[1, 2]);
+    let mut s = paired_schedule(&q, 3, 1);
+    for (pos, remaining) in [(2, 3), (3, 3), (4, 2)] {
+        s = moved(&s, &q, pos);
+        assert_eq!(s.songs_until_break, remaining);
+    }
+}
+
+#[test]
+fn unplayable_first_song_targets_next_in_block() {
+    let q = paired_queue(&["x", "a", "b", "c", "y", "z"], &[1, 2]);
+    let q = map_tracks(&q, |i, e| Track {
+        url: if i == 1 { None } else { e.track.url.clone() },
+        ..e.track.clone()
+    });
+    let s = paired_schedule(&q, 0, 0);
+    assert_eq!(s.target_uid, Some(q.entry_at(2).uid));
+    assert_eq!(s.songs_away(&q), Some(0));
+}
+
+#[test]
+fn unplayable_block_counts_once() {
+    let q = paired_queue(&["x", "a", "b", "c", "y", "z"], &[1, 2]);
+    let q = map_tracks(&q, |i, e| Track {
+        url: if (1..=3).contains(&i) {
+            None
+        } else {
+            e.track.url.clone()
+        },
+        ..e.track.clone()
+    });
+    let s = paired_schedule(&q, 0, 0);
+    assert_eq!(s.target_uid, Some(q.entry_at(4).uid));
+    assert_eq!(s.songs_away(&q), Some(1));
+}
+
+#[test]
+fn jumping_over_and_back_into_a_block_does_not_count_it_again() {
+    let q = paired_queue(&["x", "a", "b", "c", "y", "z", "w", "v"], &[1, 2]);
+    let s = moved(&paired_schedule(&q, 4, 0), &q, 4);
+    let target = Some(q.entry_at(7).uid);
+    assert_eq!((s.songs_until_break, s.target_uid), (2, target));
+    for back in [2, 1] {
+        let bounced = moved(&s, &q, back);
+        assert_eq!((bounced.songs_until_break, bounced.target_uid), (2, target));
+        assert_eq!(moved(&bounced, &q, 4), s);
+    }
+    let back_two_blocks = moved(&s, &q, 0);
+    assert_eq!(back_two_blocks.anchor_order_pos, 0);
+    assert_eq!(back_two_blocks.songs_until_break, 2);
+    assert_eq!(back_two_blocks.target_uid, Some(q.entry_at(5).uid));
+}
+
+#[test]
+fn moving_back_inside_the_anchor_block_changes_nothing() {
+    let q = paired_queue(&["x", "a", "b", "c", "y", "z"], &[1, 2]);
+    let s = paired_schedule(&q, 1, 3);
+    assert_eq!(s.target_uid, Some(q.entry_at(5).uid));
+    assert_eq!(moved(&s, &q, 1), s);
+}
+
+#[test]
+fn going_back_over_a_dj_filler_into_a_block_restarts_the_count_there() {
+    let ids = ["x", "a", "b", "c", "filler", "y", "z", "w", "v"];
+    let q = map_tracks(&paired_queue(&ids, &[1, 2]), |i, e| Track {
+        is_dj_filler: i == 4,
+        ..e.track.clone()
+    });
+    let s = paired_schedule(&q, 2, 5);
+    assert_eq!(s.target_uid, Some(q.entry_at(8).uid));
+    // The filler is a step of its own on the way back, so going back to it changes nothing.
+    let filler = moved(&s, &q, 4);
+    assert_eq!((filler.anchor_order_pos, filler.songs_until_break), (5, 2));
+    // From inside the block, y and z are the two blocks before the break.
+    let back = moved(&filler, &q, 3);
+    assert_eq!((back.anchor_order_pos, back.songs_until_break), (3, 2));
+    assert_eq!(back.target_uid, Some(q.entry_at(7).uid));
+    assert_eq!(back.songs_away(&at(&q, 3)), Some(2));
+    // The rest of the way counts y once and the filler never.
+    let again = moved(&moved(&back, &q, 4), &q, 5);
+    assert_eq!(again.songs_until_break, 1);
+    assert_eq!(again.target_uid, Some(q.entry_at(7).uid));
+}
+
+#[test]
+fn dj_filler_adjacent_to_block_never_counts_or_becomes_target() {
+    let q = paired_queue(&["x", "a", "b", "c", "filler", "y", "z"], &[1, 2]);
+    let q = map_tracks(&q, |i, e| Track {
+        is_dj_filler: i == 4,
+        ..e.track.clone()
+    });
+    let s = paired_schedule(&q, 1, 0);
+    assert_eq!(s.target_uid, Some(q.entry_at(5).uid));
+    assert_eq!(s.songs_away(&q), Some(1));
+    let s = moved(&s, &q, 4);
+    assert_eq!(s.songs_until_break, 0);
+    assert_eq!(s.target_uid, Some(q.entry_at(5).uid));
+}
+
 fn fixture_queue(v: &Value) -> QueueState {
     let entries: Arc<[QueueEntry]> = v["entries"]
         .as_array()
@@ -253,6 +391,7 @@ fn fixture_queue(v: &Value) -> QueueState {
         .map(|e| QueueEntry {
             uid: e["uid"].as_u64().unwrap(),
             track: serde_json::from_value(e["track"].clone()).unwrap(),
+            linked_to_next: e["linked"].as_bool().unwrap_or(false),
         })
         .collect();
     let order: Arc<[usize]> = v["order"]

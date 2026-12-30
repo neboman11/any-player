@@ -1,12 +1,19 @@
 use super::*;
 use crate::vm::{ProviderForm, ProvidersCommand, ProvidersPort, SettingsCommand, SettingsPort};
 use ap_model::SourceType;
+use ap_playback::local::{LocalError, Opened, Render};
 use ap_playback::ports::{ConnectionGate, StreamResolver};
 use ap_store::secrets::{MemoryBackend, SecretAccount, Secrets};
+use std::sync::atomic::{AtomicBool, Ordering};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path},
 };
+
+/// An output for tests, which must not use the devices of the machine they run on.
+pub(crate) fn no_audio() -> Arc<dyn AudioSink> {
+    Arc::new(ap_playback::NullSink::default())
+}
 
 #[tokio::test]
 async fn jellyfin_connection_validates_persists_user_and_gates_playback() {
@@ -30,7 +37,9 @@ async fn jellyfin_connection_validates_persists_user_and_gates_playback() {
     let paths = ap_store::paths::Paths::rooted(temp.path());
     let backend = Arc::new(MemoryBackend::new());
     let secrets = Arc::new(Secrets::new(backend.clone()));
-    let (services, _) = crate::startup::boot(&paths, secrets).await.unwrap();
+    let (services, _) = crate::startup::boot(&paths, secrets, no_audio())
+        .await
+        .unwrap();
     let track = ap_model::Track::new("t1", "Song", "Artist", SourceType::Jellyfin);
     assert!(
         services.providers.resolve(&track).await.is_err(),
@@ -107,10 +116,13 @@ async fn jellyfin_connection_validates_persists_user_and_gates_playback() {
             .is_none()
     );
     let restored_paths = ap_store::paths::Paths::rooted(temp.path());
-    let (restored, status) =
-        crate::startup::boot(&restored_paths, Arc::new(Secrets::new(backend.clone())))
-            .await
-            .unwrap();
+    let (restored, status) = crate::startup::boot(
+        &restored_paths,
+        Arc::new(Secrets::new(backend.clone())),
+        no_audio(),
+    )
+    .await
+    .unwrap();
     assert!(status.warnings.is_empty(), "{:?}", status.warnings);
     assert!(
         restored
@@ -201,6 +213,7 @@ async fn artwork_cache_injects_provider_auth_serves_hits_from_disk_and_evicts_ol
     let (services, _) = crate::startup::boot(
         &paths,
         Arc::new(Secrets::new(Arc::new(MemoryBackend::new()))),
+        no_audio(),
     )
     .await
     .unwrap();
@@ -245,7 +258,9 @@ async fn settings_apply_to_engine_and_persist_sort_and_close_policy() {
     let temp = tempfile::tempdir().unwrap();
     let paths = ap_store::paths::Paths::rooted(temp.path());
     let secrets = Arc::new(Secrets::new(Arc::new(MemoryBackend::new())));
-    let (services, _) = crate::startup::boot(&paths, secrets).await.unwrap();
+    let (services, _) = crate::startup::boot(&paths, secrets, no_audio())
+        .await
+        .unwrap();
     services
         .settings
         .settings(SettingsCommand::Normalize(true))
@@ -271,4 +286,143 @@ async fn settings_apply_to_engine_and_persist_sort_and_close_policy() {
         .unwrap();
     assert!(!services.settings_store.get().ui.close_to_tray);
     assert!(!services.settings_store.get().ui.track_sort["table"].ascending);
+}
+
+/// A sink whose device list takes until it is released, or two seconds.
+#[derive(Default)]
+struct SlowList {
+    output: ap_playback::NullSink,
+    released: AtomicBool,
+    timed_out: AtomicBool,
+}
+impl AudioSink for SlowList {
+    fn devices(&self) -> std::result::Result<Vec<String>, LocalError> {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !self.released.load(Ordering::SeqCst) {
+            if std::time::Instant::now() > limit {
+                self.timed_out.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.output.devices()
+    }
+    fn open(
+        &self,
+        device: Option<&str>,
+        render: Render,
+        lost: Arc<AtomicBool>,
+    ) -> std::result::Result<Opened, LocalError> {
+        self.output.open(device, render, lost)
+    }
+}
+#[tokio::test]
+async fn slow_device_list_delays_neither_startup_nor_settings() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = ap_store::paths::Paths::rooted(temp.path());
+    let secrets = Arc::new(Secrets::new(Arc::new(MemoryBackend::new())));
+    let slow = Arc::new(SlowList::default());
+    let (services, _) = crate::startup::boot(&paths, secrets, slow.clone())
+        .await
+        .unwrap();
+    let mut settings = SettingsPort::subscribe(&*services.settings);
+    services
+        .settings
+        .settings(SettingsCommand::Normalize(true))
+        .await
+        .unwrap();
+    assert!(settings.borrow_and_update().normalize);
+    assert!(
+        !slow.timed_out.load(Ordering::SeqCst),
+        "waited for the list"
+    );
+    slow.released.store(true, Ordering::SeqCst);
+    let listed = settings.wait_for(|s| s.output_devices == ["Null"]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), listed)
+        .await
+        .expect("the list must arrive")
+        .unwrap();
+}
+#[tokio::test]
+async fn the_audio_cache_can_tell_libraries_and_accounts_apart() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"MediaContainer": {}})),
+        )
+        .mount(&server)
+        .await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = ap_store::paths::Paths::rooted(temp.path());
+    let secrets = Arc::new(Secrets::new(Arc::new(MemoryBackend::new())));
+    let (services, _) = crate::startup::boot(&paths, secrets, no_audio())
+        .await
+        .unwrap();
+    let mut track = ap_model::Track::new("7", "Song", "Artist", SourceType::Plex);
+    track.url = Some(format!("{}/7.mp3", server.uri()));
+    let mut seen = vec![];
+    for (path, secret) in [
+        ("/one", "FAKE-A"),
+        ("/one/", "FAKE-A"),
+        ("/two", "FAKE-A"),
+        ("/one", "FAKE-B"),
+    ] {
+        let form = ProviderForm {
+            source: SourceType::Plex,
+            url: server.uri() + path,
+            secret: secret.into(),
+            page_size: 300,
+            self_signed: false,
+        };
+        let connect = ProvidersCommand::Connect(form);
+        services.providers.providers(connect).await.unwrap();
+        let request = services.providers.resolve(&track).await.unwrap();
+        assert!(!request.connection.contains("FAKE"));
+        seen.push(request.connection);
+    }
+    assert_eq!(seen[0], seen[1], "the same connection");
+    assert!(seen[0] != seen[2] && seen[0] != seen[3] && seen[2] != seen[3]);
+}
+
+/// The window shows what this port says. Nobody has pressed a button here.
+#[tokio::test]
+async fn a_conflict_at_the_start_reaches_the_window_by_itself() {
+    let server = MockServer::start().await;
+    let snapshot = serde_json::json!({"version": 1, "playlists": [{
+        "playlist": {"id": "phone", "name": "Phone", "created_at": 1, "updated_at": 1,
+                     "track_count": 0, "playlist_type": "standard"},
+        "tracks": [], "union_sources": [],
+    }]});
+    Mock::given(path("/v1/snapshot"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(snapshot))
+        .mount(&server)
+        .await;
+    let temp = tempfile::tempdir().unwrap();
+    let paths = ap_store::paths::Paths::rooted(temp.path());
+    let secrets = Arc::new(Secrets::new(Arc::new(MemoryBackend::new())));
+    let (services, _) = crate::startup::boot(&paths, secrets, no_audio())
+        .await
+        .unwrap();
+    let insert = |c: &mut ap_store::rusqlite::Connection| {
+        let new =
+            ap_store::playlists::NewPlaylist::new("Desktop", ap_model::PlaylistType::Standard);
+        ap_store::playlists::create_playlist(c, &new)
+    };
+    services.db.call(insert).await.unwrap();
+    services
+        .settings_store
+        .update(|s| {
+            s.sync.server_target = server.uri();
+            s.sync.domains.playlists = true;
+        })
+        .await
+        .unwrap();
+    let mut shown = services.ports().sync.subscribe();
+    assert!(!shown.borrow().overwrite);
+    services.start_deferred();
+    let asked = shown.wait_for(|s| s.overwrite);
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), asked).await;
+    let asked = asked.expect("the question must come up").unwrap().clone();
+    assert!(asked.question > 0);
+    assert!(!asked.conflict);
 }

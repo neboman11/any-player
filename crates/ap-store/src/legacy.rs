@@ -76,6 +76,7 @@ impl LegacyPlaybackState {
             .map(|(track, uid)| QueueEntry {
                 uid,
                 track: track.clone(),
+                linked_to_next: false,
             })
             .collect();
         let (order, cursor) = if self.shuffle && !self.shuffle_order.is_empty() {
@@ -108,6 +109,8 @@ impl LegacyPlaybackState {
             play_next_offset: 0,
             content_version: 1,
             next_uid: n as u64 + 1,
+            disconnected: Vec::new(),
+            connected: Vec::new(),
         })
     }
 }

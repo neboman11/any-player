@@ -10,12 +10,18 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::error::{Result, StoreError};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 5;
 
 type Step = fn(&Connection) -> Result<()>;
 
 /// `STEPS[n]` migrates version `n` to `n + 1`.
-const STEPS: [Step; 3] = [migrate_0_to_1, migrate_1_to_2, migrate_2_to_3];
+const STEPS: [Step; 5] = [
+    migrate_0_to_1,
+    migrate_1_to_2,
+    migrate_2_to_3,
+    migrate_3_to_4,
+    migrate_4_to_5,
+];
 
 fn migrate_2_to_3(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -24,6 +30,36 @@ fn migrate_2_to_3(conn: &Connection) -> Result<()> {
              play_json TEXT NOT NULL,
              finalized INTEGER NOT NULL
          );",
+    )?;
+    Ok(())
+}
+
+/// Paired songs: links per playlist, linked queue entries and the sync targets whose pairs were
+/// restored.
+fn migrate_3_to_4(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE playlist_song_links (
+             playlist_id TEXT NOT NULL REFERENCES custom_playlists(id) ON DELETE CASCADE,
+             first_source TEXT NOT NULL, first_track_id TEXT NOT NULL,
+             second_source TEXT NOT NULL, second_track_id TEXT NOT NULL,
+             PRIMARY KEY (playlist_id, first_source, first_track_id),
+             UNIQUE (playlist_id, second_source, second_track_id));
+         ALTER TABLE queue_entries ADD COLUMN linked_to_next INTEGER NOT NULL DEFAULT 0;
+         CREATE TABLE sync_pairs_restored (target TEXT PRIMARY KEY);",
+    )?;
+    Ok(())
+}
+
+/// Whether the agreed playlists had song pairs, and the user's answer to a playlist question.
+fn migrate_4_to_5(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "ALTER TABLE sync_base ADD COLUMN had_pairs INTEGER NOT NULL DEFAULT 0;
+         UPDATE sync_base SET had_pairs = 1
+             WHERE domain = 'playlists' AND EXISTS (SELECT 1 FROM playlist_song_links);
+         CREATE TABLE sync_playlist_answer (
+             target TEXT PRIMARY KEY,
+             remote_sig TEXT NOT NULL, local_sig TEXT NOT NULL,
+             answer TEXT NOT NULL);",
     )?;
     Ok(())
 }

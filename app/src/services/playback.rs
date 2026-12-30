@@ -18,6 +18,7 @@ fn snapshot(engine: &Engine) -> PlaybackSnapshot {
     let p = engine.player().borrow().clone();
     PlaybackSnapshot {
         queue: engine.queue().borrow().clone(),
+        active_break: p.active_break.clone(),
         playing: p.rate() > 0.0,
         buffering: p.play_requested && p.status == ap_model::PlaybackStateType::Buffering,
         error: String::new(),
@@ -99,7 +100,7 @@ impl PlaybackPort for PlaybackAdapter {
             PlaybackCommand::Next => self.engine.next(),
             PlaybackCommand::Previous => self.engine.previous(),
             PlaybackCommand::Jump(uid) => self.engine.jump_to_uid(uid),
-            PlaybackCommand::Seek(ms) => self.engine.seek(ms, ChangeOrigin::User),
+            PlaybackCommand::Seek(item, ms) => self.engine.seek_item(item, ms),
             PlaybackCommand::Volume(v) => self.engine.set_volume(i32::from(v), ChangeOrigin::User),
             PlaybackCommand::Shuffle => {
                 let enabled = !self.engine.queue().borrow().shuffle;

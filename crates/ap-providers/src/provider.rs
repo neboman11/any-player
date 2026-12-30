@@ -1,6 +1,6 @@
 //! The [`ProviderClient`] trait and helpers shared by the Jellyfin, Plex and Spotify clients.
 
-use ap_model::{Playlist, SourceType, Track};
+use ap_model::{Playlist, SourceType, Track, strip_url_credentials};
 use async_trait::async_trait;
 use reqwest::Url;
 use reqwest::header::HeaderMap;
@@ -46,40 +46,6 @@ pub trait ProviderClient: Send + Sync {
     fn image_request(&self, image_url: &str) -> Option<MediaRequest>;
 }
 
-/// Query parameters that carry provider credentials in legacy URLs.
-const TOKEN_PARAMS: [&str; 4] = ["api_key", "apikey", "x-plex-token", "x-emby-token"];
-
-/// Removes credential query parameters (`api_key`, `ApiKey`, `X-Plex-Token`, `X-Emby-Token`,
-/// any case) from `url`, keeping every other byte (order, encoding, literal commas) unchanged.
-pub fn strip_url_tokens(url: &str) -> String {
-    let (without_fragment, fragment) = match url.split_once('#') {
-        Some((head, tail)) => (head, Some(tail)),
-        None => (url, None),
-    };
-    let Some((path, query)) = without_fragment.split_once('?') else {
-        return url.to_owned();
-    };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
-            let key = percent_encoding::percent_decode_str(key).decode_utf8_lossy();
-            !TOKEN_PARAMS.iter().any(|t| key.eq_ignore_ascii_case(t))
-        })
-        .collect();
-    let mut out = String::with_capacity(url.len());
-    out.push_str(path);
-    if !kept.is_empty() {
-        out.push('?');
-        out.push_str(&kept.join("&"));
-    }
-    if let Some(fragment) = fragment {
-        out.push('#');
-        out.push_str(fragment);
-    }
-    out
-}
-
 /// Trims whitespace and trailing `/`, and requires an absolute http(s) URL with a host.
 pub(crate) fn normalize_base_url(raw: &str, provider: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -114,13 +80,28 @@ pub(crate) fn server_media_request(
     base: &Url,
     auth: impl FnOnce() -> HeaderMap,
 ) -> Option<MediaRequest> {
-    let url = Url::parse(&strip_url_tokens(raw.trim())).ok()?;
-    let headers = if same_origin(&url, base) {
-        auth()
+    let url = Url::parse(&strip_url_credentials(raw.trim())).ok()?;
+    Some(if same_origin(&url, base) {
+        MediaRequest {
+            url: with_user_info(url, base),
+            headers: auth(),
+        }
     } else {
-        HeaderMap::new()
-    };
-    Some(MediaRequest { url, headers })
+        MediaRequest {
+            url,
+            headers: HeaderMap::new(),
+        }
+    })
+}
+
+/// `url` with the `user:password@` of the connection, which stored addresses do not keep.
+pub(crate) fn with_user_info(mut url: Url, base: &Url) -> Url {
+    if !base.username().is_empty() || base.password().is_some() {
+        // Only fails for addresses without a host, which never match a server.
+        let _ = url.set_username(base.username());
+        let _ = url.set_password(base.password());
+    }
+    url
 }
 
 /// True when `query` has nothing to search for.
@@ -137,24 +118,6 @@ pub(crate) const SEARCH_LIMIT: usize = 50;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strips_only_token_params() {
-        assert_eq!(
-            strip_url_tokens("http://h/Items/1/Images/Primary?tag=abc&api_key=SECRET"),
-            "http://h/Items/1/Images/Primary?tag=abc"
-        );
-        assert_eq!(strip_url_tokens("http://h/t?X-Plex-Token=S"), "http://h/t");
-        assert_eq!(
-            strip_url_tokens("http://h/a?Container=mp3,aac&ApiKey=S&x=1#frag"),
-            "http://h/a?Container=mp3,aac&x=1#frag"
-        );
-        assert_eq!(
-            strip_url_tokens("http://h/a?x-plex-token=S&b=2"),
-            "http://h/a?b=2"
-        );
-        assert_eq!(strip_url_tokens("http://h/plain"), "http://h/plain");
-    }
 
     #[test]
     fn base_url_normalization() {

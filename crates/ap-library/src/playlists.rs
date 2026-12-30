@@ -1,19 +1,23 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
-use ap_model::{PlaylistType, SourceType, Track, dedupe};
+use ap_model::{PlaylistType, SongLink, SourceType, Track, dedupe, song_links};
 use ap_store::{Db, catalog as cache, playlists as store};
 use futures_util::{StreamExt, stream};
 use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 
 use crate::{CatalogRepository, LibraryError, Result, catalog::normalize_id};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Tracks to play, with paired songs next to each other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlaybackSelection {
     pub tracks: Vec<Track>,
+    /// Position of the chosen track in `tracks`.
     pub start_index: usize,
+    /// Positions in `tracks` linked to the next one. Always empty for provider playlists.
+    pub links: BTreeSet<usize>,
 }
 
 #[derive(Clone)]
@@ -200,7 +204,7 @@ impl PlaylistRepository {
                             "UPDATE playlist_tracks SET url=?2 WHERE id=?1",
                             ap_store::rusqlite::params![
                                 row.id,
-                                track.url.as_deref().map(ap_store::strip_plex_token)
+                                track.url.as_deref().map(ap_model::strip_url_credentials)
                             ],
                         )?;
                     }
@@ -490,17 +494,34 @@ impl PlaylistRepository {
         from_index: Option<usize>,
     ) -> Result<PlaybackSelection> {
         let Some(playlist) = self.get(id).await? else {
-            return Ok(PlaybackSelection {
-                tracks: vec![],
-                start_index: 0,
-            });
+            return Ok(PlaybackSelection::default());
         };
-        let tracks = if playlist.playlist_type == PlaylistType::Union {
-            self.materialize_union(id, false).await?
+        // A source edit can clear the cache after loading, so the loaded tracks are kept.
+        let union_tracks = if playlist.playlist_type == PlaylistType::Union {
+            Some(self.materialize_union(id, false).await?)
         } else {
-            self.cached_tracks(id).await?
+            None
         };
-        selection(tracks, from_index, playlist.is_distinct).await
+        let id = id.to_owned();
+        let saved = self
+            .inner
+            .db
+            .read(move |c| {
+                let Some(playlist) = store::get_playlist(c, &id)? else {
+                    return Ok(None);
+                };
+                let tracks = match union_tracks {
+                    Some(tracks) => tracks,
+                    None => saved_tracks(c, &id)?,
+                };
+                let links = ap_store::song_links::list(c, &id)?;
+                Ok(Some((tracks, links, playlist.is_distinct)))
+            })
+            .await?;
+        match saved {
+            Some((tracks, links, distinct)) => selection(tracks, links, from_index, distinct).await,
+            None => Ok(PlaybackSelection::default()),
+        }
     }
     pub async fn provider_playback_selection(
         &self,
@@ -511,6 +532,7 @@ impl PlaylistRepository {
         let tracks = self.inner.catalog.tracks(source, id, false).await?;
         selection(
             tracks,
+            vec![],
             from_index,
             self.inner.catalog.is_distinct(source, id).await?,
         )
@@ -550,32 +572,68 @@ async fn transform<T: Send + 'static>(
 }
 async fn selection(
     tracks: Vec<Track>,
+    links: Vec<SongLink>,
     from_index: Option<usize>,
     distinct: bool,
 ) -> Result<PlaybackSelection> {
     transform(tracks, move |tracks| {
-        let index = from_index.filter(|i| *i < tracks.len()).unwrap_or(0);
-        if !distinct {
-            return PlaybackSelection {
-                tracks,
-                start_index: index,
-            };
-        }
-        let key = tracks.get(index).map(|t| dedupe::key(&t.title, &t.artist));
-        let tracks = dedupe::deduplicate_tracks(tracks).items;
-        let start_index = key
-            .and_then(|key| {
-                tracks
-                    .iter()
-                    .position(|t| dedupe::key(&t.title, &t.artist) == key)
-            })
-            .unwrap_or(0);
-        PlaybackSelection {
-            tracks,
-            start_index,
+        let index = from_index.filter(|i| *i < tracks.len());
+        if distinct {
+            distinct_selection(tracks, &links, index)
+        } else {
+            arranged_selection(tracks, &links, index)
         }
     })
     .await
+}
+
+fn distinct_selection(
+    tracks: Vec<Track>,
+    links: &[SongLink],
+    index: Option<usize>,
+) -> PlaybackSelection {
+    let key = index.map(|i| dedupe::key(&tracks[i].title, &tracks[i].artist));
+    // Links can name a dropped copy, so moving them needs every track.
+    let all = if links.is_empty() {
+        vec![]
+    } else {
+        tracks.clone()
+    };
+    let kept = dedupe::deduplicate_tracks(tracks).items;
+    let links = song_links::for_distinct(&all, &kept, links);
+    let index = key.and_then(|key| {
+        kept.iter()
+            .position(|t| dedupe::key(&t.title, &t.artist) == key)
+    });
+    arranged_selection(kept, &links, index)
+}
+
+fn arranged_selection(
+    tracks: Vec<Track>,
+    links: &[SongLink],
+    index: Option<usize>,
+) -> PlaybackSelection {
+    if links.is_empty() {
+        return PlaybackSelection {
+            tracks,
+            start_index: index.unwrap_or(0),
+            links: BTreeSet::new(),
+        };
+    }
+    let arranged = song_links::arrange(&tracks, links);
+    let start_index = index
+        .and_then(|index| arranged.order.iter().position(|&i| i == index))
+        .unwrap_or(0);
+    let mut tracks: Vec<_> = tracks.into_iter().map(Some).collect();
+    PlaybackSelection {
+        tracks: arranged
+            .order
+            .iter()
+            .map(|&i| tracks[i].take().expect("each track is placed once"))
+            .collect(),
+        start_index,
+        links: arranged.links,
+    }
 }
 
 fn invalidate_union(c: &ap_store::rusqlite::Connection, id: &str) -> ap_store::Result<()> {

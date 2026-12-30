@@ -1,6 +1,7 @@
 //! UI wiring contracts. Services own state; each command returns only after acceptance.
 //! Receivers publish complete snapshots. No Slint types cross a service boundary.
 use ap_model::{ColumnPreferences, ProviderConnectionProfile, QueueState, SourceType, Track};
+use ap_playback::{ItemKey, state::ActiveBreak};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
@@ -22,6 +23,8 @@ pub type Result<T = ()> = std::result::Result<T, ServiceError>;
 #[derive(Clone, Debug)]
 pub struct PlaybackSnapshot {
     pub queue: QueueState,
+    /// The DJ break that plays instead of the current song.
+    pub active_break: Option<ActiveBreak>,
     pub playing: bool,
     pub buffering: bool,
     pub error: String,
@@ -38,12 +41,21 @@ impl PlaybackSnapshot {
         } else {
             0
         };
-        (self.position_ms.saturating_add(elapsed)).min(
-            self.queue
-                .current()
-                .and_then(|e| e.track.duration_ms)
-                .unwrap_or(i64::MAX),
-        )
+        (self.position_ms.saturating_add(elapsed)).min(self.duration().unwrap_or(i64::MAX))
+    }
+    /// The length of what plays: the DJ break or the current song.
+    pub fn duration(&self) -> Option<i64> {
+        match &self.active_break {
+            Some(active) => Some(active.duration_ms).filter(|ms| *ms > 0),
+            None => self.queue.current()?.track.duration_ms,
+        }
+    }
+    /// What plays: the DJ break or the current song.
+    pub fn item(&self) -> Option<ItemKey> {
+        match &self.active_break {
+            Some(active) => Some(ItemKey::Break(active.break_id.clone())),
+            None => Some(ItemKey::Song(self.queue.current()?.uid)),
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -53,12 +65,16 @@ pub enum PlaybackCommand {
     Next,
     Previous,
     Jump(u64),
-    Seek(i64),
+    /// To a position in the item, which must still be the one that plays.
+    Seek(ItemKey, i64),
     Volume(u8),
     Shuffle,
     Repeat,
     PlayNext(Track),
-    SetQueue { tracks: Vec<Track>, start: usize },
+    SetQueue {
+        tracks: Vec<Track>,
+        start: usize,
+    },
 }
 #[async_trait]
 pub trait PlaybackPort: Send + Sync {
@@ -258,6 +274,8 @@ pub struct SyncSnapshot {
     pub connected: bool,
     pub conflict: bool,
     pub overwrite: bool,
+    /// The number of the open question, which its answer must name.
+    pub question: u64,
     pub status: String,
     /// Last sync import outcome, shown on the Settings transfer status line.
     pub import_status: String,
@@ -274,7 +292,7 @@ pub enum SyncCommand {
     Domain { index: usize, enabled: bool },
     Connect,
     Pull,
-    Resolve(SyncChoice),
+    Resolve { question: u64, choice: SyncChoice },
 }
 #[async_trait]
 pub trait SyncPort: Send + Sync {

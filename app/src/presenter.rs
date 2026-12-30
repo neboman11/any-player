@@ -1,12 +1,13 @@
 use crate::{
     CardRow, ColumnRow, MainWindow, TrackRow,
     vm::{
-        DjCommand, LibraryCommand, PlaybackCommand, PlaylistCard, ProviderForm, ProvidersCommand,
-        ProvidersSnapshot, Result, SearchRequest, Services, SettingsCommand, SyncChoice,
-        SyncCommand, TrackTable, TransferKind, TransferRequest,
+        DjCommand, DjSnapshot, LibraryCommand, PlaybackCommand, PlaylistCard, ProviderForm,
+        ProvidersCommand, ProvidersSnapshot, Result, SearchRequest, Services, SettingsCommand,
+        SyncChoice, SyncCommand, SyncSnapshot, TrackTable, TransferKind, TransferRequest,
     },
 };
-use ap_model::{RepeatMode, SourceType, Track};
+use ap_model::{QueueState, RepeatMode, SourceType, Track};
+use ap_playback::ItemKey;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -39,6 +40,14 @@ struct Context {
     playback_render: u64,
     search_task: Option<tokio::task::AbortHandle>,
 }
+/// What the position slider is about: the item and its length.
+#[derive(Default)]
+struct PositionSlider {
+    /// What it shows, which can have ended since.
+    shown: (Option<ItemKey>, i64),
+    /// What it showed when the user took hold of it. It stands still for the user until released.
+    held: Option<(Option<ItemKey>, i64)>,
+}
 #[derive(Clone)]
 struct Bridge {
     ports: Arc<Services>,
@@ -54,6 +63,25 @@ fn source(index: i32) -> SourceType {
         _ => SourceType::All,
     }
 }
+/// Shows the open question. One that is on the screen stays until it was answered, even when another
+/// one has replaced it, so that nobody answers a question that they have not seen.
+fn show_question(ui: &MainWindow, state: &SyncSnapshot) {
+    let open = ui.get_sync_conflict() || ui.get_sync_overwrite();
+    let shown = ui.get_sync_question();
+    let question: slint::SharedString = state.question.to_string().into();
+    let replaced = open && (state.conflict || state.overwrite) && shown != question;
+    if replaced && ui.get_sync_answered() != shown {
+        return;
+    }
+    if replaced || !open {
+        ui.set_sync_question_changed(replaced);
+        ui.set_sync_question_new(replaced);
+    }
+    ui.set_sync_question(question);
+    ui.set_sync_conflict(state.conflict);
+    ui.set_sync_overwrite(state.overwrite);
+}
+
 fn duration(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -105,7 +133,104 @@ fn row(track: &Track, key: String, index: usize) -> TrackRow {
         quality: quality_label(track).unwrap_or_default().into(),
         image_url: track.image_url.clone().unwrap_or_default().into(),
         index: i32::try_from(index).unwrap_or(i32::MAX),
+        block: false,
+        ..TrackRow::default()
     }
+}
+/// The row for the linked songs at play-order `positions`, which must not be empty.
+fn block_row(
+    queue: &QueueState,
+    positions: std::ops::Range<usize>,
+    key: String,
+    index: usize,
+) -> TrackRow {
+    let first = &queue.entry_at(positions.start).track;
+    let mut titles = Vec::with_capacity(positions.len());
+    let mut artists = Vec::new();
+    let mut total = None;
+    let mut same_source = true;
+    for track in positions.map(|pos| &queue.entry_at(pos).track) {
+        titles.push(track.title.as_str());
+        if !artists.contains(&track.artist.as_str()) {
+            artists.push(track.artist.as_str());
+        }
+        if let Some(ms) = track.duration_ms {
+            total = Some(total.unwrap_or(0) + ms.max(0));
+        }
+        same_source &= track.source == first.source;
+    }
+    let mut result = row(first, key, index);
+    result.title = titles.join(" → ").into();
+    result.title_start = titles[0].into();
+    if titles.len() > 1 {
+        result.title_rest = format!("→ {}", titles[1..].join(" → ")).into();
+    }
+    result.artist = artists.join(", ").into();
+    result.duration = total.map_or_else(|| "--:--".into(), duration).into();
+    result.quality = "".into();
+    result.block = true;
+    if !same_source {
+        result.source = "".into();
+    }
+    result
+}
+/// Adds one row for each block in play-order `positions`, which must not cut a block.
+fn push_block_rows(
+    rows: &mut Vec<TrackRow>,
+    queue: &QueueState,
+    positions: std::ops::Range<usize>,
+) {
+    let mut start = positions.start;
+    while start < positions.end {
+        let end = queue.block_end(start) + 1;
+        let first = queue.entry_at(start);
+        let (key, index) = (first.uid.to_string(), rows.len());
+        rows.push(if end - start == 1 {
+            row(&first.track, key, index)
+        } else {
+            block_row(queue, start..end, key, index)
+        });
+        start = end;
+    }
+}
+/// Upcoming rows, history rows, and whether the first upcoming row is the rest of the current
+/// block. That row has the key `then`; every other key is the uid of the row's first song.
+fn queue_rows(queue: &QueueState) -> (Vec<TrackRow>, Vec<TrackRow>, bool) {
+    let (mut next, mut history) = (Vec::new(), Vec::new());
+    let Some(cursor) = queue.cursor_pos() else {
+        push_block_rows(&mut next, queue, 0..queue.order.len());
+        return (next, history, false);
+    };
+    push_block_rows(&mut history, queue, 0..queue.block_start(cursor));
+    let after_block = queue.block_end(cursor) + 1;
+    let rest = cursor + 1..after_block;
+    let has_rest = !rest.is_empty();
+    if has_rest {
+        let mut then = block_row(queue, rest, "then".into(), 0);
+        then.title = format!("then: {}", then.title).into();
+        if then.title_rest.is_empty() {
+            then.title_rest = std::mem::replace(&mut then.title_start, "then:".into());
+        } else {
+            then.title_start = format!("then: {}", then.title_start).into();
+        }
+        next.push(then);
+    }
+    push_block_rows(&mut next, queue, after_block..queue.order.len());
+    (next, history, has_rest)
+}
+/// Adds the DJ row. The DJ counts blocks after the current one, so the rest of the current block
+/// moves the row down by one.
+fn insert_dj_row(rows: &mut Vec<TrackRow>, dj: DjSnapshot, has_rest: bool) {
+    let index = (dj.songs_away + usize::from(has_rest)).min(rows.len());
+    rows.insert(
+        index,
+        TrackRow {
+            key: "dj".into(),
+            title: "AnyPlayer DJ".into(),
+            artist: dj.status.into(),
+            ..TrackRow::default()
+        },
+    );
 }
 fn card(p: &PlaylistCard) -> CardRow {
     CardRow {
@@ -259,18 +384,7 @@ impl Bridge {
         let state = self.ports.playback.subscribe().borrow().clone();
         let dj = self.ports.dj.subscribe().borrow().clone();
         tokio::spawn(async move {
-            let next: Vec<_> = state
-                .queue
-                .upcoming()
-                .enumerate()
-                .map(|(i, e)| row(&e.track, e.uid.to_string(), i))
-                .collect();
-            let history: Vec<_> = state
-                .queue
-                .history()
-                .enumerate()
-                .map(|(i, e)| row(&e.track, e.uid.to_string(), i))
-                .collect();
+            let (next, history, has_rest) = queue_rows(&state.queue);
             let context = bridge.context.clone();
             let _ = bridge.ui.upgrade_in_event_loop(move |ui| {
                 if context.lock().expect("UI context").playback_render != generation {
@@ -335,16 +449,7 @@ impl Bridge {
                 ui.set_disabled_reason(state.disabled_reason.into());
                 let mut rows = if ui.get_history() { history } else { next };
                 if !ui.get_history() && dj.enabled && dj.show_queue {
-                    let index = dj.songs_away.min(rows.len());
-                    rows.insert(
-                        index,
-                        TrackRow {
-                            key: "dj".into(),
-                            title: "AnyPlayer DJ".into(),
-                            artist: dj.status.into(),
-                            ..TrackRow::default()
-                        },
-                    );
+                    insert_dj_row(&mut rows, dj, has_rest);
                 }
                 ui.set_queue_art(
                     Rc::new(VecModel::from(vec![
@@ -353,6 +458,9 @@ impl Bridge {
                     ]))
                     .into(),
                 );
+                if !rows.iter().any(|row| row.block) {
+                    ui.set_queue_row_height(64.0);
+                }
                 ui.set_queue(swap(ui.get_queue(), rows));
                 if ui.get_page() == 0 {
                     ui.invoke_queue_window(ui.get_queue_first(), ui.get_queue_last());
@@ -641,16 +749,19 @@ impl Bridge {
                 });
             }
             "sync-pull" => self.launch(async move { ports.sync.sync(SyncCommand::Pull).await }),
-            "sync-resolve" => self.launch(async move {
-                ports
-                    .sync
-                    .sync(SyncCommand::Resolve(match number {
+            "sync-resolve" => {
+                let question = key.parse().unwrap_or_default();
+                show_question(ui, &ports.sync.subscribe().borrow());
+                self.launch(async move {
+                    let choice = match number {
                         0 => SyncChoice::Server,
                         1 => SyncChoice::Device,
                         _ => SyncChoice::Cancel,
-                    }))
-                    .await
-            }),
+                    };
+                    let answer = SyncCommand::Resolve { question, choice };
+                    ports.sync.sync(answer).await
+                });
+            }
             "domain" => self.launch(async move {
                 ports
                     .sync
@@ -872,28 +983,40 @@ pub fn attach(ui: &MainWindow, services: Services) {
             }
         });
     }
+    let slider = Rc::new(RefCell::new(PositionSlider::default()));
+    {
+        let slider = slider.clone();
+        ui.on_seek_start(move || {
+            let mut slider = slider.borrow_mut();
+            slider.held = Some(slider.shown.clone());
+        });
+    }
+    {
+        let slider = slider.clone();
+        ui.on_seek_cancel(move || slider.borrow_mut().held = None);
+    }
     {
         let b = bridge.clone();
+        let slider = slider.clone();
         ui.on_seek(move |percent| {
-            let ports = b.ports.clone();
-            let duration = ports
-                .playback
-                .subscribe()
-                .borrow()
-                .queue
-                .current()
-                .and_then(|e| e.track.duration_ms)
-                .unwrap_or_default();
+            let (item, duration) = {
+                let mut slider = slider.borrow_mut();
+                slider.held.take().unwrap_or_else(|| slider.shown.clone())
+            };
+            let Some(item) = item else {
+                return;
+            };
             let position = i64::try_from(
                 milliseconds(duration)
                     .mul_f64(f64::from(percent.clamp(0.0, 100.0)) / 100.0)
                     .as_millis(),
             )
             .unwrap_or(i64::MAX);
+            let ports = b.ports.clone();
             b.launch(async move {
                 ports
                     .playback
-                    .playback(PlaybackCommand::Seek(position))
+                    .playback(PlaybackCommand::Seek(item, position))
                     .await
             });
         });
@@ -936,30 +1059,28 @@ pub fn attach(ui: &MainWindow, services: Services) {
     {
         let weak = ui.as_weak();
         let receiver = bridge.ports.playback.subscribe();
-        position_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(250),
-            move || {
-                if let Some(ui) = weak.upgrade() {
-                    let state = receiver.borrow();
-                    let position = state.position();
-                    let total = state
-                        .queue
-                        .current()
-                        .and_then(|e| e.track.duration_ms)
-                        .unwrap_or_default();
+        let show = move || {
+            if let Some(ui) = weak.upgrade() {
+                let state = receiver.borrow();
+                let position = state.position();
+                let total = state.duration().unwrap_or_default();
+                let mut slider = slider.borrow_mut();
+                if slider.held.is_none() {
                     ui.set_progress(if total > 0 {
                         milliseconds(position).as_secs_f32() / milliseconds(total).as_secs_f32()
                             * 100.0
                     } else {
                         0.0
                     });
-                    ui.set_position_text(
-                        format!("{} / {}", duration(position), duration(total)).into(),
-                    );
+                    slider.shown = (state.item(), total);
                 }
-            },
-        );
+                ui.set_position_text(
+                    format!("{} / {}", duration(position), duration(total)).into(),
+                );
+            }
+        };
+        show();
+        position_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), show);
     }
     // Keep timers alive through a callback owned by the component, not a leaked global.
     ui.on_navigate(move |_| {
@@ -1093,9 +1214,8 @@ pub fn attach(ui: &MainWindow, services: Services) {
             loop {
                 let state = rx.borrow_and_update().clone();
                 let _ = b.ui.upgrade_in_event_loop(move |ui| {
-                    ui.set_sync_status(state.status.into());
-                    ui.set_sync_conflict(state.conflict);
-                    ui.set_sync_overwrite(state.overwrite);
+                    ui.set_sync_status(state.status.as_str().into());
+                    show_question(&ui, &state);
                     ui.set_sync_app(state.domains[0]);
                     ui.set_sync_playlists(state.domains[1]);
                     ui.set_sync_providers(state.domains[2]);
@@ -1190,5 +1310,834 @@ pub fn attach(ui: &MainWindow, services: Services) {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ap_model::{QueueOps, Start};
+    use std::collections::BTreeSet;
+
+    fn song(title: &str, artist: &str, seconds: Option<i64>) -> Track {
+        Track {
+            album: Some(format!("{title} album")),
+            duration_ms: seconds.map(|s| s * 1000),
+            url: Some(format!("https://music.test/{title}")),
+            image_url: Some(format!("art-{title}")),
+            bitrate_kbps: Some(980),
+            sample_rate_hz: Some(44_100),
+            ..Track::new(title, title, artist, SourceType::Jellyfin)
+        }
+    }
+    /// Songs with these titles, each by its own artist and one minute long.
+    fn songs(titles: &[&str]) -> Vec<Track> {
+        titles
+            .iter()
+            .map(|title| song(title, &format!("{title} artist"), Some(60)))
+            .collect()
+    }
+    /// A queue without shuffle that plays the song at `current`. Uids start at 1.
+    fn queue(tracks: Vec<Track>, links: &[usize], current: isize) -> QueueState {
+        let start = Start {
+            index: current,
+            random: false,
+            at_block_head: false,
+        };
+        QueueOps::replace_linked(
+            &QueueState::default(),
+            tracks,
+            &links.iter().copied().collect::<BTreeSet<_>>(),
+            start,
+            &mut rand::rng(),
+        )
+    }
+    fn dj(songs_away: usize) -> DjSnapshot {
+        DjSnapshot {
+            enabled: true,
+            show_queue: true,
+            level: 1.0,
+            voices: vec![],
+            voice: String::new(),
+            status: "Ready".into(),
+            songs_away,
+            debug: false,
+            logs: vec![],
+        }
+    }
+    fn summary(rows: &[TrackRow]) -> Vec<(&str, &str, bool)> {
+        rows.iter()
+            .map(|r| (r.key.as_str(), r.title.as_str(), r.block))
+            .collect()
+    }
+    /// The two lines on which the title of a block is shown.
+    fn title_lines(row: &TrackRow) -> (&str, &str) {
+        (row.title_start.as_str(), row.title_rest.as_str())
+    }
+
+    #[test]
+    fn block_is_one_row() {
+        let tracks = vec![
+            song("X", "Solo", Some(60)),
+            song("A", "Mira", Some(190)),
+            song("B", "Nils", Some(130)),
+            song("C", "Mira", Some(65)),
+            song("Y", "Solo", Some(60)),
+        ];
+        let (next, history, has_rest) = queue_rows(&queue(tracks.clone(), &[1, 2], 0));
+        assert!(!has_rest);
+        assert_eq!(history, []);
+        assert_eq!(
+            summary(&next),
+            [("2", "A → B → C", true), ("5", "Y", false)]
+        );
+        assert_eq!(title_lines(&next[0]), ("A", "→ B → C"));
+        assert_eq!(title_lines(&next[1]), ("", ""));
+        assert_eq!(next[0].artist, "Mira, Nils");
+        assert_eq!(next[0].duration, "6:25");
+        assert_eq!(next[0].image_url, "art-A");
+        assert_eq!(next[0].source, "Jellyfin");
+        assert_eq!(next[0].quality, "");
+        assert_eq!((next[0].index, next[1].index), (0, 1));
+
+        // The same row once it has played.
+        let (_, history, _) = queue_rows(&queue(tracks, &[1, 2], 4));
+        assert_eq!(
+            summary(&history),
+            [("1", "X", false), ("2", "A → B → C", true)]
+        );
+        assert_eq!((history[0].index, history[1].index), (0, 1));
+    }
+
+    #[test]
+    fn block_row_with_mixed_sources_and_unknown_durations() {
+        let mut tracks = songs(&["X", "A", "B", "C", "D"]);
+        tracks[2].source = SourceType::Plex;
+        tracks[2].duration_ms = None;
+        tracks[3].duration_ms = None;
+        tracks[4].duration_ms = None;
+        let (next, _, _) = queue_rows(&queue(tracks, &[1, 3], 0));
+        assert_eq!(summary(&next), [("2", "A → B", true), ("4", "C → D", true)]);
+        assert_eq!(
+            (next[0].source.as_str(), next[0].duration.as_str()),
+            ("", "1:00")
+        );
+        assert_eq!(
+            (next[1].source.as_str(), next[1].duration.as_str()),
+            ("Jellyfin", "--:--")
+        );
+    }
+
+    #[test]
+    fn rest_of_block_is_first_row() {
+        let tracks = songs(&["A", "B", "C", "X"]);
+        let (next, _, has_rest) = queue_rows(&queue(tracks.clone(), &[0, 1], 0));
+        assert!(has_rest);
+        assert_eq!(
+            summary(&next),
+            [("then", "then: B → C", true), ("4", "X", false)]
+        );
+        assert_eq!(title_lines(&next[0]), ("then: B", "→ C"));
+        assert_eq!(next[0].artist, "B artist, C artist");
+        assert_eq!(next[0].duration, "2:00");
+        assert_eq!(next[0].image_url, "art-B");
+        assert_eq!((next[0].index, next[1].index), (0, 1));
+
+        let (next, _, has_rest) = queue_rows(&queue(tracks.clone(), &[0, 1], 1));
+        assert!(has_rest);
+        assert_eq!(
+            summary(&next),
+            [("then", "then: C", true), ("4", "X", false)]
+        );
+        assert_eq!(title_lines(&next[0]), ("then:", "C"));
+        assert_eq!(next[0].quality, "");
+
+        let (next, _, has_rest) = queue_rows(&queue(tracks, &[0, 1], 2));
+        assert!(!has_rest);
+        assert_eq!(summary(&next), [("4", "X", false)]);
+    }
+
+    #[test]
+    fn played_part_of_block_is_not_history() {
+        let tracks = songs(&["X", "A", "B", "C"]);
+        for current in 1..=3 {
+            let (_, history, _) = queue_rows(&queue(tracks.clone(), &[1, 2], current));
+            assert_eq!(summary(&history), [("1", "X", false)], "at {current}");
+        }
+    }
+
+    /// Notes the commands it gets.
+    struct Playing(
+        tokio::sync::watch::Sender<crate::vm::PlaybackSnapshot>,
+        Mutex<Vec<PlaybackCommand>>,
+    );
+    #[async_trait::async_trait]
+    impl crate::vm::PlaybackPort for Playing {
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<crate::vm::PlaybackSnapshot> {
+            self.0.subscribe()
+        }
+        fn errors(&self) -> tokio::sync::broadcast::Receiver<String> {
+            tokio::sync::broadcast::channel(1).1
+        }
+        async fn playback(&self, command: PlaybackCommand) -> Result {
+            self.1.lock().unwrap().push(command);
+            Ok(())
+        }
+    }
+    fn window() -> MainWindow {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1100.0, 720.0));
+        ui.show().unwrap();
+        ui
+    }
+
+    /// The window while song A (uid 1, 3 min) plays, followed by B (uid 2, 2 min).
+    struct SeekRig {
+        ui: MainWindow,
+        playing: Arc<Playing>,
+        runtime: tokio::runtime::Runtime,
+    }
+    impl SeekRig {
+        fn new(page: i32) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let demo = Arc::new(crate::fake::DemoServices::new());
+            let mut state = demo.ports().playback.subscribe().borrow().clone();
+            state.queue = queue(
+                vec![song("A", "x", Some(180)), song("B", "x", Some(120))],
+                &[],
+                0,
+            );
+            state.playing = false;
+            state.position_ms = 0;
+            let playing = Arc::new(Playing(
+                tokio::sync::watch::channel(state).0,
+                Mutex::default(),
+            ));
+            let ui = window();
+            ui.set_page(page);
+            {
+                let _guard = runtime.enter();
+                attach(
+                    &ui,
+                    Services {
+                        playback: playing.clone(),
+                        ..demo.ports()
+                    },
+                );
+            }
+            Self {
+                ui,
+                playing,
+                runtime,
+            }
+        }
+        /// The DJ speaks for 15 s, of which `position_ms` are over.
+        fn dj_speaks(&self, position_ms: i64) {
+            self.playing.0.send_modify(|s| {
+                s.active_break = Some(ap_playback::state::ActiveBreak {
+                    break_id: "dj".into(),
+                    duration_ms: 15_000,
+                });
+                s.position_ms = position_ms;
+            });
+        }
+        fn song_starts(&self, cursor: isize) {
+            self.playing.0.send_modify(|s| {
+                s.active_break = None;
+                s.queue.cursor = cursor;
+                s.position_ms = 0;
+            });
+        }
+        fn nothing_sent(&self) -> bool {
+            std::thread::sleep(Duration::from_millis(50));
+            self.playing.1.lock().unwrap().is_empty()
+        }
+        /// The next command to the engine.
+        fn sent(&self) -> Option<(ItemKey, i64)> {
+            // Every command is sent by a task of its own.
+            for _ in 0..1_000 {
+                if !self.playing.1.lock().unwrap().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let command = self.playing.1.lock().unwrap().pop()?;
+            let PlaybackCommand::Seek(item, position) = command else {
+                panic!("{command:?}");
+            };
+            Some((item, position))
+        }
+        fn pointer(&self, percent: f32) -> slint::LogicalPosition {
+            let mut sliders = i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+                &self.ui,
+                "Playback position",
+            );
+            let slider = sliders.next().unwrap();
+            let (at, size) = (slider.absolute_position(), slider.size());
+            slint::LogicalPosition::new(
+                at.x + size.width * percent / 100.0,
+                at.y + size.height / 2.0,
+            )
+        }
+        fn press(&self, percent: f32) {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let position = self.pointer(percent);
+            let button = PointerEventButton::Left;
+            let window = self.ui.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        }
+        fn drag(&self, percent: f32) {
+            let position = self.pointer(percent);
+            let event = slint::platform::WindowEvent::PointerMoved { position };
+            self.ui.window().dispatch_event(event);
+        }
+        fn release(&self, percent: f32) {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let position = self.pointer(percent);
+            let button = PointerEventButton::Left;
+            let event = WindowEvent::PointerReleased { position, button };
+            self.ui.window().dispatch_event(event);
+        }
+        /// The system repeats a key that is held.
+        fn repeat(&self, key: slint::platform::Key) {
+            let text = slint::SharedString::from(key);
+            let event = slint::platform::WindowEvent::KeyPressRepeated { text };
+            self.ui.window().dispatch_event(event);
+        }
+        fn key(&self, key: slint::platform::Key, down: bool) {
+            use slint::platform::WindowEvent;
+            let text = slint::SharedString::from(key);
+            self.ui.window().dispatch_event(if down {
+                WindowEvent::KeyPressed { text }
+            } else {
+                WindowEvent::KeyReleased { text }
+            });
+        }
+    }
+    /// The window shows the present state.
+    fn draw() {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+    }
+    fn near(sent: Option<(ItemKey, i64)>, item: &ItemKey, ms: i64) {
+        let (key, position) = sent.expect("a seek");
+        assert_eq!(&key, item);
+        assert!((position - ms).abs() <= ms / 20, "{position} for {ms}");
+    }
+
+    #[test]
+    fn seeking_uses_the_length_and_the_name_of_what_the_slider_shows() {
+        let r = SeekRig::new(0);
+        let _guard = r.runtime.enter();
+        let seek = |percent| {
+            r.ui.invoke_seek(percent);
+            r.sent()
+        };
+        assert_eq!(seek(50.0), Some((ItemKey::Song(1), 90_000)));
+        r.dj_speaks(20_000);
+        draw();
+        assert_eq!(seek(50.0), Some((ItemKey::Break("dj".into()), 7_500)));
+        assert_eq!(r.playing.0.borrow().position(), 15_000);
+        // The song has begun, but the window does not show it yet.
+        r.song_starts(1);
+        assert_eq!(seek(50.0), Some((ItemKey::Break("dj".into()), 7_500)));
+        draw();
+        assert_eq!(seek(50.0), Some((ItemKey::Song(2), 60_000)));
+    }
+
+    #[test]
+    fn a_drag_belongs_to_what_was_shown_when_it_began() {
+        check_drags(0);
+    }
+    #[test]
+    fn a_drag_in_the_bar_belongs_to_what_was_shown_when_it_began() {
+        check_drags(1);
+    }
+    fn check_drags(page: i32) {
+        let dj = ItemKey::Break("dj".into());
+        let r = SeekRig::new(page);
+        let _guard = r.runtime.enter();
+        // Within one song and one break; the slider follows playback again afterwards.
+        for _ in 0..2 {
+            r.press(50.0);
+            draw();
+            r.drag(25.0);
+            draw();
+            r.release(25.0);
+            near(r.sent(), &ItemKey::Song(1), 45_000);
+            draw();
+            assert!(r.ui.get_progress() < 0.1, "{}", r.ui.get_progress());
+        }
+        r.dj_speaks(0);
+        draw();
+        r.press(80.0);
+        r.release(80.0);
+        near(r.sent(), &dj, 12_000);
+        // The break ends while the slider is held, moved or not, before or after the end.
+        for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+            r.dj_speaks(12_000);
+            draw();
+            r.press(80.0);
+            if before {
+                r.drag(60.0);
+            }
+            r.song_starts(1);
+            draw();
+            draw();
+            if after {
+                r.drag(60.0);
+            }
+            r.release(60.0);
+            let percent = if before || after { 60 } else { 80 };
+            near(r.sent(), &dj, 150 * percent);
+            draw();
+            r.press(50.0);
+            r.release(50.0);
+            near(r.sent(), &ItemKey::Song(2), 60_000);
+        }
+        // The other way round: the DJ begins to speak.
+        r.song_starts(0);
+        draw();
+        r.press(50.0);
+        r.dj_speaks(0);
+        draw();
+        r.release(50.0);
+        near(r.sent(), &ItemKey::Song(1), 90_000);
+        assert!(r.nothing_sent());
+    }
+
+    #[test]
+    fn a_held_key_belongs_to_what_was_shown_when_it_was_pressed() {
+        use slint::platform::Key;
+        let r = SeekRig::new(0);
+        let _guard = r.runtime.enter();
+        r.press(50.0);
+        r.release(50.0);
+        near(r.sent(), &ItemKey::Song(1), 90_000);
+        r.dj_speaks(7_500);
+        draw();
+        r.key(Key::RightArrow, true);
+        r.song_starts(1);
+        draw();
+        r.key(Key::RightArrow, true);
+        r.key(Key::RightArrow, false);
+        near(r.sent(), &ItemKey::Break("dj".into()), 7_800);
+        draw();
+        r.key(Key::End, true);
+        r.key(Key::End, false);
+        near(r.sent(), &ItemKey::Song(2), 120_000);
+        // Leaving the page or the slider gives up what is held.
+        draw();
+        r.press(50.0);
+        r.ui.set_page(1);
+        draw();
+        draw();
+        assert!(r.ui.get_progress() < 0.1);
+        assert!(r.nothing_sent());
+    }
+
+    #[test]
+    fn a_drag_or_held_key_ends_when_the_window_loses_the_focus() {
+        check_focus_loss(0);
+    }
+    #[test]
+    fn a_drag_or_held_key_in_the_bar_ends_when_the_window_loses_the_focus() {
+        check_focus_loss(1);
+    }
+    fn check_focus_loss(page: i32) {
+        use slint::platform::{Key, WindowEvent};
+        let r = SeekRig::new(page);
+        let _guard = r.runtime.enter();
+        let active = |active| {
+            let event = WindowEvent::WindowActiveChanged(active);
+            r.ui.window().dispatch_event(event);
+        };
+        active(true);
+        for _ in 0..2 {
+            for (back, drawn, moved) in [
+                (false, true, false),
+                (true, true, false),
+                (true, true, true),
+                (false, false, false),
+            ] {
+                r.press(50.0);
+                r.drag(70.0);
+                active(false);
+                if drawn {
+                    // Once for the loss, once for the position.
+                    draw();
+                    draw();
+                    assert!(r.ui.get_progress() < 0.1, "{}", r.ui.get_progress());
+                }
+                if back {
+                    active(true);
+                }
+                if moved {
+                    r.drag(60.0);
+                    draw();
+                    assert!(r.ui.get_progress() < 0.1, "{}", r.ui.get_progress());
+                }
+                r.release(70.0);
+                assert!(r.nothing_sent(), "{back} {drawn} {moved}");
+                draw();
+                assert!(r.ui.get_progress() < 0.1);
+                active(true);
+                // The next one counts again.
+                r.press(50.0);
+                r.release(50.0);
+                near(r.sent(), &ItemKey::Song(1), 90_000);
+                draw();
+            }
+            // A held key, released while another window has the focus or after that.
+            for back in [false, true] {
+                r.key(Key::End, true);
+                active(false);
+                draw();
+                draw();
+                assert!(r.ui.get_progress() < 0.1);
+                if back {
+                    active(true);
+                    r.repeat(Key::End);
+                    draw();
+                    assert!(r.ui.get_progress() < 0.1);
+                    r.key(Key::End, false);
+                    assert!(r.nothing_sent());
+                }
+                active(true);
+                r.key(Key::End, true);
+                r.key(Key::End, false);
+                near(r.sent(), &ItemKey::Song(1), 180_000);
+                draw();
+            }
+        }
+        assert!(r.nothing_sent());
+    }
+
+    #[test]
+    fn overlapping_keys_are_one_gesture() {
+        use slint::platform::Key::{End, Home, LeftArrow, RightArrow};
+        let dj = ItemKey::Break("dj".into());
+        let r = SeekRig::new(0);
+        let _guard = r.runtime.enter();
+        r.press(50.0);
+        r.release(50.0);
+        near(r.sent(), &ItemKey::Song(1), 90_000);
+        for (first, second) in [
+            (RightArrow, LeftArrow),
+            (LeftArrow, RightArrow),
+            (End, Home),
+        ] {
+            for first_up_first in [true, false] {
+                for ends in 0..3 {
+                    let case = format!("{first_up_first} {ends}");
+                    r.dj_speaks(7_500);
+                    draw();
+                    let next = |at| {
+                        if ends == at {
+                            r.song_starts(1);
+                            draw();
+                        }
+                    };
+                    r.key(first, true);
+                    next(0);
+                    r.key(second, true);
+                    next(1);
+                    let (up, last) = if first_up_first {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    r.key(up, false);
+                    next(2);
+                    r.repeat(last);
+                    r.key(last, false);
+                    // Whatever is released, it is about the break, and the engine drops it.
+                    let sent = r.sent().map(|(item, _)| item);
+                    assert_eq!(sent.as_ref(), Some(&dj), "{case}");
+                    r.repeat(last);
+                    r.key(last, false);
+                    assert!(r.nothing_sent(), "{case}");
+                    draw();
+                }
+            }
+        }
+        r.song_starts(1);
+        draw();
+        assert!(r.ui.get_progress() < 0.1);
+        r.key(End, true);
+        r.key(End, false);
+        near(r.sent(), &ItemKey::Song(2), 120_000);
+    }
+
+    #[test]
+    fn a_drag_and_a_key_together_are_one_gesture() {
+        use slint::platform::Key;
+        let dj = ItemKey::Break("dj".into());
+        let r = SeekRig::new(0);
+        let _guard = r.runtime.enter();
+        for key_first in [true, false] {
+            for key_up_first in [true, false] {
+                let case = format!("{key_first} {key_up_first}");
+                r.dj_speaks(7_500);
+                draw();
+                r.press(50.0);
+                r.release(50.0);
+                near(r.sent(), &dj, 7_500);
+                draw();
+                if key_first {
+                    r.key(Key::RightArrow, true);
+                    r.press(80.0);
+                } else {
+                    r.press(80.0);
+                    r.key(Key::RightArrow, true);
+                }
+                r.song_starts(1);
+                draw();
+                if key_up_first {
+                    r.key(Key::RightArrow, false);
+                    r.release(80.0);
+                } else {
+                    r.release(80.0);
+                    r.repeat(Key::RightArrow);
+                    r.key(Key::RightArrow, false);
+                }
+                near(r.sent(), &dj, 12_000);
+                assert!(r.nothing_sent(), "{case}");
+                draw();
+                assert!(r.ui.get_progress() < 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_ends_when_another_page_opens() {
+        let r = SeekRig::new(1);
+        let _guard = r.runtime.enter();
+        for page in [2, 1] {
+            r.press(50.0);
+            r.ui.set_page(page);
+            r.song_starts(1);
+            draw();
+            draw();
+            assert!(r.ui.get_progress() < 0.1);
+            r.release(50.0);
+            assert!(r.nothing_sent(), "{page}");
+            r.press(50.0);
+            r.release(50.0);
+            near(r.sent(), &ItemKey::Song(2), 60_000);
+            r.song_starts(0);
+            draw();
+        }
+    }
+
+    #[test]
+    fn a_replaced_question_is_shown_before_it_can_be_answered() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let demo = Arc::new(crate::fake::DemoServices::new());
+        let ui = window();
+        let bridge = Bridge {
+            ports: Arc::new(demo.ports()),
+            context: Arc::default(),
+            ui: ui.as_weak(),
+        };
+        let sent = Rc::new(RefCell::new(vec![]));
+        let (answers, handler) = (sent.clone(), bridge.clone());
+        let weak = ui.as_weak();
+        ui.on_action(move |action, key, number| {
+            answers.borrow_mut().push((key.to_string(), number));
+            handler.action(&weak.unwrap(), &action, key.to_string(), number);
+        });
+        let sync = bridge.ports.sync.clone();
+        let ask = || {
+            runtime.block_on(sync.sync(SyncCommand::Connect)).unwrap();
+            show_question(&ui, &sync.subscribe().borrow());
+        };
+        let labels = |label: &str| ElementHandle::find_by_accessible_label(&ui, label).count();
+        let changed = "The data has changed since you were asked. Please choose again.";
+        let click = || {
+            let mut button =
+                ElementHandle::find_by_accessible_label(&ui, "Keep this device's playlists");
+            let button = button.next().unwrap();
+            button.mock_single_click(PointerEventButton::Left);
+            sent.take()
+        };
+        ask();
+        assert_eq!(labels(changed), 0);
+        // Another question replaces it while it is on the screen.
+        ask();
+        assert_eq!(labels(changed), 0);
+        assert_eq!(click(), [("1".to_owned(), 1)], "about what was shown");
+        assert_eq!(labels(changed), 1);
+        assert_eq!(click(), [], "the second click of a double click");
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        assert!(sync.subscribe().borrow().conflict, "nothing was answered");
+        assert_eq!(click(), [("2".to_owned(), 1)]);
+        let mut state = sync.subscribe();
+        let answered = state.wait_for(|s| !s.conflict);
+        show_question(&ui, &runtime.block_on(answered).unwrap());
+        assert_eq!(labels("Keep this device's playlists"), 0);
+    }
+
+    /// However it came up, and at the smallest size of the window.
+    #[test]
+    fn a_question_about_playlists_can_be_answered_on_every_page() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::PointerEventButton;
+        let ui = window();
+        ui.window().set_size(slint::LogicalSize::new(800.0, 560.0));
+        let sent = Rc::new(RefCell::new(vec![]));
+        let answers = sent.clone();
+        ui.on_action(move |action, key, number| {
+            answers
+                .borrow_mut()
+                .push((action.to_string(), key.to_string(), number));
+        });
+        let buttons = [
+            "Keep server playlists",
+            "Keep this device's playlists",
+            "Cancel",
+        ];
+        let mut question = 0;
+        for page in 0..4 {
+            for (number, label) in (0..).zip(buttons) {
+                question += 1;
+                ui.set_page(page);
+                show_question(
+                    &ui,
+                    &SyncSnapshot {
+                        overwrite: true,
+                        question,
+                        ..SyncSnapshot::default()
+                    },
+                );
+                // The next page is opened while it is on the screen.
+                ui.set_page((page + 1) % 4);
+                let find = |label| ElementHandle::find_by_accessible_label(&ui, label).next();
+                assert!(
+                    find("Which playlists do you want to keep?").is_some(),
+                    "{page}"
+                );
+                let button = find(label).expect(label);
+                let bottom = button.absolute_position().y + button.size().height;
+                assert!(bottom <= 560.0, "{page} {label}");
+                button.mock_single_click(PointerEventButton::Left);
+                let answer = ("sync-resolve".to_owned(), question.to_string(), number);
+                assert_eq!(sent.take(), [answer], "{page} {label}");
+                show_question(&ui, &SyncSnapshot::default());
+                assert_eq!(
+                    ElementHandle::find_by_accessible_label(&ui, label).count(),
+                    0,
+                    "{page} {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dj_row_follows_then_row() {
+        let tracks = songs(&["A", "B", "C", "D", "X"]);
+        let keys = |current, songs_away| {
+            let (mut next, _, has_rest) = queue_rows(&queue(tracks.clone(), &[0, 2], current));
+            insert_dj_row(&mut next, dj(songs_away), has_rest);
+            next.iter().map(|r| r.key.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(0, 0), ["then", "dj", "3", "5"]);
+        assert_eq!(keys(0, 1), ["then", "3", "dj", "5"]);
+        assert_eq!(keys(0, 9), ["then", "3", "5", "dj"]);
+        assert_eq!(keys(1, 0), ["dj", "3", "5"]);
+        assert_eq!(keys(1, 1), ["3", "dj", "5"]);
+    }
+
+    #[test]
+    fn dj_row_stands_before_the_song_the_break_announces() {
+        use ap_model::break_schedule::{BreakSchedule, ScheduleEvent, reduce_with};
+        let tracks = songs(&["A", "B", "C", "D", "X", "E", "F", "Y"]);
+        for current in 0..5 {
+            for interval in 0..3 {
+                let queue = queue(tracks.clone(), &[0, 2, 5], current);
+                let on = ScheduleEvent::Enabled(true);
+                let schedule = reduce_with(&BreakSchedule::default(), on, &queue, || interval);
+                let away = usize::try_from(schedule.songs_away(&queue).unwrap()).unwrap();
+                let (mut next, _, has_rest) = queue_rows(&queue);
+                insert_dj_row(&mut next, dj(away), has_rest);
+                let index = next.iter().position(|r| r.key == "dj").unwrap();
+                let announced = next.get(index + 1).map(|r| r.key.to_string());
+                let target = schedule.target_uid.map(|uid| uid.to_string());
+                assert_eq!(announced, target, "at {current} with interval {interval}");
+            }
+        }
+    }
+
+    #[test]
+    fn unpaired_rows_are_unchanged() {
+        let today =
+            |entry: &ap_model::QueueEntry, index| row(&entry.track, entry.uid.to_string(), index);
+        let mut tracks = songs(&["A", "B", "A", "C", "D"]);
+        tracks[1].duration_ms = None;
+        let ordered = queue(tracks, &[], 2);
+        let mut shuffled = QueueOps::set_shuffle(&ordered, true, &mut rand::rng());
+        shuffled = QueueOps::skip(&shuffled, false).unwrap();
+        for state in [QueueState::default(), ordered, shuffled] {
+            let (next, history, has_rest) = queue_rows(&state);
+            let expect = |entries: Vec<&ap_model::QueueEntry>| {
+                (0..)
+                    .zip(entries)
+                    .map(|(i, e)| today(e, i))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(next, expect(state.upcoming().collect()));
+            assert_eq!(history, expect(state.history().collect()));
+            assert!(!has_rest);
+        }
+        let row = today(&queue(songs(&["A"]), &[], 0).entries[0], 3);
+        assert_eq!(
+            row,
+            TrackRow {
+                key: "1".into(),
+                title: "A".into(),
+                artist: "A artist".into(),
+                album: "A album".into(),
+                duration: "1:00".into(),
+                source: "Jellyfin".into(),
+                quality: "980 kbps • 44.1 kHz".into(),
+                index: 3,
+                image_url: "art-A".into(),
+                block: false,
+                title_start: "".into(),
+                title_rest: "".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn copies_of_a_song_keep_their_own_rows() {
+        // The first copy of A is paired, the second plays alone.
+        let state = queue(songs(&["X", "A", "B", "A", "Y"]), &[1], 0);
+        let (next, _, _) = queue_rows(&state);
+        assert_eq!(
+            summary(&next),
+            [("2", "A → B", true), ("4", "A", false), ("5", "Y", false)]
+        );
+        let state = QueueOps::start_at_uid(&state, 4);
+        let (next, history, has_rest) = queue_rows(&state);
+        assert!(!has_rest);
+        assert_eq!(summary(&next), [("5", "Y", false)]);
+        assert_eq!(summary(&history), [("1", "X", false), ("2", "A → B", true)]);
+    }
+
+    #[test]
+    fn row_keys_start_the_block_and_then_rows_start_nothing() {
+        let state = queue(songs(&["A", "B", "X", "C", "D"]), &[0, 3], 2);
+        let (next, history, _) = queue_rows(&state);
+        for (row, title) in [(&next[0], "C"), (&history[0], "A")] {
+            let started = QueueOps::start_at_uid(&state, row.key.parse().unwrap());
+            assert_eq!(started.current().unwrap().track.title, title);
+        }
+        let (next, _, _) = queue_rows(&queue(songs(&["A", "B"]), &[0], 0));
+        assert!(next[0].key.parse::<u64>().is_err());
     }
 }

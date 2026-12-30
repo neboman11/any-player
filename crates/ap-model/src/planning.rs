@@ -1,6 +1,6 @@
 //! Run planning (Android `RunPlanning.kt`). Android's `EXO` backend is the desktop `Local` one.
 
-use crate::enums::SourceType;
+use crate::enums::{RepeatMode, SourceType};
 use crate::ids::is_valid_spotify_track_id;
 use crate::models::Track;
 use crate::queue::QueueState;
@@ -79,11 +79,16 @@ pub fn break_run(pending: &PendingBreak) -> Run {
     }
 }
 
-/// Plans the run starting at `from_order_pos`, without wrapping, at most `max_items` items.
+/// Plans the run starting at `from_order_pos`, without wrapping. It stops at the first block
+/// boundary at or after `max_items` items. With repeat ONE, a run that starts in a block of two or
+/// more songs ends with that block.
 ///
 /// Unplayable entries are skipped (also before the first item) and never end a run; the run's
 /// kind is that of its first playable entry and it ends at the first playable entry of another
 /// kind. Returns `None` when no playable entry exists at or after `from_order_pos`.
+///
+/// The run also ends before a block of two or more songs that waits for its server
+/// ([`QueueState::waits_for_server`]): the player could only fail to open it.
 ///
 /// With a `pending_break`, a `Local` run splices the break right before `before_uid`; a Spotify
 /// run stops before `before_uid` unless it is the run's first item (the engine plays
@@ -102,12 +107,24 @@ pub fn plan_run(
     let mut kind: Option<BackendKind> = None;
     let mut items = Vec::new();
     let mut pos = from_order_pos;
-    while pos < state.order.len() && items.len() < max_items {
+    let block_end = state.block_end(from_order_pos);
+    let end = if state.repeat == RepeatMode::One && state.block_start(from_order_pos) < block_end {
+        block_end + 1
+    } else {
+        state.order.len()
+    };
+    while pos < end && (items.len() < max_items || !state.is_block_start(pos)) {
         let entry = state.entry_at(pos);
-        let entry_kind = backend_for(&entry.track);
+        let entry_kind = state.backend_at(pos);
         if entry_kind == BackendKind::Unplayable {
             pos += 1;
             continue;
+        }
+        if let Some(PlanItem::Song { order_pos, .. }) = items.last()
+            && *order_pos < state.block_start(pos)
+            && state.waits_for_server(pos)
+        {
+            break;
         }
         match kind {
             None => kind = Some(entry_kind),

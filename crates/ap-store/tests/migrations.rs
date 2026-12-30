@@ -4,12 +4,14 @@ use std::path::Path;
 
 use ap_model::{PlaylistType, SourceType};
 use ap_store::migrations::SCHEMA_VERSION;
-use ap_store::playlists;
-use ap_store::rusqlite::Connection;
-use ap_store::{Db, StoreError};
-use common::{LegacySchema, TestEnv, dump, write_legacy_db};
+use ap_store::rusqlite::{Connection, params};
+use ap_store::{Db, StoreError, playlists, queue};
+use common::{LegacySchema, TestEnv, dump, track, write_legacy_db};
 
-const NEW_TABLES: [&str; 11] = [
+const NEW_TABLES: [&str; 14] = [
+    "sync_playlist_answer",
+    "playlist_song_links",
+    "sync_pairs_restored",
     "play_outbox",
     "settings",
     "queue_entries",
@@ -22,6 +24,15 @@ const NEW_TABLES: [&str; 11] = [
     "dj_passage_state",
     "track_gain",
 ];
+
+/// Undoes the migrations after version 3 on a file written by this build.
+const DOWNGRADE_TO_V3: &str = "
+    DROP TABLE sync_playlist_answer;
+    ALTER TABLE sync_base DROP COLUMN had_pairs;
+    DROP TABLE playlist_song_links;
+    DROP TABLE sync_pairs_restored;
+    ALTER TABLE queue_entries DROP COLUMN linked_to_next;
+    PRAGMA user_version = 3;";
 
 fn pragma_i64(db: &Path, pragma: &str) -> i64 {
     Connection::open(db)
@@ -56,6 +67,7 @@ async fn migrating_version_two_preserves_settings_and_adds_an_empty_outbox() {
     let path = env.paths.db_path();
     drop(env.db().await);
     let old = Connection::open(&path).unwrap();
+    old.execute_batch(DOWNGRADE_TO_V3).unwrap();
     old.execute_batch(
         "DROP TABLE IF EXISTS play_outbox;
          INSERT INTO settings VALUES ('sentinel', '42');
@@ -65,12 +77,95 @@ async fn migrating_version_two_preserves_settings_and_adds_an_empty_outbox() {
     drop(old);
 
     let db = Db::open(&path).await.unwrap();
-    assert_eq!(pragma_i64(&path, "user_version"), 3);
+    assert_eq!(pragma_i64(&path, "user_version"), SCHEMA_VERSION);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM play_outbox").await, 0);
     assert_eq!(
         count(&db, "SELECT value + 0 FROM settings WHERE key = 'sentinel'").await,
         42
     );
+}
+
+#[tokio::test]
+async fn migration_five_knows_whether_the_agreed_playlists_had_pairs() {
+    for paired in [false, true] {
+        let env = TestEnv::new();
+        let path = env.paths.db_path();
+        drop(env.db().await);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "DROP TABLE sync_playlist_answer;
+             ALTER TABLE sync_base DROP COLUMN had_pairs;
+             INSERT INTO sync_base VALUES ('playlists', 't', 'r', 'l'), ('settings', 't', 'r', 'l');
+             INSERT INTO custom_playlists (id, name, created_at, updated_at) VALUES ('p', 'P', 1, 1);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        if paired {
+            old.execute_batch(
+                "INSERT INTO playlist_song_links VALUES ('p', 'plex', 'a', 'plex', 'b')",
+            )
+            .unwrap();
+        }
+        drop(old);
+        let db = Db::open(&path).await.unwrap();
+        let had_pairs = db
+            .read(|c| ap_store::sync_state::playlists_base_had_pairs(c, "t"))
+            .await
+            .unwrap();
+        assert_eq!(had_pairs, paired);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM sync_base").await, 2);
+    }
+}
+
+#[tokio::test]
+async fn migrates_v3_to_v4_keeping_queue_and_playlists() {
+    let env = TestEnv::new();
+    let path = env.paths.db_path();
+    drop(env.db().await);
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(DOWNGRADE_TO_V3).unwrap();
+    old.execute_batch(
+        "INSERT INTO custom_playlists (id, name, created_at, updated_at, track_count, playlist_type)
+             VALUES ('own', 'Own', 1, 2, 2, 'standard'), ('mix', 'Mix', 3, 4, 2, 'union');
+         INSERT INTO playlist_tracks (playlist_id, track_source, track_id, position, added_at, title, artist, wire_id)
+             VALUES ('own', 'plex', 'a', 0, 5, 'A', 'Artist', 'row-a'), ('own', 'spotify', 'b', 1, 6, 'B', 'Artist', NULL);
+         INSERT INTO union_playlist_sources (union_playlist_id, source_type, source_playlist_id, position, added_at)
+             VALUES ('mix', 'custom', 'own', 0, 7);",
+    )
+    .unwrap();
+    for (uid, id) in [(4, "a"), (9, "b")] {
+        let json = ap_store::persisted_track_json(&track(id, SourceType::Plex)).unwrap();
+        old.execute(
+            "INSERT INTO queue_entries (uid, seq, track_json) VALUES (?1, ?1, ?2)",
+            params![uid, json],
+        )
+        .unwrap();
+    }
+    old.execute(
+        "INSERT INTO queue_meta (id, order_uids, cursor_uid, content_version) VALUES (0, '9,4', 4, 11)",
+        [],
+    )
+    .unwrap();
+    drop(old);
+    let before = dump(&path);
+
+    let db = Db::open(&path).await.unwrap();
+    assert_eq!(pragma_i64(&path, "user_version"), SCHEMA_VERSION);
+    let expected: Vec<String> = before
+        .into_iter()
+        .map(|row| {
+            if row.starts_with("queue_entries:") {
+                format!("{row} | Integer(0)")
+            } else {
+                row
+            }
+        })
+        .collect();
+    assert_eq!(dump(&path), expected);
+    let restored = db.read(queue::load).await.unwrap();
+    assert_eq!(restored.current().unwrap().track.id, "a");
+    assert_eq!(&*restored.order, &[1, 0]);
+    assert!(restored.entries.iter().all(|e| !e.linked_to_next));
 }
 
 #[tokio::test]

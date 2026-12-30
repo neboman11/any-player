@@ -25,6 +25,7 @@ pub struct SettingsAdapter {
     providers: Arc<super::providers::ProvidersAdapter>,
     state: watch::Sender<SettingsSnapshot>,
     tray: Arc<AtomicBool>,
+    listing_devices: Arc<AtomicBool>,
 }
 impl SettingsAdapter {
     pub async fn new(
@@ -55,6 +56,7 @@ impl SettingsAdapter {
                 sorts: BTreeMap::new(),
             }),
             tray: Arc::new(AtomicBool::new(false)),
+            listing_devices: Arc::default(),
         });
         adapter.refresh().await?;
         let this = adapter.clone();
@@ -71,6 +73,29 @@ impl SettingsAdapter {
     pub fn set_tray_available(&self, available: bool) {
         self.tray.store(available, Ordering::Relaxed);
         self.state.send_modify(|s| s.tray_available = available);
+    }
+    /// Updates the output devices in the snapshot once they are listed. This can take long, so
+    /// nothing waits for it, not even the end of the app, and only one list runs at a time.
+    fn refresh_devices(&self) {
+        if self.listing_devices.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (local, state) = (self.local.clone(), self.state.clone());
+        let listing = self.listing_devices.clone();
+        let list = move || {
+            let devices = local.output_devices().unwrap_or_default();
+            listing.store(false, Ordering::Release);
+            state.send_if_modified(|s| {
+                let changed = s.output_devices != devices;
+                s.output_devices = devices;
+                changed
+            });
+        };
+        let thread = std::thread::Builder::new().name("ap-audio-devices".into());
+        if let Err(e) = thread.spawn(list) {
+            self.listing_devices.store(false, Ordering::Release);
+            tracing::warn!(error=%e,"Output devices could not be listed");
+        }
     }
     async fn refresh(&self) -> Result {
         let s = self.store.get();
@@ -98,10 +123,10 @@ impl SettingsAdapter {
                     .unwrap_or(0),
             })
             .collect();
-        self.state.send_replace(SettingsSnapshot {
+        let snapshot = SettingsSnapshot {
             normalize: s.player.normalization_enabled,
             output_device: output,
-            output_devices: self.local.output_devices().unwrap_or_default(),
+            output_devices: vec![],
             close_to_tray: s.ui.close_to_tray,
             tray_available: self.tray.load(Ordering::Relaxed),
             columns,
@@ -124,7 +149,15 @@ impl SettingsAdapter {
                     )
                 })
                 .collect(),
+        };
+        self.state.send_modify(|state| {
+            let output_devices = std::mem::take(&mut state.output_devices);
+            *state = SettingsSnapshot {
+                output_devices,
+                ..snapshot
+            };
         });
+        self.refresh_devices();
         Ok(())
     }
     fn playback_status(&self) -> ap_model::PlaybackStatus {

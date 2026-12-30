@@ -67,9 +67,52 @@ fn sync_signatures_app_state() {
             JsonElement::Bool(b) => Some(*b),
             other => panic!("{name}: shuffle {other}"),
         };
-        let actual = signatures::app_state(current.as_ref(), &queue, shuffle, text(case, "repeat"));
+        let links: Vec<usize> = case
+            .as_object()
+            .unwrap()
+            .get("links")
+            .map_or_else(Vec::new, |v| serde_json::from_str(&v.to_string()).unwrap());
+        let current_index = case
+            .as_object()
+            .unwrap()
+            .get("current_index")
+            .and_then(JsonElement::as_long_lenient)
+            .map(|v| usize::try_from(v).unwrap());
+        let actual = signatures::app_state(
+            current.as_ref(),
+            &queue,
+            shuffle,
+            text(case, "repeat"),
+            &links,
+            current_index,
+        );
         assert_eq!(actual, text(case, "expected"), "app_state {name}");
     }
+}
+
+#[test]
+fn pair_and_queue_signatures_keep_spotify_ids_verbatim() {
+    let bare = "1234567890123456789012";
+    let uri = format!("spotify:track:{bare}");
+    let queue = |id: &str| {
+        [
+            Track::new(id, "a", "a", SourceType::Spotify),
+            Track::new("b", "b", "b", SourceType::Custom),
+        ]
+    };
+    assert_ne!(
+        signatures::app_state(None, &queue(bare), None, "off", &[0], None),
+        signatures::app_state(None, &queue(&uri), None, "off", &[0], None),
+    );
+    let playlist = |id| {
+        JsonElement::parse(&serde_json::json!([{"pairs": [{
+        "first_source": "spotify", "first_track_id": id, "second_source": "custom", "second_track_id": "b"
+    }]}]).to_string()).unwrap()
+    };
+    assert_ne!(
+        signatures::playlists(Some(&playlist(bare))),
+        signatures::playlists(Some(&playlist(&uri)))
+    );
 }
 
 /// The exact signature input: `input_text` (original literal text) when present, else `input`.
@@ -195,6 +238,11 @@ fn state_transfer_round_trips_byte_exact() {
             decode_and_verify(envelope_json, None).unwrap(),
             envelope,
             "{name}: verify"
+        );
+        assert_eq!(
+            wire::decode_state_file(envelope_json, None).unwrap(),
+            (envelope.clone(), 0),
+            "{name}: no pair skipped"
         );
 
         let Some(encrypted) = opt_text(case, "encrypted_file") else {

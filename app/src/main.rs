@@ -83,6 +83,7 @@ fn production_inner(runtime: &tokio::runtime::Runtime) -> Result<(), Box<dyn std
     let (services, status) = runtime.block_on(any_player::startup::boot(
         &paths,
         Arc::new(ap_store::secrets::Secrets::keyring()),
+        Arc::<ap_playback::CpalSink>::default(),
     ))?;
     slint::BackendSelector::new()
         .backend_name("winit".into())

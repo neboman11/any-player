@@ -92,6 +92,16 @@ struct State {
     clients: HashMap<SourceType, Arc<dyn ProviderClient>>,
     profiles: HashMap<SourceType, ProviderConnectionProfile>,
     self_signed: HashMap<SourceType, bool>,
+    /// See [`connection_id`].
+    connections: HashMap<SourceType, String>,
+}
+/// Tells this server and account from others without naming them. `account` can be a secret.
+fn connection_id(url: &str, account: &str) -> String {
+    let user =
+        reqwest::Url::parse(url.trim()).map_or_else(|_| String::new(), |u| u.username().into());
+    let server = ap_model::strip_server_credentials(url.trim());
+    let server = server.trim_end_matches('/');
+    ap_model::text::sha256_hex(&format!("{server}\0{user}\0{account}"))
 }
 pub struct ProvidersAdapter {
     pub tokens: Arc<SpotifyTokenProvider>,
@@ -149,6 +159,7 @@ impl ProvidersAdapter {
                 clients: HashMap::new(),
                 profiles,
                 self_signed: HashMap::new(),
+                connections: HashMap::new(),
             }),
             changed: watch::Sender::new(()),
             ui: watch::Sender::new(ProvidersSnapshot::default()),
@@ -373,6 +384,9 @@ impl ProvidersAdapter {
             _ => return Err(ServiceError("Unsupported server provider".into())),
         };
         let validation = client.validate().await.map_err(error)?;
+        // Plex does not tell the account, but its token belongs to one.
+        let user = validation.jellyfin_user_id.as_deref();
+        let connection = connection_id(&form.url, user.unwrap_or(&form.secret));
         if persist {
             let (url, token) = accounts(form.source).expect("server provider");
             self.secrets
@@ -409,6 +423,7 @@ impl ProvidersAdapter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.clients.insert(form.source, client);
             state.self_signed.insert(form.source, form.self_signed);
+            state.connections.insert(form.source, connection);
             state.profiles.insert(
                 form.source,
                 ProviderConnectionProfile {
@@ -551,7 +566,7 @@ impl ap_playback::ports::StreamResolver for ProvidersAdapter {
         &self,
         track: &Track,
     ) -> std::result::Result<ap_playback::ports::StreamRequest, ap_playback::ports::BoxError> {
-        let (client, allow_invalid_certs) = {
+        let (client, allow_invalid_certs, connection) = {
             let state = self
                 .state
                 .read()
@@ -563,6 +578,7 @@ impl ap_playback::ports::StreamResolver for ProvidersAdapter {
                     .get(&track.source)
                     .copied()
                     .unwrap_or(false),
+                state.connections.get(&track.source).cloned(),
             )
         };
         if let Some(client) = client {
@@ -571,12 +587,15 @@ impl ap_playback::ports::StreamResolver for ProvidersAdapter {
                 url: r.url,
                 headers: r.headers,
                 allow_invalid_certs,
+                connection: connection.unwrap_or_default(),
             })
         } else {
             Ok(ap_playback::ports::StreamRequest {
-                url: track.url.as_deref().ok_or("No stream URL")?.parse()?,
+                url: ap_model::strip_url_credentials(track.url.as_deref().ok_or("No stream URL")?)
+                    .parse()?,
                 headers: reqwest::header::HeaderMap::new(),
                 allow_invalid_certs: false,
+                connection: String::new(),
             })
         }
     }
