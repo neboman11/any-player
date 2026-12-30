@@ -601,9 +601,13 @@ HttpSource (range reads + read-ahead + disk cache) → symphonia FormatReader/De
   systems open only one output at a time. Seeks and new songs keep the open output.
 - A replaced output is switched off for good before the next one starts. If its callback is still running after 100 ms,
   the next one stays silent until that has returned or the stream is closed. Pause, seek and stop work meanwhile.
+- Some calls into the sound system never return. When a song that should play has waited 15 s for its output, playback
+  stops with an error. Play tries again, and an output that opens too late is closed. The stuck call is left alone; it
+  does not keep the app from quitting.
 - On Windows, opening a device and reading its format is one step.
 - Seek and Repeat ONE name the song they were meant for, and are dropped when it has ended. The position slider names
-  what it showed, with its length, when the user took hold of it.
+  what it showed, with its length, when the user took hold of it. Pointer and keys held together are one move with one
+  seek. A move is given up without a seek when the window or the slider loses the focus or another page opens.
 - An "Output device" picker lives in Settings → General.
 
 ### 8.4 Per-track loudness gain (desktop-only extra)
@@ -717,7 +721,8 @@ The behavior follows Android §5.5 point by point:
 - `queue` is insertion order and is omitted when empty. `current_track` is omitted when there is none.
 - Tracks use the Android JSON shape (§5), without credentials in `url` and `imageUrl` (§9.6). The usable
   addresses of the same songs in the local queue stay, unless the received one leads to the connected server of that
-  source and is not just the address that this device sends for its own (§9.6). Copies of a song are matched in order.
+  source and is not just the address that this device sends for its own (§9.6). Copies of a song are told apart by the
+  picture that this device sends for each, and in order when that does not tell.
   Other details of the same songs restart nothing.
 - `queue_links` goes with `queue`, also when empty: `[{index, first_source, first_track_id, second_source,
   second_track_id}]`, where `index` is the first song's place in `queue`. Items that do not match the queue are ignored,
@@ -750,7 +755,7 @@ seek when |Δ| > 2500 ms → play/pause.
   domain too), plus `sync_version(target)` and `sync_pairs_restored(target)` (§5, Paired songs).
 - The playlists base is about addresses as they are sent (§9.5). Its stored `remote_sig` then begins with `2:`. Without
   that an older version recorded it, about addresses with their credentials. Each side is then compared in the old form
-  too, and if neither matches and the forms differ, the user is asked (`playlist_merge`).
+  too (`playlist_merge`).
 - All four signature functions must reproduce `fixtures/sync_signatures.json` (§13.2) byte-for-byte. Android's float
   and string encodings are the reference.
 
@@ -768,21 +773,21 @@ seek when |Δ| > 2500 ms → play/pause.
     (Legacy desktop regenerated UUIDs and re-prompted on every pull.)
   - Merge: one function (`playlist_merge.rs`) decides on every path, with the same rules as Android. In this order:
     - Both sides hold the same playlists: record the base. Fields that only repeat a default do not count.
-    - Connecting to an account without playlists: upload.
+    - Connecting to an account without playlists: upload, unless both sides changed since the base.
     - The user has answered for exactly these two versions: do that. Any change of either side makes the answer void.
     - The server lost all playlists: ask.
     - No base, and only artwork addresses of songs differ: record the base.
     - No base: import without local playlists, else ask.
     - Only one side changed: upload or import.
-    - Both changed: ask. Only when neither side nor the base has pairs and no question is open, a realtime event or a
-      first upload uploads the local playlists.
+    - Both changed: ask, with or without pairs and whatever led to the comparison: a realtime event, an upload, the
+      start or a new connection.
   - An answer (keep local, use server, not now) is stored for the account until it is carried out, so it survives a
     failed upload, a lost reply and a restart. "Not now" keeps these two versions from being asked about again, except
     after Pull in Settings.
   - "Use server" for playlists imports playlists only.
   - An import keeps the stream and artwork addresses that the same songs have in the same playlist here, unless the
-    received one leads to the connected server and is not just the address that this device sends for its own. This also
-    holds for imported files. The picture of the playlist itself is taken as received, unless it is what this device
+    received one leads to the connected server and is not just the address that this device sends for its own. Copies
+    of a song in a playlist are told apart as in a queue (§9.3). This also holds for imported files. The picture of the playlist itself is taken as received, unless it is what this device
     sends for its own.
   - While a question is open, playlist sync pauses with the status "Playlist sync paused: confirm in Settings". Other
     data goes on.

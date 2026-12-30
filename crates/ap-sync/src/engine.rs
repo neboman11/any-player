@@ -2,7 +2,7 @@
 use crate::{
     ProviderRevalidation, Result, SyncClient, SyncError, SyncSocket, SyncTarget, SyncUpdate,
     boolean, field, object,
-    playlist_merge::{self, Occasion, Remote, Step},
+    playlist_merge::{self, Remote, Step},
     queue_links, text,
 };
 use ap_library::{
@@ -10,8 +10,10 @@ use ap_library::{
     transfer::{ImportSummary, MergePolicy, TransferService},
 };
 use ap_model::{
-    PlaybackStateType, RepeatMode, SongKey, SourceType, Track, credentials::keep_usable,
-    json::JsonElement, signatures,
+    PlaybackStateType, RepeatMode, SongKey, SourceType, Track,
+    credentials::{keep_usable, match_copies},
+    json::JsonElement,
+    signatures,
 };
 use ap_playback::{Engine, state::ChangeOrigin};
 use ap_store::{
@@ -21,7 +23,7 @@ use ap_store::{
     sync_state::{self, PlaylistAnswer, SyncDomain, SyncSignatures},
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -503,11 +505,13 @@ impl Actor {
                 }
             });
             let success = self.push_local(&target, &snapshot, true).await;
-            self.status(if success {
-                "Connected. Pushed local data to server."
-            } else {
-                "Connected, but some local data failed to push."
-            });
+            if !self.state.borrow().playlist_sync_paused {
+                self.status(if success {
+                    "Connected. Pushed local data to server."
+                } else {
+                    "Connected, but some local data failed to push."
+                });
+            }
         }
         Ok(())
     }
@@ -964,11 +968,6 @@ impl Actor {
             let providers = provider_configuration(snapshot);
             let servers = self.connected_servers().await?;
             let key = target.key();
-            let occasion = Occasion {
-                recent: apply.realtime,
-                seed: apply.seed_playlists,
-                asking: self.state.borrow().playlist_sync_paused,
-            };
             // Local export, decision, REPLACE_ALL and resulting base must see one writer transaction.
             let outcome = self
                 .deps
@@ -976,7 +975,12 @@ impl Actor {
                 .call(move |conn| {
                     ap_store::in_tx(conn, |conn| {
                         let mut decision = if selected.playlists {
-                            Some(playlist_merge::decide(conn, &key, &remote, occasion)?)
+                            Some(playlist_merge::decide(
+                                conn,
+                                &key,
+                                &remote,
+                                apply.seed_playlists,
+                            )?)
                         } else {
                             None
                         };
@@ -1374,9 +1378,7 @@ impl Actor {
             SyncDomain::AppState => unreachable!("app state has a separate push path"),
         }
     }
-    /// Uploads changed local playlists after a merge with the server's current ones. After a
-    /// version conflict this decides like the first time; after any other failure edits on both
-    /// sides ask, even without pairs, since it is unknown how old the local ones are.
+    /// Uploads changed local playlists after a merge with the server's current ones.
     async fn check_playlist_upload(&mut self, target: &SyncTarget) -> Result<bool> {
         self.domains[0].pending_target = Some(target.key());
         let Ok(Some(response)) = self.client.snapshot(target, None).await else {
@@ -1911,26 +1913,22 @@ impl ReceivedQueue {
 }
 /// Received addresses can lack what this device needs, and come from another network. For songs that
 /// are here already the usable local ones stay, unless the others are of a connected server. Copies
-/// of a song are matched in order.
+/// of a song are told apart by the picture that this device sends for each, the others by their order.
 fn keep_local_addresses(
     tracks: &mut [Track],
     local: &ap_model::QueueState,
     servers: &[(SourceType, String)],
 ) {
-    let mut known: HashMap<_, Vec<_>> = HashMap::new();
-    for entry in &*local.entries {
-        let copies = known.entry(SongKey::of(&entry.track)).or_default();
-        copies.push(&entry.track);
+    fn copy(track: &Track) -> (SongKey, Option<&str>) {
+        (SongKey::of(track), track.image_url.as_deref())
     }
-    let mut occurrences = HashMap::<_, usize>::new();
-    for track in tracks {
-        let key = SongKey::of(track);
-        let Some(copies) = known.get(&key) else {
+    let known = local.entries.iter().map(|entry| copy(&entry.track));
+    let copies = match_copies(tracks.iter().map(copy), known);
+    for (track, copy) in tracks.iter_mut().zip(copies) {
+        let Some(copy) = copy else {
             continue;
         };
-        let occurrence = occurrences.entry(key).or_default();
-        let known = copies.get(*occurrence).unwrap_or(&copies[0]);
-        *occurrence += 1;
+        let known = &local.entries[copy].track;
         let server = servers.iter().find(|(source, _)| *source == track.source);
         let server = server.map(|(_, address)| address.as_str());
         keep_usable(&mut track.url, known.url.as_deref(), server);

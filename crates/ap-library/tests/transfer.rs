@@ -1561,3 +1561,108 @@ async fn a_picture_that_comes_back_as_it_was_sent_keeps_its_address() {
         assert_eq!(import(received).await, expected, "{known}, {received:?}");
     }
 }
+
+/// The addresses of two copies of a song after another device has changed the playlist. `before` and
+/// `after` name the copies; `sent` is what that device has of them.
+#[tokio::test]
+async fn copies_of_a_song_in_a_playlist_keep_their_own_addresses() {
+    let full = |copy: &str| {
+        (
+            Some(format!("http://home/{copy}.mp3?static=true&proxy=LOCAL")),
+            (!copy.starts_with('-')).then(|| format!("http://home/{copy}.jpg?w=1&proxy=LOCAL")),
+        )
+    };
+    for connected in [false, true] {
+        for policy in [MergePolicy::ReplaceAll, MergePolicy::MergePreferImport] {
+            let (_dir, db) = database().await;
+            let connections = Arc::new(Connections::default());
+            if connected {
+                let mut server = StoredConnection::new(SourceType::Plex);
+                server.server_url = Some("http://home".into());
+                connections.put(server).await.unwrap();
+            }
+            let service = TransferService::new(db.clone(), connections);
+            // Another playlist holds the same song, and has nothing to do with it.
+            let import = async |rows: Vec<(Option<String>, Option<String>)>, policy| {
+                let mut data = sample();
+                data.custom_playlists
+                    .push(p("other", "other", PlaylistType::Standard));
+                let mut other = t("other", "other");
+                (other.url, other.image_url) = full("other");
+                data.playlist_tracks = vec![other];
+                for (i, (url, image_url)) in rows.into_iter().enumerate() {
+                    let mut row = t(&format!("row{i}"), "p");
+                    row.position = i32::try_from(i).unwrap();
+                    (row.url, row.image_url) = (url, image_url);
+                    data.playlist_tracks.push(row);
+                }
+                let import = service.import_data(data, policy, false, "import", true);
+                import.await.unwrap();
+                let rows = service.snapshot().await.unwrap().playlist_tracks;
+                let rows = rows.into_iter().filter(|row| row.playlist_id == "p");
+                rows.map(|row| (row.url, row.image_url)).collect::<Vec<_>>()
+            };
+            for (before, after) in [
+                (&["one", "two"][..], &["two"][..]),
+                (&["one", "two"], &["one"]),
+                (&["one", "two"], &["two", "one"]),
+                (&["one", "two", "three"], &["three", "one"]),
+                (&["one", "two"], &["one", "two"]),
+                (&["-", "two"], &["two", "-"]),
+                (&["-", "two"], &["-", "two"]),
+                (&["one", "-"], &["one", "-"]),
+            ] {
+                let case = format!("{connected} {policy:?} {before:?} {after:?}");
+                db.call(|c| Ok(c.execute_batch("DELETE FROM custom_playlists")?))
+                    .await
+                    .unwrap();
+                let rows = |copies: &[&str]| copies.iter().map(|copy| full(copy)).collect();
+                let stored: Vec<_> = import(rows(before), MergePolicy::ReplaceAll).await;
+                assert_eq!(stored, rows(before), "{case}");
+                let shared: Vec<_> = rows(after)
+                    .into_iter()
+                    .map(|(url, image): (Option<String>, Option<String>)| {
+                        let share = |url: String| {
+                            let url = ap_model::credentials::shareable_url(&url, true);
+                            url.unwrap().into_owned()
+                        };
+                        (url.map(share), image.map(share))
+                    })
+                    .collect();
+                // The same playlist again changes nothing.
+                for _ in 0..2 {
+                    assert_eq!(import(shared.clone(), policy).await, rows(after), "{case}");
+                }
+            }
+            // Pictures that are left out or unknown do not tell the copies apart.
+            let (one, two) = (full("one"), full("two"));
+            let new = "http://home/new.jpg?w=1";
+            let shared = "http://home/two.jpg?w=1";
+            for (received, expected) in [
+                ([None, None], [one.1.clone(), two.1.clone()]),
+                (
+                    [Some("http://elsewhere/x.jpg"); 2],
+                    [one.1.clone(), two.1.clone()],
+                ),
+                // The one that is left over belongs to the other copy.
+                (
+                    [Some(shared), Some(new)],
+                    [
+                        two.1.clone(),
+                        if connected {
+                            Some(new.to_owned())
+                        } else {
+                            one.1.clone()
+                        },
+                    ],
+                ),
+            ] {
+                import(vec![one.clone(), two.clone()], MergePolicy::ReplaceAll).await;
+                let rows = received.map(|image| (None, image.map(str::to_owned)));
+                let images = import(rows.to_vec(), policy).await.into_iter();
+                let images: Vec<_> = images.map(|(_, image)| image).collect();
+                assert_eq!(images, expected, "{connected} {received:?}");
+            }
+        }
+    }
+}

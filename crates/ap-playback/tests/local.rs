@@ -1098,6 +1098,8 @@ struct HungState {
     /// The name and output of everything that was opened, and its "lost" flag.
     outputs: Mutex<Vec<(String, CaptureSink, Arc<AtomicBool>)>>,
     access: Mutex<()>,
+    /// 15 s unless set.
+    patience: Mutex<Option<Duration>>,
 }
 impl HungState {
     fn call<T>(&self, call: Call, action: impl FnOnce() -> T) -> T {
@@ -1176,6 +1178,10 @@ impl AudioSink for HungDevices {
     fn device_access(&self) -> &Mutex<()> {
         &self.0.access
     }
+    fn patience(&self) -> Duration {
+        let patience = *self.0.patience.lock().unwrap();
+        patience.unwrap_or(Duration::from_secs(15))
+    }
 }
 /// Makes calls hang until dropped, also when the test fails.
 struct Block(Arc<HungState>);
@@ -1192,10 +1198,16 @@ impl Drop for Block {
 }
 /// Songs 1 (0.1) and 2 (0.2) of 5 seconds each, for a backend on a sound system that can hang.
 fn on_hung_devices() -> (Arc<LocalBackend>, Arc<HungState>, BackendRun) {
+    on_devices_with_patience(None)
+}
+fn on_devices_with_patience(
+    patience: Option<Duration>,
+) -> (Arc<LocalBackend>, Arc<HungState>, BackendRun) {
     let songs = [3277, 6554].map(|value| file_url(&wav(40_000, 8000, value)));
     let songs = run(&[&songs[0], &songs[1]]);
     let devices = HungDevices::default();
     *devices.0.default.lock().unwrap() = "Speakers".into();
+    *devices.0.patience.lock().unwrap() = patience;
     let backend = LocalBackend::new(
         Arc::new(Resolver),
         Arc::new(Memory::default()),
@@ -1694,5 +1706,178 @@ async fn cached_songs_of_another_connection_to_one_origin_are_not_played() {
         let there = |request: &String| request.starts_with(&format!("GET {path} "));
         assert!(new.iter().all(there), "{new:?}");
         seen = requests.len();
+    }
+}
+
+/// The engine with two songs of 5 seconds on a sound system that can hang.
+async fn engine_on_hung_devices(
+    patience: Duration,
+) -> (ap_playback::Engine, Arc<LocalBackend>, Arc<HungState>) {
+    let (backend, state, _) = on_devices_with_patience(Some(patience));
+    let engine = ap_playback::Engine::spawn(ap_playback::EngineDeps {
+        backends: vec![backend.clone()],
+        persistence: Arc::new(Memory::default()),
+        gate: support::Gate::new(),
+    });
+    engine.await_restored().await;
+    engine.set_volume(100, ChangeOrigin::User);
+    (engine, backend, state)
+}
+async fn shows(engine: &ap_playback::Engine, status: ap_model::PlaybackStateType) {
+    let mut player = engine.player();
+    let shown = player.wait_for(|p| p.status == status);
+    tokio::time::timeout(Duration::from_secs(5), shown)
+        .await
+        .unwrap_or_else(|_| panic!("{status:?} must be shown"))
+        .unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sound_system_that_never_answers_is_an_error() {
+    use ap_model::PlaybackStateType::{Buffering, Error};
+    let user = ChangeOrigin::User;
+    for call in [Call::Open, Call::List, Call::Close] {
+        let (engine, backend, state) = engine_on_hung_devices(Duration::from_millis(300)).await;
+        let songs = songs_with_levels(&[("a", 3277), ("b", 6554)], 40_000);
+        if call == Call::Close {
+            engine.set_queue(songs.clone(), 0, user, true);
+            engine.flush().await;
+            wait_buffered(&backend).await;
+        }
+        let block = Block::new(&state, &[call]);
+        match call {
+            Call::List => {
+                let lister = backend.clone();
+                tokio::task::spawn_blocking(move || lister.output_devices());
+                state.until_hanging(call).await;
+            }
+            Call::Close => backend.stop().await,
+            _ => {}
+        }
+        engine.set_queue(songs, 0, user, true);
+        // The user tries again, also with another song, while the call still hangs.
+        for again in 0..3 {
+            match again {
+                0 => {}
+                1 => engine.play(user),
+                _ => engine.next(),
+            }
+            if again > 0 {
+                shows(&engine, Buffering).await;
+            }
+            shows(&engine, Error).await;
+            let player = engine.player().borrow().clone();
+            assert!(!player.play_requested, "{call:?}");
+            assert!(player.error.is_some_and(|e| !e.is_empty()), "{call:?}");
+            let current = engine.queue().borrow().current().unwrap().track.id.clone();
+            assert_eq!(current, if again < 2 { "a" } else { "b" }, "{call:?}");
+        }
+        // Once the call returns, playing works.
+        drop(block);
+        engine.play(user);
+        engine.flush().await;
+        wait_buffered(&backend).await;
+        let last = state.opened().len() - 1;
+        assert_samples(&state.output(last).pump(800)[80..], 0.2);
+        // Outputs that came too late are closed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state.open.load(Ordering::SeqCst), 1, "{call:?}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_ne!(engine.player().borrow().status, Error, "{call:?}");
+        assert!(!state.overlapped.load(Ordering::SeqCst), "{call:?}");
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_long_silence_while_playing_is_an_error() {
+    let user = ChangeOrigin::User;
+    let failed = |events: &mut tokio::sync::broadcast::Receiver<BackendEvent>| {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| matches!(e, BackendEvent::Error { .. }))
+    };
+    let patience = Duration::from_millis(1200);
+    let long = patience + Duration::from_millis(300);
+    // Paused, for as long as it takes. The time counts from Play, and pausing ends it.
+    let (backend, state, songs) = on_devices_with_patience(Some(patience));
+    let mut events = backend.subscribe();
+    let block = Block::new(&state, &[Call::Open]);
+    backend.load(1, songs.clone(), 0, 0, false, user).await;
+    tokio::time::sleep(long).await;
+    for _ in 0..3 {
+        backend.play(user).await;
+        tokio::time::sleep(patience / 2).await;
+        backend.pause().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!failed(&mut events));
+    // An answer in time.
+    backend.play(user).await;
+    tokio::time::sleep(patience / 3).await;
+    drop(block);
+    wait_buffered(&backend).await;
+    let output = state.output(0);
+    assert_samples(&output.pump(800)[80..], 0.1);
+    // Another device hangs while the present one plays on.
+    let block = Block::new(&state, &[Call::Open]);
+    backend
+        .select_output_device(Some("Headphones".into()))
+        .await;
+    state.until_hanging(Call::Open).await;
+    tokio::time::sleep(long).await;
+    assert_samples(&output.pump(800), 0.1);
+    assert!(!failed(&mut events));
+    // Seeking does not start the time anew.
+    drop(block);
+    wait_buffered(&backend).await;
+    let block = Block::new(&state, &[Call::Open]);
+    backend.load(2, songs, 0, 0, true, user).await;
+    let started = std::time::Instant::now();
+    while !failed(&mut events) {
+        assert!(started.elapsed() < 2 * long, "seeking hides the hang");
+        backend.seek_to(ItemKey::Song(1), 1000).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(started.elapsed() >= patience);
+    drop(block);
+}
+/// The app ends its async runtime and then the process; nothing may wait for the hanging call.
+#[test]
+fn a_hanging_sound_system_does_not_keep_the_app_from_quitting() {
+    for call in [Call::Open, Call::List, Call::Close] {
+        for wait_for_error in [false, true] {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (engine, block) = runtime.block_on(async {
+                let patience = Duration::from_millis(if wait_for_error { 50 } else { 15_000 });
+                let (engine, backend, state) = engine_on_hung_devices(patience).await;
+                let songs = songs_with_levels(&[("a", 3277)], 8000);
+                let user = ChangeOrigin::User;
+                if call == Call::Close {
+                    engine.set_queue(songs.clone(), 0, user, true);
+                    engine.flush().await;
+                    wait_buffered(&backend).await;
+                }
+                let block = Block::new(&state, &[call]);
+                match call {
+                    // The app lists on a thread of its own, too.
+                    Call::List => drop(std::thread::spawn(move || backend.output_devices())),
+                    Call::Close => backend.stop().await,
+                    _ => {}
+                }
+                engine.set_queue(songs, 0, user, true);
+                state.until_hanging(call).await;
+                if wait_for_error {
+                    shows(&engine, ap_model::PlaybackStateType::Error).await;
+                }
+                (engine, block)
+            });
+            let started = std::time::Instant::now();
+            runtime.block_on(async {
+                engine.finish_listening();
+                engine.flush().await;
+            });
+            drop(engine);
+            drop(runtime);
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "{call:?}: {took:?}");
+            drop(block);
+        }
     }
 }

@@ -14,7 +14,7 @@ use ap_model::{
     ColumnPreferences, CustomPlaylist, PlaybackStatus, PlaylistTrack, PlaylistType, RepeatMode,
     SongKey, SongLink, SourceType, UnionPlaylistSource,
     credentials::{
-        is_sent_form, keep_usable, share_in_place, shareable_server, strip_in_place,
+        is_sent_form, keep_usable, match_copies, share_in_place, shareable_server, strip_in_place,
         strip_server_credentials,
     },
     ids::name_uuid_from_bytes,
@@ -916,10 +916,9 @@ fn keep_local_addresses(
     existing: &AnyPlayerStateData,
     servers: &[(SourceType, String)],
 ) {
-    let key = |t: &PlaylistTrack| (t.playlist_id.clone(), t.track_source, t.track_id.clone());
-    let mut known: HashMap<_, Vec<_>> = HashMap::new();
-    for track in &existing.playlist_tracks {
-        known.entry(key(track)).or_default().push(track);
+    fn copy(t: &PlaylistTrack) -> ((&str, SourceType, &str), Option<&str>) {
+        let key = (t.playlist_id.as_str(), t.track_source, t.track_id.as_str());
+        (key, t.image_url.as_deref())
     }
     for playlist in &mut data.custom_playlists {
         let known = existing.custom_playlists.iter();
@@ -931,15 +930,13 @@ fn keep_local_addresses(
             playlist.image_url = Some(known.clone());
         }
     }
-    let mut occurrences = HashMap::<_, usize>::new();
-    for track in &mut data.playlist_tracks {
-        let key = key(track);
-        let Some(copies) = known.get(&key) else {
+    let known = existing.playlist_tracks.iter().map(copy);
+    let copies = match_copies(data.playlist_tracks.iter().map(copy), known);
+    for (track, copy) in data.playlist_tracks.iter_mut().zip(copies) {
+        let Some(copy) = copy else {
             continue;
         };
-        let occurrence = occurrences.entry(key).or_default();
-        let known = copies.get(*occurrence).unwrap_or(&copies[0]);
-        *occurrence += 1;
+        let known = &existing.playlist_tracks[copy];
         let server = servers.iter().find(|(s, _)| *s == track.track_source);
         let server = server.map(|(_, address)| address.as_str());
         keep_usable(&mut track.url, known.url.as_deref(), server);

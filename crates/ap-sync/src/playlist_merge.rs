@@ -6,23 +6,22 @@
 //! | State | Step |
 //! |---|---|
 //! | Both sides hold the same playlists | [`Step::Agreed`] |
-//! | Connecting to an account without playlists | [`Step::Upload`] |
+//! | Connecting to an account without playlists, unless both changed | [`Step::Upload`] |
 //! | Answered for exactly these two: keep local | [`Step::Upload`] |
 //! | Answered for exactly these two: use server | [`Step::Apply`] |
 //! | Answered for exactly these two: not now | [`Step::Paused`] |
 //! | Answered keep local, and the server has what was uploaded then | that is the new base, go on |
-//! | Answered for others | the answer is void, go on as if the question were still open |
+//! | Answered for others | the answer is void, go on |
 //! | The server lost all playlists | [`Step::Ask`] |
 //! | Never agreed, and only addresses of artwork differ | [`Step::Agreed`] |
 //! | Never agreed | [`Step::Apply`] without local playlists, else [`Step::Ask`] |
 //! | Neither side changed since the base | [`Step::Unchanged`] |
 //! | Only one side changed | [`Step::Upload`] or [`Step::Apply`] |
-//! | Both changed | [`Step::Ask`]; without pairs on either side and in the base, and without an open question, a notice or a first upload gives [`Step::Upload`] |
+//! | Both changed | [`Step::Ask`], whatever the occasion and whether there are pairs or not |
 //!
 //! A base of an older version is about addresses with their credentials. Each side that still has the
-//! signature which that version computed has not changed. If neither has, and the addresses of either
-//! side are signed differently now, "both changed" always asks. Every step that settles the playlists
-//! records the base in the present format; until then the old one stays.
+//! signature which that version computed has not changed. Every step that settles the playlists records
+//! the base in the present format; until then the old one stays.
 //!
 //! Connecting asks about all data of an account at once, except where [`agree_if_same`] finds
 //! [`Step::Agreed`].
@@ -101,10 +100,6 @@ impl Remote {
             older: [received, unknown_pairs, stripped],
         }
     }
-    /// Whether older versions signed the addresses of these playlists as this one does.
-    fn signed_alike(&self) -> bool {
-        self.older[0] == self.signature
-    }
     fn is_empty(&self) -> bool {
         self.playlists.as_array().is_some_and(<[_]>::is_empty)
     }
@@ -180,17 +175,6 @@ fn change_addresses(
     }
 }
 
-/// How the server came to be read.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Occasion {
-    /// An update notice or the first try to upload a change: the local edits are recent.
-    pub recent: bool,
-    /// Connecting to an account without data.
-    pub seed: bool,
-    /// A question is on the screen or was put off.
-    pub asking: bool,
-}
-
 pub(crate) struct Decision {
     pub step: Step,
     /// What was compared, after the pair restore.
@@ -238,7 +222,7 @@ pub(crate) fn agree_if_same(
 ) -> Option<Vec<String>> {
     // An error undoes the restore.
     let agreed = in_tx(conn, |conn| {
-        let decision = decide(conn, target, remote, Occasion::default())?;
+        let decision = decide(conn, target, remote, false)?;
         if decision.step == Step::Agreed {
             Ok(decision.warnings)
         } else {
@@ -249,12 +233,13 @@ pub(crate) fn agree_if_same(
 }
 
 /// Restores dropped pairs, decides and records what is settled by that alone. Runs in the caller's
-/// transaction, which must also hold the import for [`Step::Apply`].
+/// transaction, which must also hold the import for [`Step::Apply`]. `seed` when connecting to an
+/// account without data.
 pub(crate) fn decide(
     conn: &Connection,
     target: &str,
     remote: &Remote,
-    occasion: Occasion,
+    seed: bool,
 ) -> ap_store::Result<Decision> {
     in_tx(conn, |conn| {
         let (_, before) = local_playlists(conn)?;
@@ -265,11 +250,15 @@ pub(crate) fn decide(
             local: local_sig,
         };
         let remote_pairs = has_pairs(&remote.playlists);
+        let base = known_base(conn, target, remote, &compared.local)?;
+        let both_changed = base
+            .as_ref()
+            .is_some_and(|b| b.local != compared.local && b.remote != compared.remote);
         let mut answer = None;
         let step = if compared.local == compared.remote || compared.local == remote.rewritten {
             agree(conn, target, &compared, remote_pairs)?;
             Step::Agreed
-        } else if occasion.seed && remote.is_empty() {
+        } else if seed && remote.is_empty() && !both_changed {
             // The base holds even if the first upload needs another try.
             let empty = SyncSignatures {
                 remote: compared.remote.clone(),
@@ -278,7 +267,7 @@ pub(crate) fn decide(
             agree(conn, target, &empty, false)?;
             Step::Upload
         } else {
-            let mut asking = occasion.asking;
+            let mut base = base;
             match sync_state::playlist_answer(conn, target)? {
                 Some((about, given))
                     if about.remote == compared.remote
@@ -296,11 +285,10 @@ pub(crate) fn decide(
                         local: compared.remote.clone(),
                     };
                     agree(conn, target, &arrived, remote_pairs)?;
-                    asking = false;
+                    base = Some(arrived);
                 }
                 Some(_) => {
                     sync_state::clear_playlist_answer(conn, target)?;
-                    asking = true;
                 }
                 None => {}
             }
@@ -309,7 +297,6 @@ pub(crate) fn decide(
                 Some(PlaylistAnswer::UseServer) => Step::Apply,
                 Some(PlaylistAnswer::Dismissed) => Step::Paused,
                 None => {
-                    let (base, comparable) = known_base(conn, target, remote, &compared.local)?;
                     if base.is_none()
                         && let Some(remote) = &remote.as_local
                         && apart_from_artwork(remote) == apart_from_artwork(&local)
@@ -323,16 +310,12 @@ pub(crate) fn decide(
                             warnings,
                         });
                     }
-                    let paired = remote_pairs
-                        || has_pairs(&local)
-                        || sync_state::playlists_base_had_pairs(conn, target)?;
                     merge(
                         !local.as_array().unwrap_or_default().is_empty(),
                         remote.is_empty(),
                         &compared.local,
                         &compared.remote,
                         base.as_ref(),
-                        occasion.recent && comparable && !paired && !asking,
                     )
                 }
             }
@@ -348,29 +331,27 @@ pub(crate) fn decide(
 }
 
 /// The base, with the present signature of each side that has not changed since an older version
-/// recorded it. False when a difference from it can be one of the format alone.
+/// recorded it.
 fn known_base(
     conn: &Connection,
     target: &str,
     remote: &Remote,
     local: &str,
-) -> ap_store::Result<(Option<SyncSignatures>, bool)> {
+) -> ap_store::Result<Option<SyncSignatures>> {
     let Some(mut base) = sync_state::base(conn, SyncDomain::Playlists, target)? else {
-        return Ok((None, true));
+        return Ok(None);
     };
     if remote.older.contains(&base.remote) {
         base.remote.clone_from(&remote.signature);
     }
-    let mut comparable = true;
     if sync_state::playlists_base_is_old(conn, target)? {
         let old = old_playlists_signature_conn(conn)
             .map_err(|error: LibraryError| StoreError::Invalid(error.to_string()))?;
-        comparable = old == local && remote.signed_alike();
         if base.local == old {
             local.clone_into(&mut base.local);
         }
     }
-    Ok((Some(base), comparable))
+    Ok(Some(base))
 }
 
 /// The last rows of the table: compares both sides with the base.
@@ -380,7 +361,6 @@ pub(crate) fn merge(
     local: &str,
     remote: &str,
     base: Option<&SyncSignatures>,
-    local_wins: bool,
 ) -> Step {
     if local_nonempty && remote_empty && base.is_none_or(|b| remote != b.remote) {
         return Step::Ask;
@@ -395,7 +375,7 @@ pub(crate) fn merge(
     match (local != base.local, remote != base.remote) {
         (false, false) => Step::Unchanged,
         (false, true) => Step::Apply,
-        (true, true) if !local_wins => Step::Ask,
-        (true, _) => Step::Upload,
+        (true, false) => Step::Upload,
+        (true, true) => Step::Ask,
     }
 }

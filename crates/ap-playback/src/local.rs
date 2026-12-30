@@ -91,6 +91,11 @@ pub trait AudioSink: Send + Sync + 'static {
         static ACCESS: Mutex<()> = Mutex::new(());
         &ACCESS
     }
+    /// How long a song may wait for the sound system in silence before that is an error. Opening a
+    /// device can take several seconds; some calls never return.
+    fn patience(&self) -> Duration {
+        Duration::from_secs(15)
+    }
 }
 /// CPAL output, default device when selection is None; device loss requests a rebuild.
 #[cfg(not(windows))]
@@ -390,6 +395,7 @@ impl LocalBackend {
         let (events, _) = broadcast::channel(BACKEND_EVENT_CAPACITY);
         let shared = Arc::new(Shared::default());
         let runtime = tokio::runtime::Handle::current();
+        let patience = sink.patience();
         let (devices, replies) = Devices::spawn(sink)?;
         let worker_devices = devices.clone();
         let worker_shared = shared.clone();
@@ -428,6 +434,8 @@ impl LocalBackend {
                     audible: None,
                     loaded: VecDeque::new(),
                     waiting: None,
+                    silent_since: None,
+                    patience,
                     retired: vec![],
                     settled: vec![],
                 };
@@ -954,6 +962,10 @@ struct Worker {
     loaded: VecDeque<(u64, ItemKey)>,
     /// Set until there is an output that may start. Commands apply to it meanwhile.
     waiting: Option<Waiting>,
+    /// Since when the user hears nothing because of that, although the song should play.
+    silent_since: Option<std::time::Instant>,
+    /// See [`AudioSink::patience`].
+    patience: Duration,
     /// Closed outputs whose last callback had not returned. Nothing starts while one is running.
     retired: Vec<Arc<AtomicBool>>,
     /// Who waits for [`Command::Settled`].
@@ -987,6 +999,7 @@ impl Worker {
         self.close_output();
         self.opening = None;
         self.waiting = None;
+        self.silent_since = None;
         self.producer = None;
         self.decoder = None;
         self.messages.clear();
@@ -1231,6 +1244,22 @@ impl Worker {
             });
         }
         Ok(())
+    }
+    /// Fails when the song that should play has waited for too long. An output that is opened after
+    /// that is closed again.
+    fn check_silence(&mut self) -> Result<(), LocalError> {
+        if !self.waiting.as_ref().is_some_and(|waiting| waiting.play) {
+            self.silent_since = None;
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        let since = *self.silent_since.get_or_insert(now);
+        if now.duration_since(since) < self.patience {
+            return Ok(());
+        }
+        Err(LocalError::Output(
+            "The sound system does not respond".into(),
+        ))
     }
     /// Asks for an output on the chosen device. The present one plays on until it is there.
     fn open_output(&mut self) {
@@ -1616,6 +1645,9 @@ impl Worker {
                 && self.waiting.is_some()
                 && let Err(error) = self.start_waiting()
             {
+                self.error(&error);
+            }
+            if let Err(error) = self.check_silence() {
                 self.error(&error);
             }
             if self.opening.is_none() {

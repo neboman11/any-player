@@ -257,8 +257,13 @@ mod tests {
     }
 
     /// Every opened device has an output of its own.
-    #[derive(Clone, Default)]
-    struct Outputs(Arc<Mutex<Vec<CaptureSink>>>, Arc<Mutex<()>>);
+    #[derive(Clone)]
+    struct Outputs(Arc<Mutex<Vec<CaptureSink>>>, Arc<Mutex<()>>, Duration);
+    impl Outputs {
+        fn get(&self, index: usize) -> Option<CaptureSink> {
+            self.0.lock().unwrap().get(index).cloned()
+        }
+    }
     impl AudioSink for Outputs {
         fn devices(&self) -> Result<Vec<String>, LocalError> {
             Ok(vec![])
@@ -276,6 +281,9 @@ mod tests {
         }
         fn device_access(&self) -> &Mutex<()> {
             &self.1
+        }
+        fn patience(&self) -> Duration {
+            self.2
         }
     }
     struct Nothing;
@@ -322,9 +330,19 @@ mod tests {
         samples.iter().any(|s| *s > 0.05)
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_retired_output_never_reads_beside_the_new_one() {
-        let dir = std::env::temp_dir().join(format!("ap-output-test-{}", std::process::id()));
+    /// A break that lasts 10 s plays on an output whose callback was interrupted right after it had
+    /// found itself enabled. The backend has moved to another output meanwhile.
+    struct Interrupted {
+        dir: std::path::PathBuf,
+        key: ItemKey,
+        outputs: Outputs,
+        backend: LocalBackend,
+        old: CaptureSink,
+        resume: mpsc::Sender<()>,
+        callback: std::thread::JoinHandle<Vec<f32>>,
+    }
+    async fn interrupted(name: &str, patience: Duration) -> Interrupted {
+        let dir = std::env::temp_dir().join(format!("ap-output-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("song.wav");
         let spec = hound::WavSpec {
@@ -345,19 +363,17 @@ mod tests {
                 path: path.to_string_lossy().into_owned(),
             }],
         };
-        let outputs = Outputs::default();
+        let outputs = Outputs(Arc::default(), Arc::default(), patience);
         let nothing = Arc::new(Nothing);
         let cache = AudioCache::new(dir.join("cache")).unwrap();
         let sink = Arc::new(outputs.clone());
         let backend = LocalBackend::new(nothing.clone(), nothing, cache, sink).unwrap();
         let user = ChangeOrigin::User;
         backend.load(1, run, 0, 0, true, user).await;
-        let output = |index: usize| outputs.0.lock().unwrap().get(index).cloned();
-        assert!(within(Duration::from_secs(5), || output(0).is_some()).await);
-        let old = output(0).unwrap();
+        assert!(within(Duration::from_secs(5), || outputs.get(0).is_some()).await);
+        let old = outputs.get(0).unwrap();
         assert!(within(Duration::from_secs(5), || sounds(&old.pump(80))).await);
 
-        // The old output is interrupted right after it has found itself enabled.
         let (entered, has_entered) = mpsc::channel();
         let (resume, resumed) = mpsc::channel();
         let device = old.clone();
@@ -367,8 +383,31 @@ mod tests {
         });
         has_entered.recv().unwrap();
         backend.select_output_device(Some("new".into())).await;
-        assert!(within(Duration::from_secs(5), || output(1).is_some()).await);
-        let new = output(1).unwrap();
+        assert!(within(Duration::from_secs(5), || outputs.get(1).is_some()).await);
+        Interrupted {
+            dir,
+            key,
+            outputs,
+            backend,
+            old,
+            resume,
+            callback,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retired_output_never_reads_beside_the_new_one() {
+        let Interrupted {
+            dir,
+            key,
+            outputs,
+            backend,
+            old,
+            resume,
+            callback,
+        } = interrupted("test", Duration::from_secs(15)).await;
+        let user = ChangeOrigin::User;
+        let new = outputs.get(1).unwrap();
         // Commands work meanwhile.
         backend.pause().await;
         backend.seek_to(key.clone(), 2000).await;
@@ -386,5 +425,33 @@ mod tests {
         backend.stop().await;
         drop(backend);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_callback_that_never_returns_is_an_error() {
+        use crate::backend::BackendEvent;
+        let i = interrupted("hang", Duration::from_millis(300)).await;
+        let new = i.outputs.get(1).unwrap();
+        let mut events = i.backend.subscribe();
+        let mut failed = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, BackendEvent::Error { .. }))
+        };
+        assert!(within(Duration::from_secs(5), &mut failed).await);
+        assert!(!sounds(&new.pump(80)));
+        // The user tries again: first in vain, then after it has returned.
+        i.backend.seek_to(i.key.clone(), 2000).await;
+        i.backend.play(ChangeOrigin::User).await;
+        assert!(within(Duration::from_secs(5), &mut failed).await);
+        i.backend.seek_to(i.key, 2000).await;
+        i.backend.play(ChangeOrigin::User).await;
+        i.resume.send(()).unwrap();
+        assert!(!sounds(&i.callback.join().unwrap()));
+        let last = || i.outputs.0.lock().unwrap().last().cloned().unwrap();
+        assert!(within(Duration::from_secs(5), || sounds(&last().pump(80))).await);
+        assert!(!failed());
+        i.backend.stop().await;
+        drop(i.backend);
+        let _ = std::fs::remove_dir_all(i.dir);
     }
 }

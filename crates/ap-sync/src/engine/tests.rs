@@ -423,28 +423,27 @@ fn merge_matrix() {
         remote: "old".into(),
         local: "old".into(),
     };
-    for (local, remote, realtime, expected) in [
-        ("old", "old", false, Step::Unchanged),
-        ("new", "old", false, Step::Upload),
-        ("old", "new", false, Step::Apply),
-        ("new", "new", false, Step::Ask),
-        ("new", "new", true, Step::Upload),
+    for (local, remote, expected) in [
+        ("old", "old", Step::Unchanged),
+        ("new", "old", Step::Upload),
+        ("old", "new", Step::Apply),
+        ("new", "new", Step::Ask),
     ] {
         assert_eq!(
-            playlist_merge::merge(true, false, local, remote, Some(&base), realtime),
+            playlist_merge::merge(true, false, local, remote, Some(&base)),
             expected
         );
     }
     assert_eq!(
-        playlist_merge::merge(true, true, "old", "empty", Some(&base), true),
+        playlist_merge::merge(true, true, "old", "empty", Some(&base)),
         Step::Ask
     );
     assert_eq!(
-        playlist_merge::merge(true, false, "a", "b", None, false),
+        playlist_merge::merge(true, false, "a", "b", None),
         Step::Ask
     );
     assert_eq!(
-        playlist_merge::merge(false, false, "empty", "b", None, false),
+        playlist_merge::merge(false, false, "empty", "b", None),
         Step::Apply
     );
 }
@@ -2137,7 +2136,7 @@ async fn playlist_write_conflict_reconciles_after_backoff_without_overwriting_pa
 }
 
 #[tokio::test]
-async fn unpaired_playlist_conflict_keeps_local_and_devices_do_not_echo() {
+async fn unpaired_playlist_conflict_asks_and_devices_do_not_echo() {
     let mut rig = Rig::synced_playlists().await;
     let mut other = Rig::synced_playlists().await;
     rig.rename("Desktop").await;
@@ -2150,7 +2149,9 @@ async fn unpaired_playlist_conflict_keeps_local_and_devices_do_not_echo() {
     let phone = json(&other.server.0.snapshot.lock().unwrap());
     rig.snapshot(&phone);
     rig.upload_playlists().await;
-    assert!(!rig.actor.state.borrow().playlist_confirmation_required);
+    assert!(rig.asked());
+    assert_eq!(rig.pushed_playlists(), []);
+    rig.answer(true).await;
     assert_eq!(
         rig.pushed_playlists(),
         [("Desktop".into(), JsonElement::Null)]
@@ -2283,14 +2284,17 @@ async fn unpaired_conflict_after_a_failed_upload_or_at_startup_still_asks() {
 }
 
 #[tokio::test]
-async fn unpaired_version_conflict_is_decided_like_a_first_upload() {
+async fn unpaired_version_conflict_asks() {
     let mut rig = Rig::synced_playlists().await;
     rig.rename("Desktop").await;
     *rig.server.0.playlist_put_race.lock().unwrap() =
         Some(playlists_snapshot(2, playlists_payload("Phone", &[])));
     rig.upload_playlists().await;
     rig.upload_playlists().await;
-    assert!(!rig.actor.state.borrow().playlist_confirmation_required);
+    assert!(rig.asked());
+    let server = json(&rig.server.0.snapshot.lock().unwrap());
+    assert_eq!(name_and_pairs(field(&server, "playlists")).0, "Phone");
+    rig.answer(true).await;
     let server = json(&rig.server.0.snapshot.lock().unwrap());
     assert_eq!(name_and_pairs(field(&server, "playlists")).0, "Desktop");
     assert_eq!(field(&server, "version").as_long_lenient(), Some(3));
@@ -2810,50 +2814,37 @@ type Answered<'a> = Option<(PlaylistAnswer, &'a str, &'a str)>;
 async fn playlist_decision_table() {
     use PlaylistAnswer::{Dismissed, KeepLocal, UseServer};
     let (none, link): (&[_], &[_]) = (&[], &[("a", "b")]);
-    // Name, base, local, remote, answer, occasion and what must happen.
-    let quiet = Occasion::default();
-    let recent = Occasion {
-        recent: true,
-        ..quiet
-    };
-    let asking = Occasion {
-        asking: true,
-        ..recent
-    };
-    let seed = Occasion {
-        seed: true,
-        ..recent
-    };
+    // Name, base, local, remote, answer, whether connecting to an account without data, and what
+    // must happen.
     #[rustfmt::skip]
-    let cases: &[(&str, Side<'_>, Side<'_>, Side<'_>, Answered<'_>, Occasion, Step)] = &[
-        ("same", Some(("B", none)), Some(("X", none)), Some(("X", none)), None, quiet, Step::Agreed),
-        ("same, never agreed", None, Some(("X", link)), Some(("X", link)), None, quiet, Step::Agreed),
-        ("same while asking", Some(("B", none)), Some(("X", none)), Some(("X", none)), None, asking, Step::Agreed),
-        ("same as base while asking", Some(("B", none)), Some(("B", none)), Some(("B", none)), None, asking, Step::Agreed),
-        ("same, dismissed", Some(("B", none)), Some(("X", none)), Some(("X", none)), Some((Dismissed, "X", "Y")), quiet, Step::Agreed),
-        ("connect to empty", None, Some(("L", none)), None, None, seed, Step::Upload),
-        ("answered local", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((KeepLocal, "L", "R")), quiet, Step::Upload),
-        ("answered server", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((UseServer, "L", "R")), quiet, Step::Apply),
-        ("dismissed", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((Dismissed, "L", "R")), recent, Step::Paused),
-        ("answered local, never agreed", None, Some(("L", none)), Some(("R", none)), Some((KeepLocal, "L", "R")), quiet, Step::Upload),
-        ("answered local, server empty", Some(("B", none)), Some(("L", none)), None, Some((KeepLocal, "L", "")), quiet, Step::Upload),
-        ("upload arrived, edited since", Some(("B", none)), Some(("L2", none)), Some(("L", none)), Some((KeepLocal, "L", "R")), quiet, Step::Upload),
-        ("server changed since the answer", Some(("B", none)), Some(("L", none)), Some(("R2", none)), Some((KeepLocal, "L", "R")), recent, Step::Ask),
-        ("edited since the answer", Some(("B", none)), Some(("L2", none)), Some(("R", none)), Some((UseServer, "L", "R")), recent, Step::Ask),
-        ("changed since the dismissal", Some(("B", none)), Some(("L", none)), Some(("R2", none)), Some((Dismissed, "L", "R")), recent, Step::Ask),
-        ("server back to the base", Some(("B", none)), Some(("L", none)), Some(("B", none)), Some((Dismissed, "L", "R")), quiet, Step::Upload),
-        ("server lost all", Some(("B", none)), Some(("B", none)), None, None, recent, Step::Ask),
-        ("never agreed", None, Some(("L", none)), Some(("R", none)), None, recent, Step::Ask),
-        ("nothing here yet", None, None, Some(("R", none)), None, quiet, Step::Apply),
-        ("unchanged", Some(("B", none)), Some(("B", none)), Some(("B", none)), None, quiet, Step::Agreed),
-        ("local edit", Some(("B", none)), Some(("L", none)), Some(("B", none)), None, quiet, Step::Upload),
-        ("remote edit", Some(("B", none)), Some(("B", none)), Some(("R", link)), None, recent, Step::Apply),
-        ("both, old local edit", Some(("B", none)), Some(("L", none)), Some(("R", none)), None, quiet, Step::Ask),
-        ("both, recent", Some(("B", none)), Some(("L", none)), Some(("R", none)), None, recent, Step::Upload),
-        ("both while asking", Some(("B", none)), Some(("L", none)), Some(("R", none)), None, asking, Step::Ask),
-        ("both, remote pairs", Some(("B", none)), Some(("L", none)), Some(("R", link)), None, recent, Step::Ask),
-        ("both, local pairs", Some(("B", none)), Some(("L", link)), Some(("R", none)), None, recent, Step::Ask),
-        ("both, base pairs", Some(("B", link)), Some(("L", none)), Some(("R", none)), None, recent, Step::Ask),
+    let cases: &[(&str, Side<'_>, Side<'_>, Side<'_>, Answered<'_>, bool, Step)] = &[
+        ("same", Some(("B", none)), Some(("X", none)), Some(("X", none)), None, false, Step::Agreed),
+        ("same, never agreed", None, Some(("X", link)), Some(("X", link)), None, false, Step::Agreed),
+        ("same as base", Some(("B", none)), Some(("B", none)), Some(("B", none)), None, false, Step::Agreed),
+        ("same, dismissed", Some(("B", none)), Some(("X", none)), Some(("X", none)), Some((Dismissed, "X", "Y")), false, Step::Agreed),
+        ("connect to empty", None, Some(("L", none)), None, None, true, Step::Upload),
+        ("connect to emptied", Some(("B", none)), Some(("B", none)), None, None, true, Step::Upload),
+        ("connect to emptied, edited", Some(("B", none)), Some(("L", none)), None, None, true, Step::Ask),
+        ("answered local", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((KeepLocal, "L", "R")), false, Step::Upload),
+        ("answered server", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((UseServer, "L", "R")), false, Step::Apply),
+        ("dismissed", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((Dismissed, "L", "R")), false, Step::Paused),
+        ("answered local, never agreed", None, Some(("L", none)), Some(("R", none)), Some((KeepLocal, "L", "R")), false, Step::Upload),
+        ("answered local, server empty", Some(("B", none)), Some(("L", none)), None, Some((KeepLocal, "L", "")), false, Step::Upload),
+        ("upload arrived, edited since", Some(("B", none)), Some(("L2", none)), Some(("L", none)), Some((KeepLocal, "L", "R")), false, Step::Upload),
+        ("server changed since the answer", Some(("B", none)), Some(("L", none)), Some(("R2", none)), Some((KeepLocal, "L", "R")), false, Step::Ask),
+        ("edited since the answer", Some(("B", none)), Some(("L2", none)), Some(("R", none)), Some((UseServer, "L", "R")), false, Step::Ask),
+        ("changed since the dismissal", Some(("B", none)), Some(("L", none)), Some(("R2", none)), Some((Dismissed, "L", "R")), false, Step::Ask),
+        ("server back to the base", Some(("B", none)), Some(("L", none)), Some(("B", none)), Some((Dismissed, "L", "R")), false, Step::Upload),
+        ("server lost all", Some(("B", none)), Some(("B", none)), None, None, false, Step::Ask),
+        ("never agreed", None, Some(("L", none)), Some(("R", none)), None, false, Step::Ask),
+        ("nothing here yet", None, None, Some(("R", none)), None, false, Step::Apply),
+        ("unchanged", Some(("B", none)), Some(("B", none)), Some(("B", none)), None, false, Step::Agreed),
+        ("local edit", Some(("B", none)), Some(("L", none)), Some(("B", none)), None, false, Step::Upload),
+        ("remote edit", Some(("B", none)), Some(("B", none)), Some(("R", link)), None, false, Step::Apply),
+        ("both", Some(("B", none)), Some(("L", none)), Some(("R", none)), None, false, Step::Ask),
+        ("both, remote pairs", Some(("B", none)), Some(("L", none)), Some(("R", link)), None, false, Step::Ask),
+        ("both, local pairs", Some(("B", none)), Some(("L", link)), Some(("R", none)), None, false, Step::Ask),
+        ("both, base pairs", Some(("B", link)), Some(("L", none)), Some(("R", none)), None, false, Step::Ask),
     ];
     let rig = Rig::playlists().await;
     let key = rig.target.key();
@@ -2864,7 +2855,7 @@ async fn playlist_decision_table() {
             json(&payload.replace(r#","is_distinct":false"#, ""))
         })
     };
-    for (name, base, local, remote, answer, occasion, expected) in cases {
+    for (name, base, local, remote, answer, seed, expected) in cases {
         let signature = |side: Side<'_>| signatures::playlists(Some(&payload(side)));
         let (local_json, remote) = (payload(*local), payload(*remote));
         let named =
@@ -2884,7 +2875,7 @@ async fn playlist_decision_table() {
             };
             (base, !pairs.is_empty())
         });
-        let (key, occasion) = (key.clone(), *occasion);
+        let (key, seed) = (key.clone(), *seed);
         let remote = Remote::of(&object([("playlists", remote)]));
         let expected_local = signatures::playlists(Some(&local_json));
         let (step, compared, left) = rig
@@ -2901,7 +2892,7 @@ async fn playlist_decision_table() {
                 if let Some((about, answer)) = &answer {
                     sync_state::set_playlist_answer(c, &key, about, *answer)?;
                 }
-                let decision = playlist_merge::decide(c, &key, &remote, occasion)?;
+                let decision = playlist_merge::decide(c, &key, &remote, seed)?;
                 let left = sync_state::playlist_answer(c, &key)?;
                 assert_eq!(left.map(|(_, a)| a), decision.answer);
                 Ok((decision.step, decision.compared, decision.answer))
@@ -3493,6 +3484,99 @@ async fn copies_of_a_song_keep_their_own_picture() {
         assert_eq!(rig.queue_state(), before);
     }
 }
+/// The queue was edited on another device, which has only the shared form of the addresses.
+#[tokio::test]
+async fn copies_of_a_song_keep_their_own_picture_when_they_move() {
+    let copy = |host: &str| Track {
+        image_url: (!host.is_empty()).then(|| format!("http://{host}/a.jpg?w=1&proxy=LOCAL")),
+        ..song("a")
+    };
+    for connected in [false, true] {
+        // The hosts of the pictures before and after each edit. "" has none.
+        for (before, after) in [
+            (&["one", "two"][..], &["two"][..]),
+            (&["one", "two"], &["one"]),
+            (&["one", "two"], &["two", "one"]),
+            (&["one", "two", "three"], &["three", "one"]),
+            (&["one", "two", "one"], &["two", "one", "one"]),
+            (&["", "two"], &["two", ""]),
+            (&["", "two"], &["two"]),
+            (&["", "two"], &[""]),
+            (&["one", ""], &["", "one"]),
+        ] {
+            let case = format!("{connected} {before:?} {after:?}");
+            let mut rig = Rig::new(domains()).await;
+            if connected {
+                let mut server = StoredConnection::new(SourceType::Jellyfin);
+                server.server_url = Some("http://home".into());
+                rig.connections.put(server).await.unwrap();
+            }
+            let engine = rig.actor.deps.engine.clone();
+            // And back again, which starts from what the first edit left.
+            for (from, to) in [(before, after), (after, before)] {
+                if from.len() < to.len() {
+                    continue;
+                }
+                let queue = from.iter().map(|host| copy(host)).collect();
+                engine.set_queue(queue, 0, ChangeOrigin::User, false);
+                engine.flush().await;
+                let expected: Vec<_> = to.iter().map(|host| copy(host)).collect();
+                let sent: Vec<_> = expected.iter().map(|t| t.for_sharing()).collect();
+                let received = json(&format!(
+                    r#"{{"current_track":{},"queue":{},"state":"paused"}}"#,
+                    serde_json::to_string(&sent[0]).unwrap(),
+                    serde_json::to_string(&sent).unwrap()
+                ));
+                // The same message again changes nothing.
+                for _ in 0..2 {
+                    assert!(rig.actor.apply_app(&received, false).await.unwrap());
+                    let queue = rig.queue_state();
+                    let tracks = queue.entries.iter().map(|e| e.track.clone());
+                    assert_eq!(tracks.collect::<Vec<_>>(), expected, "{case}");
+                }
+            }
+        }
+    }
+}
+/// A device that leaves pictures out, or has its own, does not tell which copy is which.
+#[tokio::test]
+async fn copies_of_a_song_without_a_known_picture_are_matched_in_order() {
+    let mut rig = Rig::new(domains()).await;
+    let copy = |image: Option<&str>| Track {
+        image_url: image.map(str::to_owned),
+        ..song("a")
+    };
+    let (one, two) = (Some("http://one/a.jpg"), Some("http://two/a.jpg"));
+    let other = Some("http://other/a.jpg");
+    for (local, received, expected) in [
+        ([one, two], &[None, None][..], &[one, two][..]),
+        ([one, None], &[None, None], &[one, None]),
+        ([None, two], &[None, None], &[None, two]),
+        ([one, two], &[None], &[one]),
+        ([one, None], &[None], &[one]),
+        ([one, two], &[other, other], &[one, two]),
+        ([one, two], &[other, one], &[two, one]),
+        ([one, two], &[one, two, other], &[one, two, one]),
+    ] {
+        let engine = rig.actor.deps.engine.clone();
+        engine.set_queue(local.map(copy).to_vec(), 0, ChangeOrigin::User, false);
+        engine.flush().await;
+        let sent: Vec<_> = received.iter().copied().map(copy).collect();
+        let state = json(&format!(
+            r#"{{"current_track":{},"queue":{},"state":"paused"}}"#,
+            serde_json::to_string(&sent[0]).unwrap(),
+            serde_json::to_string(&sent).unwrap()
+        ));
+        assert!(rig.actor.apply_app(&state, false).await.unwrap());
+        let queue = rig.queue_state();
+        let images = queue.entries.iter().map(|e| e.track.image_url.as_deref());
+        assert_eq!(
+            images.collect::<Vec<_>>(),
+            expected,
+            "{local:?} {received:?}"
+        );
+    }
+}
 #[tokio::test]
 async fn playlists_that_come_back_as_they_were_sent_keep_their_addresses() {
     let mut rig = Rig::synced_playlists().await;
@@ -3520,6 +3604,64 @@ async fn playlists_that_come_back_as_they_were_sent_keep_their_addresses() {
     let data = rig.actor.deps.transfer.snapshot().await.unwrap();
     let cover = data.custom_playlists[0].image_url.as_deref();
     assert_eq!(cover, Some("http://home/p.jpg?w=1&proxy=S"));
+}
+/// The phone removes the first of two copies of a song, or swaps them.
+#[tokio::test]
+async fn copies_of_a_song_in_an_edited_playlist_keep_their_addresses() {
+    for connected in [false, true] {
+        for swap in [false, true] {
+            let case = format!("{connected} {swap}");
+            let mut rig = Rig::synced_playlists().await;
+            if connected {
+                let mut server = StoredConnection::new(SourceType::Jellyfin);
+                server.server_url = Some("http://home".into());
+                rig.connections.put(server).await.unwrap();
+            }
+            rig.sql(
+                "UPDATE playlist_tracks SET track_id='a', title='a',
+                     url='http://home/' || position || '?proxy=LOCAL',
+                     image_url='http://home/' || position || '.jpg?w=1&proxy=LOCAL';
+                 DELETE FROM playlist_tracks WHERE position = 2;",
+            )
+            .await;
+            let before = rig.stored_addresses().await;
+            rig.upload_playlists().await;
+            let sent = rig.pushes("playlists").pop().expect("an upload");
+            let sent = field(&sent, "data").clone();
+            // The echo of that changes nothing.
+            rig.snapshot(playlists_snapshot(8, sent.clone()));
+            rig.receive_playlists(8).await;
+            rig.go_on().await;
+            assert_eq!(rig.stored_addresses().await, before, "{case}");
+            assert_eq!(rig.pushes("playlists").len(), 1, "{case}");
+            assert!(!rig.asked(), "{case}");
+
+            let mut playlists: serde_json::Value = serde_json::from_str(&sent.to_string()).unwrap();
+            let rows = playlists[0]["tracks"].as_array_mut().unwrap();
+            let mut expected = before;
+            if swap {
+                rows.reverse();
+                expected.reverse();
+            } else {
+                rows.remove(0);
+                expected.remove(0);
+            }
+            for (i, row) in rows.iter_mut().enumerate() {
+                row["position"] = i.into();
+            }
+            rig.snapshot(playlists_snapshot(20, json(&playlists.to_string())));
+            rig.receive_playlists(20).await;
+            assert_eq!(rig.stored_addresses().await, expected, "{case}");
+            // That is nothing to send back or to ask about.
+            let agreed = rig.playlists_base().await;
+            assert_eq!(agreed.local, agreed.remote, "{case}");
+            rig.go_on().await;
+            assert_eq!(rig.stored_addresses().await, expected, "{case}");
+            assert_eq!(rig.playlists_base().await, agreed, "{case}");
+            assert_eq!(rig.pushes("playlists").len(), 1, "{case}");
+            assert!(!rig.asked(), "{case}");
+        }
+    }
 }
 #[tokio::test]
 async fn no_request_contains_a_password_in_an_unusual_spelling() {
@@ -3961,9 +4103,9 @@ async fn after_an_upgrade_a_new_picture_is_still_noticed() {
         }
     }
 }
-/// Without addresses that were signed differently the first occasion decides as it always did.
+/// Also without addresses that were signed differently.
 #[tokio::test]
-async fn after_an_upgrade_playlists_without_logins_behave_as_before() {
+async fn after_an_upgrade_edits_on_both_sides_ask_without_logins_too() {
     for old in OLD_VERSIONS {
         for first in FIRSTS {
             let case = format!("{old:?} {first:?}");
@@ -3971,10 +4113,8 @@ async fn after_an_upgrade_playlists_without_logins_behave_as_before() {
             let pairs: &[_] = if old.paired { &SENT_PAIRS } else { &[] };
             let phone = playlists_snapshot(2, playlists_payload("Phone", pairs));
             rig.first(first, &phone, Some("Desktop")).await;
-            let asks = old.paired || matches!(first, First::Start | First::Reconnect);
-            assert_eq!(rig.asked(), asks, "{case}");
-            let pushed = &[named("Desktop", false)][..usize::from(!asks)];
-            assert_eq!(rig.pushed_playlists(), pushed, "{case}");
+            assert!(rig.asked(), "{case}");
+            assert_eq!(rig.pushed_playlists(), [], "{case}");
         }
     }
 }
@@ -4116,6 +4256,112 @@ async fn after_an_upgrade_a_removed_picture_does_not_hide_the_old_agreement() {
                 [named("Base", false)][..uploads],
                 "{case}"
             );
+        }
+    }
+}
+
+/// Whatever reads the server first: edits on both sides ask, also without pairs, and again for the
+/// next ones.
+#[tokio::test]
+async fn unpaired_edits_on_both_sides_always_ask() {
+    let playlists = |name: &str| playlists_payload(name, &[]);
+    for first in FIRSTS {
+        for keep_local in [true, false] {
+            for restart in [false, true] {
+                let case = format!("{first:?} {keep_local} {restart}");
+                let mut rig = Rig::synced_playlists().await;
+                for round in 1..3 {
+                    let (desktop, phone) = (format!("Desktop {round}"), format!("Phone {round}"));
+                    rig.restart();
+                    let pushed = rig.pushed_playlists().len();
+                    let server = json(&rig.server.0.snapshot.lock().unwrap());
+                    let version = field(&server, "version").as_long_lenient().unwrap() + 1;
+                    let remote = playlists_snapshot(version, playlists(&phone));
+                    rig.first(first, &remote, Some(&desktop)).await;
+                    assert!(rig.asked(), "{case}");
+                    let question = rig.question();
+                    rig.upload_playlists().await;
+                    rig.receive_playlists(version + 1).await;
+                    assert_eq!(rig.question(), question, "{case}");
+                    if restart {
+                        rig.restart();
+                        rig.first(first, &remote, None).await;
+                        assert!(rig.asked(), "{case}");
+                    }
+                    assert_eq!(rig.pushed_playlists().len(), pushed, "{case}");
+                    assert_eq!(rig.local().await, named(&desktop, false), "{case}");
+                    rig.answer(keep_local).await;
+                    rig.go_on().await;
+                    assert!(!rig.asked(), "{case}");
+                    let kept = if keep_local { &desktop } else { &phone };
+                    assert_eq!(rig.local().await, named(kept, false), "{case}");
+                    let sent = rig.pushed_playlists().split_off(pushed);
+                    let uploads = usize::from(keep_local);
+                    assert_eq!(sent, [named(&desktop, false)][..uploads], "{case}");
+                }
+            }
+        }
+        // One edit, or the same one on both sides, asks nothing.
+        for (desktop, phone) in [
+            (None, Some("Phone")),
+            (Some("Desktop"), None),
+            (Some("Same"), Some("Same")),
+        ] {
+            let case = format!("{first:?} {desktop:?} {phone:?}");
+            let mut rig = Rig::synced_playlists().await;
+            rig.restart();
+            let edit = if desktop == phone {
+                rig.rename("Same").await;
+                None
+            } else {
+                desktop
+            };
+            let remote = match phone {
+                None => playlists_snapshot(1, playlists("Base")),
+                Some("Same") => playlists_snapshot(2, rig.local_playlists().await),
+                Some(name) => playlists_snapshot(2, playlists(name)),
+            };
+            rig.first(first, &remote, edit).await;
+            rig.go_on().await;
+            assert!(!rig.asked(), "{case}");
+            let kept = named(desktop.or(phone).unwrap(), false);
+            assert_eq!(rig.local().await, kept, "{case}");
+            let uploads = usize::from(phone.is_none());
+            assert_eq!(rig.pushed_playlists(), [kept][..uploads], "{case}");
+        }
+    }
+}
+/// Connecting uploads to an account without playlists, but not over a deletion of all of them that
+/// has met an edit here.
+#[tokio::test]
+async fn connecting_again_asks_when_the_server_lost_the_playlists_that_were_edited_here() {
+    for edited in [true, false] {
+        for keep_local in [true, false] {
+            let case = format!("{edited} {keep_local}");
+            let mut rig = Rig::synced_playlists().await;
+            if edited {
+                rig.rename("Desktop").await;
+            }
+            let name = if edited { "Desktop" } else { "Base" };
+            rig.snapshot(playlists_snapshot(2, json("[]")));
+            rig.actor.command(Command::Connect).await.unwrap();
+            assert_eq!(rig.asked(), edited, "{case}");
+            assert_eq!(rig.local().await, named(name, false), "{case}");
+            if edited {
+                assert_eq!(rig.status(), PAUSED);
+                assert_eq!(rig.pushed_playlists(), [], "{case}");
+                rig.actor.command(Command::Connect).await.unwrap();
+                assert_eq!(rig.pushed_playlists(), [], "{case}");
+                assert!(rig.asked(), "{case}");
+                rig.answer(keep_local).await;
+                assert!(!rig.asked(), "{case}");
+            }
+            if edited && !keep_local {
+                assert_eq!(rig.pushed_playlists(), [], "{case}");
+                assert_eq!(rig.local_playlists().await, json("[]"), "{case}");
+            } else {
+                assert_eq!(rig.pushed_playlists(), [named(name, false)], "{case}");
+            }
         }
     }
 }

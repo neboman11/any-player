@@ -6,9 +6,11 @@
 //! to be harmless ([`shareable_url`]).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::Hash;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use url::{ParseError, Url};
+use url::{ParseError, Position, Url};
 
 use crate::enums::SourceType;
 use crate::models::Track;
@@ -41,7 +43,7 @@ pub fn strip_url_credentials(url: &str) -> Cow<'_, str> {
         Some((path, query)) => (path, Some(query)),
         None => (address, None),
     };
-    let base = strip_user_info(path);
+    let base = strip_user_info(url, path.len());
     let params: Vec<Option<Cow<'_, str>>> = query
         .into_iter()
         .flat_map(|query| query.split('&'))
@@ -57,6 +59,9 @@ pub fn strip_url_credentials(url: &str) -> Cow<'_, str> {
         clean.push(separator);
         clean.push_str(param);
         separator = '&';
+    }
+    if separator == '?' && query.is_some() && fragment.is_empty() {
+        keep_spaces_at_end(&mut clean);
     }
     clean.push_str(fragment);
     Cow::Owned(clean)
@@ -121,7 +126,7 @@ pub fn shareable_url(url: &str, media_server: bool) -> Option<Cow<'_, str>> {
     if !is_clear(path) {
         return None;
     }
-    let base = strip_user_info(path);
+    let base = strip_user_info(url, path.len());
     if matches!(base, Cow::Owned(_)) && !media_server {
         return None;
     }
@@ -155,6 +160,9 @@ pub fn shareable_url(url: &str, media_server: bool) -> Option<Cow<'_, str>> {
             clean.push('=');
             clean.extend(utf8_percent_encode(&nested, VALUE));
         }
+    }
+    if separator == '?' && path.len() < url.len() {
+        keep_spaces_at_end(&mut clean);
     }
     Some(if clean == url {
         Cow::Borrowed(url)
@@ -244,10 +252,51 @@ pub fn keep_usable(received: &mut Option<String>, known: Option<&str>, server: O
     }
 }
 
+/// For each of the `received` songs, given by key and picture, the position of its copy among the
+/// `known` ones. Copies of a song are told apart by the picture that this device sends for each, the
+/// others by their order. Those that are too many count as the first copy.
+pub fn match_copies<'a, K: Eq + Hash>(
+    received: impl Iterator<Item = (K, Option<&'a str>)>,
+    known: impl Iterator<Item = (K, Option<&'a str>)>,
+) -> Vec<Option<usize>> {
+    // Each copy with whether it has been found.
+    let mut copies: HashMap<_, Vec<_>> = HashMap::new();
+    for (i, (key, picture)) in known.enumerate() {
+        copies.entry(key).or_default().push((i, picture, false));
+    }
+    let received: Vec<_> = received.collect();
+    let mut found = vec![None; received.len()];
+    for by_picture in [true, false] {
+        for ((key, picture), found) in received.iter().zip(&mut found) {
+            if found.is_some() || (by_picture && picture.is_none()) {
+                continue;
+            }
+            let Some(copies) = copies.get_mut(key) else {
+                continue;
+            };
+            if by_picture && copies.len() == 1 {
+                continue;
+            }
+            let first = copies[0].0;
+            let free = copies.iter_mut().find(|(_, known, taken)| {
+                !taken && (!by_picture || known.is_some_and(|known| is_sent_form(*picture, known)))
+            });
+            if let Some((i, _, taken)) = free {
+                *taken = true;
+                *found = Some(*i);
+            } else if !by_picture {
+                *found = Some(first);
+            }
+        }
+    }
+    found
+}
+
 /// The address of a server without `user:password@`, query and fragment, none of which it needs.
 #[must_use]
 pub fn strip_server_credentials(url: &str) -> Cow<'_, str> {
-    strip_user_info(&url[..url.find(['?', '#']).unwrap_or(url.len())])
+    let address = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+    strip_user_info(address, address.len())
 }
 
 /// The address of a server as it may leave this device; `None` when nobody can tell whether it
@@ -255,30 +304,46 @@ pub fn strip_server_credentials(url: &str) -> Cow<'_, str> {
 #[must_use]
 pub fn shareable_server(url: &str) -> Option<Cow<'_, str>> {
     let address = &url[..url.find(['?', '#']).unwrap_or(url.len())];
-    is_clear(address).then(|| strip_user_info(address))
+    is_clear(address).then(|| strip_user_info(address, address.len()))
 }
 
-/// `address` ends before the query.
-fn strip_user_info(address: &str) -> Cow<'_, str> {
+/// `url` up to `end`, where the query or the fragment begins if there is one.
+fn strip_user_info(url: &str, end: usize) -> Cow<'_, str> {
+    let (address, rest) = url.split_at(end);
     if !address.contains('@') {
         return Cow::Borrowed(address);
     }
     let start = address.find("://").map_or(0, |scheme| scheme + 3);
-    let rest = &address[start..];
-    let authority = &rest[..rest.find(['/', '\\']).unwrap_or(rest.len())];
+    let authority = &address[start..];
+    let authority = &authority[..authority.find(['/', '\\']).unwrap_or(authority.len())];
     let clean = match authority.rfind('@').filter(|_| start > 0) {
-        Some(at) => Cow::Owned(format!("{}{}", &address[..start], &rest[at + 1..])),
+        Some(at) => Cow::Owned(format!(
+            "{}{}",
+            &address[..start],
+            &address[start + at + 1..]
+        )),
         None => Cow::Borrowed(address),
     };
-    // The parser for requests takes other spellings, too: `http:\\me:pw@host`.
-    match Url::parse(&clean) {
+    // The parser for requests takes other spellings, too: `http:\\me:pw@host`. It must see the whole
+    // address, because it drops spaces at the end. Without the rest it can still find a user name in
+    // one that nobody can request.
+    let parsed = Url::parse(&format!("{clean}{rest}")).or_else(|_| Url::parse(&clean));
+    match parsed {
         Ok(mut url) if !url.username().is_empty() || url.password().is_some() => {
             // Neither fails for an address that has them.
             let _ = url.set_username("");
             let _ = url.set_password(None);
-            Cow::Owned(url.into())
+            Cow::Owned(url[..Position::AfterPath].to_owned())
         }
         _ => clean,
+    }
+}
+
+/// Ends `address`, which has lost its query or fragment, with an empty query if there are spaces
+/// before it. The parser for requests would drop them now, but took them for a part of the path.
+fn keep_spaces_at_end(address: &mut String) {
+    if address.ends_with(|c| c <= ' ') {
+        address.push('?');
     }
 }
 
@@ -492,6 +557,109 @@ mod tests {
         ] {
             assert_eq!(shareable_url(address, true).as_deref(), of_server);
             assert_eq!(shareable_url(address, false), None, "{address}");
+        }
+    }
+
+    /// A request cuts off spaces at the end of an address, but not those before the query.
+    #[test]
+    fn the_path_that_is_requested_stays_the_same() {
+        let path = |url: &str| Url::parse(url).unwrap().path().to_owned();
+        let server = Url::parse("http://h/jf/").unwrap();
+        for start in [
+            "http://h",
+            "http://me:LOGIN@h",
+            "http:/me:LOGIN@h",
+            "http:\\\\me:LOGIN@h",
+            "ftp:/me:LOGIN@h",
+            " http:///me:LOGIN@h",
+        ] {
+            for end in [
+                "/art ",
+                "/art  ",
+                "/art \t",
+                "/a b/art ",
+                "/art\u{1}",
+                "/ ",
+                "/art",
+                "/art%20",
+                "/art/",
+            ] {
+                for rest in [
+                    "?w=1",
+                    "?w=1&api_key=LOGIN",
+                    "?api_key=LOGIN",
+                    "?api_key=LOGIN#x",
+                    "?proxy=x",
+                    "?",
+                    "#x",
+                    "",
+                ] {
+                    let url = format!("{start}{end}{rest}");
+                    for clean in [
+                        strip_url_credentials(&url),
+                        shareable_url(&url, true).unwrap(),
+                    ] {
+                        assert_eq!(path(&clean), path(&url), "{url:?} {clean:?}");
+                        assert!(!clean.contains("LOGIN") && !clean.contains('@'), "{url:?}");
+                        // Cleaning it again changes nothing.
+                        assert_eq!(strip_url_credentials(&clean), clean, "{url:?}");
+                    }
+                    let shared = shareable_url(&url, true).unwrap();
+                    let again = shareable_url(&shared, true);
+                    assert_eq!(again.as_deref(), Some(&*shared), "{url:?}");
+                    // The same as the value of a parameter.
+                    let nested = utf8_percent_encode(&url, VALUE);
+                    let nested = format!("http://s/photo?w=1&url={nested}");
+                    if url.contains('%') {
+                        // What is encoded twice is not shared at all.
+                        continue;
+                    }
+                    for clean in [
+                        strip_url_credentials(&nested),
+                        shareable_url(&nested, true).unwrap(),
+                    ] {
+                        let clean = Url::parse(&clean).unwrap();
+                        let inner = clean.query_pairs().find(|(name, _)| name == "url");
+                        assert_eq!(path(&inner.unwrap().1), path(&url), "{url:?} {clean}");
+                    }
+                }
+            }
+        }
+        // Below a server that is known only to the one who loads it.
+        for url in ["/art ?X-Plex-Token=LOGIN", "art ?w=1&X-Plex-Token=LOGIN"] {
+            for clean in [
+                strip_url_credentials(url),
+                shareable_url(url, true).unwrap(),
+            ] {
+                assert!(!clean.contains("LOGIN"));
+                let path = |url: &str| server.join(url).unwrap().path().to_owned();
+                assert_eq!(path(&clean), path(url), "{url} {clean}");
+            }
+        }
+        // Without anything to remove it is kept as written.
+        let plain = "http://h/art ?w=1";
+        assert!(matches!(strip_url_credentials(plain), Cow::Borrowed(u) if u == plain));
+        assert!(matches!(shareable_url(plain, false), Some(Cow::Borrowed(u)) if u == plain));
+    }
+
+    /// Nobody can request these, but their logins are removed all the same.
+    #[test]
+    fn a_space_after_the_host_does_not_keep_the_user_name() {
+        for url in [
+            "http:/me:LOGIN@h ?w=1",
+            "http:me:LOGIN@h ?api_key=LOGIN",
+            "http://me:LOGIN@h ?w=1",
+        ] {
+            let shared = shareable_url(url, true);
+            for clean in [Some(strip_url_credentials(url)), shared]
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    !clean.contains("LOGIN") && !clean.contains('@'),
+                    "{url} {clean}"
+                );
+            }
         }
     }
 

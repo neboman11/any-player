@@ -3,18 +3,18 @@
 ## Unreleased
 
 - Play paired songs and chains from your Android playlists together, in order, including when shuffling or repeating. Pairs sync between devices and appear together in the queue. **Update all your synced devices before you pair songs**: an older version can remove pairs from your account.
-- When a playlist with pairs was changed both here and on another device, Any Player now asks which version to keep instead of overwriting the other one. Your answer counts once and only for the versions it asked about: if one of them changes while the question is open, Any Player asks again, and after Cancel a second click changes nothing. It is carried out once the server can be reached, and "use server" replaces only playlists.
+- When playlists were changed both here and on another device since the last sync, Any Player now always asks which version to keep instead of overwriting the other one. Your answer counts once and only for the versions it asked about: if one of them changes while the question is open, Any Player asks again, and after Cancel a second click changes nothing. It is carried out once the server can be reached, and "use server" replaces only playlists.
 - Tokens and passwords in the addresses of songs and pictures are no longer part of synced data, listening history and exported files. A picture that cannot be loaded without one is left out there, and so is an address that Any Player cannot read reliably. Older exports and synced data can still hold your Plex token: to be safe, sign out the device in your Plex account and connect Plex again.
 - A song that is in the queue more than once resumes at the right place on your other devices.
 - Jellyfin and Plex songs from synced or imported playlists play when their server is connected.
 - The last song of a list on Spotify plays to its end before the next one starts, also after a short loss of connection, and pausing near its end is a pause. Up to the last 0.4 seconds of a song can be missing in one case: the queue, shuffle or repeat has changed or an AI DJ break was added since Any Player sent its list to Spotify, and that list would go on with a song that must not play now. When Spotify was already playing the song before Any Player took over, nothing is cut, but you can hear the beginning of such a song. A song you pick on the Spotify device keeps playing.
 - A song added while the AI DJ speaks plays after the song the DJ announces, also when you switch shuffle on or off then, and a song added just before a break is no longer skipped.
 - Seeking or switching the output device just as a song changes no longer brings back the old song or moves the next one. This also holds for seeking and Repeat One on Spotify, also when the same song is in the queue twice in a row. If Spotify does not tell which of the two plays, Repeat One waits for the next song.
-- Dragging the position while the AI DJ speaks moves within what the DJ says. If the song or the DJ ends while you hold the slider, letting go changes nothing.
+- Dragging the position while the AI DJ speaks moves within what the DJ says. If the song or the DJ ends while you hold the slider, letting go changes nothing. Switching to another window while you hold it gives up the move.
 - Songs of another library or account on the same server address no longer come from the wrong audio cache. Cached songs are loaded again once.
-- Synced and imported playlists and synced queues keep the addresses of pictures and songs that work on this device, for each copy of a song its own.
+- Synced and imported playlists and synced queues keep the addresses of pictures and songs that work on this device, for each copy of a song its own, also when the queue or playlist was changed on another device.
 - Connecting to a sync account that holds the same playlists and settings asks nothing.
-- A slow audio device or list of devices no longer delays the window, pause, seek or stop.
+- A slow audio device or list of devices no longer delays the window, pause, seek or stop. If the sound system does not answer at all, playback stops with an error after 15 seconds instead of staying silent.
 - Pairs of a server that is not connected wait for it with a message instead of being skipped.
 - Settings and playlists changed on another device at the same moment now both arrive.
 - Importing a file that holds two versions of a playlist with "keep local" no longer fails.

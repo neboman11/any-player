@@ -12,23 +12,61 @@ global Theme {
     out property <color> muted: Palette.foreground.with-alpha(0.65);
     out property <color> surface: Palette.foreground.with-alpha(0.045);
 }
-// The std Slider does not say when a drag or a held key begins.
+// What moves the position slider, from its begin to its end.
+enum SeekGesture { none, pointer, keys }
+// The std Slider does not say when a drag or a held key begins. Pointer and keys share one gesture,
+// which ends with one seek or none. It is given up when the slider or the window loses the focus.
 component PositionSlider inherits Rectangle {
     in-out property <float> value <=> slider.value;
+    in property <int> page;
     callback seek-start();
     callback seek-cancel();
     callback seek(float);
-    property <bool> key-held;
+    property <SeekGesture> gesture: SeekGesture.none;
+    // The keys that are down.
+    property <bool> left;
+    property <bool> right;
+    property <bool> home;
+    property <bool> end;
+    function set-key(key: string, down: bool) {
+        if (key == Key.LeftArrow) { root.left = down; }
+        else if (key == Key.RightArrow) { root.right = down; }
+        else if (key == Key.Home) { root.home = down; }
+        else if (key == Key.End) { root.end = down; }
+    }
+    pure function is-down(key: string) -> bool {
+        (key == Key.LeftArrow && root.left) || (key == Key.RightArrow && root.right) || (key == Key.Home && root.home) || (key == Key.End && root.end)
+    }
+    pure function is-seek-key(key: string) -> bool {
+        key == Key.LeftArrow || key == Key.RightArrow || key == Key.Home || key == Key.End
+    }
+    function finish() {
+        root.gesture = SeekGesture.none;
+        // The loss of the focus may not have been noticed yet.
+        if (slider.has-focus) { root.seek(root.value); } else { root.seek-cancel(); }
+    }
+    function cancel() {
+        if (root.gesture != SeekGesture.none) { root.gesture = SeekGesture.none; root.seek-cancel(); }
+    }
+    changed page => { root.cancel(); }
     min-height: slider.min-height;
     horizontal-stretch: 1;
     FocusScope {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => {
-            if (!root.key-held && (event.text == Key.LeftArrow || event.text == Key.RightArrow || event.text == Key.Home || event.text == Key.End)) {
-                root.key-held = true;
+            if (!root.is-seek-key(event.text)) { return reject; }
+            if (root.gesture == SeekGesture.none && !event.repeat && !root.is-down(event.text)) {
+                root.gesture = SeekGesture.keys;
                 root.seek-start();
             }
+            root.set-key(event.text, true);
+            // Without a gesture of its own a key moves nothing.
+            root.gesture == SeekGesture.keys ? reject : accept
+        }
+        capture-key-released(event) => {
+            root.set-key(event.text, false);
+            if (root.gesture == SeekGesture.keys && !root.left && !root.right && !root.home && !root.end) { root.finish(); }
             reject
         }
         slider := Slider {
@@ -36,35 +74,38 @@ component PositionSlider inherits Rectangle {
             height: 100%;
             maximum: 100;
             accessible-label: "Playback position";
-            released => { root.key-held = false; root.seek(self.value); }
-            changed has-focus => { if (!self.has-focus && root.key-held) { root.key-held = false; root.seek-cancel(); } }
+            changed has-focus => {
+                if (!self.has-focus) {
+                    root.left = false; root.right = false; root.home = false; root.end = false;
+                    root.cancel();
+                }
+            }
         }
     }
     touch := TouchArea {
         property <length> handle: 20px;
-        property <bool> held;
         property <float> from;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.cancel) {
-                if (self.held) { self.held = false; root.seek-cancel(); }
+                if (root.gesture == SeekGesture.pointer) { root.cancel(); }
                 return;
             }
             if (event.button != PointerEventButton.left) { return; }
             if (event.kind == PointerEventKind.down) {
-                root.seek-start();
+                // It takes over from a held key.
+                if (root.gesture == SeekGesture.none) { root.seek-start(); }
+                root.gesture = SeekGesture.pointer;
                 slider.focus();
                 if (abs(self.mouse-x - self.handle / 2 - (self.width - self.handle) * root.value / 100) > self.handle / 2) {
                     root.value = clamp(self.mouse-x / self.width * 100, 0, 100);
                 }
                 self.from = root.value;
-                self.held = true;
-            } else if (self.held && event.kind == PointerEventKind.up) {
-                self.held = false;
-                root.seek(root.value);
+            } else if (root.gesture == SeekGesture.pointer && event.kind == PointerEventKind.up) {
+                root.finish();
             }
         }
         moved => {
-            if (self.held) {
+            if (root.gesture == SeekGesture.pointer) {
                 root.value = clamp(self.from + (self.mouse-x - self.pressed-x) / (self.width - self.handle) * 100, 0, 100);
             }
         }
@@ -785,7 +826,7 @@ export component MainWindow inherits Window {
                 IconButton {icon:@image-url("icons/prev.svg");label:"Previous";clicked=>{root.action("previous","",0);}}
                 IconButton {icon:root.playing?@image-url("icons/pause.svg"):@image-url("icons/play.svg");label:root.playing?"Pause":"Play";primary:true;enabled:root.disabled-reason=="";clicked=>{root.action("toggle","",0);}}
                 IconButton {icon:@image-url("icons/next.svg");label:"Next";clicked=>{root.action("next","",0);}}
-                PositionSlider {value<=>root.progress;seek-start=>{root.seek-start();}seek-cancel=>{root.seek-cancel();}seek(v)=>{root.seek(v);}}
+                PositionSlider {value<=>root.progress;page:root.page;seek-start=>{root.seek-start();}seek-cancel=>{root.seek-cancel();}seek(v)=>{root.seek(v);}}
                 Image {source:@image-url("icons/volume.svg");colorize:Theme.muted;width:18px;}
                 Slider {width:88px;value:root.volume;maximum:100;accessible-label:"Volume";changed(v)=>{root.volume-change(v);}}
             }

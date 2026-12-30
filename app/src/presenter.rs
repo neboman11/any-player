@@ -1600,6 +1600,12 @@ mod tests {
             let event = WindowEvent::PointerReleased { position, button };
             self.ui.window().dispatch_event(event);
         }
+        /// The system repeats a key that is held.
+        fn repeat(&self, key: slint::platform::Key) {
+            let text = slint::SharedString::from(key);
+            let event = slint::platform::WindowEvent::KeyPressRepeated { text };
+            self.ui.window().dispatch_event(event);
+        }
         fn key(&self, key: slint::platform::Key, down: bool) {
             use slint::platform::WindowEvent;
             let text = slint::SharedString::from(key);
@@ -1729,6 +1735,200 @@ mod tests {
         draw();
         assert!(r.ui.get_progress() < 0.1);
         assert!(r.nothing_sent());
+    }
+
+    #[test]
+    fn a_drag_or_held_key_ends_when_the_window_loses_the_focus() {
+        check_focus_loss(0);
+    }
+    #[test]
+    fn a_drag_or_held_key_in_the_bar_ends_when_the_window_loses_the_focus() {
+        check_focus_loss(1);
+    }
+    fn check_focus_loss(page: i32) {
+        use slint::platform::{Key, WindowEvent};
+        let r = SeekRig::new(page);
+        let _guard = r.runtime.enter();
+        let active = |active| {
+            let event = WindowEvent::WindowActiveChanged(active);
+            r.ui.window().dispatch_event(event);
+        };
+        active(true);
+        for _ in 0..2 {
+            for (back, drawn, moved) in [
+                (false, true, false),
+                (true, true, false),
+                (true, true, true),
+                (false, false, false),
+            ] {
+                r.press(50.0);
+                r.drag(70.0);
+                active(false);
+                if drawn {
+                    // Once for the loss, once for the position.
+                    draw();
+                    draw();
+                    assert!(r.ui.get_progress() < 0.1, "{}", r.ui.get_progress());
+                }
+                if back {
+                    active(true);
+                }
+                if moved {
+                    r.drag(60.0);
+                    draw();
+                    assert!(r.ui.get_progress() < 0.1, "{}", r.ui.get_progress());
+                }
+                r.release(70.0);
+                assert!(r.nothing_sent(), "{back} {drawn} {moved}");
+                draw();
+                assert!(r.ui.get_progress() < 0.1);
+                active(true);
+                // The next one counts again.
+                r.press(50.0);
+                r.release(50.0);
+                near(r.sent(), &ItemKey::Song(1), 90_000);
+                draw();
+            }
+            // A held key, released while another window has the focus or after that.
+            for back in [false, true] {
+                r.key(Key::End, true);
+                active(false);
+                draw();
+                draw();
+                assert!(r.ui.get_progress() < 0.1);
+                if back {
+                    active(true);
+                    r.repeat(Key::End);
+                    draw();
+                    assert!(r.ui.get_progress() < 0.1);
+                    r.key(Key::End, false);
+                    assert!(r.nothing_sent());
+                }
+                active(true);
+                r.key(Key::End, true);
+                r.key(Key::End, false);
+                near(r.sent(), &ItemKey::Song(1), 180_000);
+                draw();
+            }
+        }
+        assert!(r.nothing_sent());
+    }
+
+    #[test]
+    fn overlapping_keys_are_one_gesture() {
+        use slint::platform::Key::{End, Home, LeftArrow, RightArrow};
+        let dj = ItemKey::Break("dj".into());
+        let r = SeekRig::new(0);
+        let _guard = r.runtime.enter();
+        r.press(50.0);
+        r.release(50.0);
+        near(r.sent(), &ItemKey::Song(1), 90_000);
+        for (first, second) in [
+            (RightArrow, LeftArrow),
+            (LeftArrow, RightArrow),
+            (End, Home),
+        ] {
+            for first_up_first in [true, false] {
+                for ends in 0..3 {
+                    let case = format!("{first_up_first} {ends}");
+                    r.dj_speaks(7_500);
+                    draw();
+                    let next = |at| {
+                        if ends == at {
+                            r.song_starts(1);
+                            draw();
+                        }
+                    };
+                    r.key(first, true);
+                    next(0);
+                    r.key(second, true);
+                    next(1);
+                    let (up, last) = if first_up_first {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    r.key(up, false);
+                    next(2);
+                    r.repeat(last);
+                    r.key(last, false);
+                    // Whatever is released, it is about the break, and the engine drops it.
+                    let sent = r.sent().map(|(item, _)| item);
+                    assert_eq!(sent.as_ref(), Some(&dj), "{case}");
+                    r.repeat(last);
+                    r.key(last, false);
+                    assert!(r.nothing_sent(), "{case}");
+                    draw();
+                }
+            }
+        }
+        r.song_starts(1);
+        draw();
+        assert!(r.ui.get_progress() < 0.1);
+        r.key(End, true);
+        r.key(End, false);
+        near(r.sent(), &ItemKey::Song(2), 120_000);
+    }
+
+    #[test]
+    fn a_drag_and_a_key_together_are_one_gesture() {
+        use slint::platform::Key;
+        let dj = ItemKey::Break("dj".into());
+        let r = SeekRig::new(0);
+        let _guard = r.runtime.enter();
+        for key_first in [true, false] {
+            for key_up_first in [true, false] {
+                let case = format!("{key_first} {key_up_first}");
+                r.dj_speaks(7_500);
+                draw();
+                r.press(50.0);
+                r.release(50.0);
+                near(r.sent(), &dj, 7_500);
+                draw();
+                if key_first {
+                    r.key(Key::RightArrow, true);
+                    r.press(80.0);
+                } else {
+                    r.press(80.0);
+                    r.key(Key::RightArrow, true);
+                }
+                r.song_starts(1);
+                draw();
+                if key_up_first {
+                    r.key(Key::RightArrow, false);
+                    r.release(80.0);
+                } else {
+                    r.release(80.0);
+                    r.repeat(Key::RightArrow);
+                    r.key(Key::RightArrow, false);
+                }
+                near(r.sent(), &dj, 12_000);
+                assert!(r.nothing_sent(), "{case}");
+                draw();
+                assert!(r.ui.get_progress() < 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_ends_when_another_page_opens() {
+        let r = SeekRig::new(1);
+        let _guard = r.runtime.enter();
+        for page in [2, 1] {
+            r.press(50.0);
+            r.ui.set_page(page);
+            r.song_starts(1);
+            draw();
+            draw();
+            assert!(r.ui.get_progress() < 0.1);
+            r.release(50.0);
+            assert!(r.nothing_sent(), "{page}");
+            r.press(50.0);
+            r.release(50.0);
+            near(r.sent(), &ItemKey::Song(2), 60_000);
+            r.song_starts(0);
+            draw();
+        }
     }
 
     #[test]
