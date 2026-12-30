@@ -2823,7 +2823,8 @@ async fn playlist_decision_table() {
         ("same as base", Some(("B", none)), Some(("B", none)), Some(("B", none)), None, false, Step::Agreed),
         ("same, dismissed", Some(("B", none)), Some(("X", none)), Some(("X", none)), Some((Dismissed, "X", "Y")), false, Step::Agreed),
         ("connect to empty", None, Some(("L", none)), None, None, true, Step::Upload),
-        ("connect to emptied", Some(("B", none)), Some(("B", none)), None, None, true, Step::Upload),
+        ("connect to emptied", Some(("B", none)), Some(("B", none)), None, None, true, Step::Ask),
+        ("connect to empty, dismissed", None, Some(("L", none)), None, Some((Dismissed, "L", "")), true, Step::Paused),
         ("connect to emptied, edited", Some(("B", none)), Some(("L", none)), None, None, true, Step::Ask),
         ("answered local", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((KeepLocal, "L", "R")), false, Step::Upload),
         ("answered server", Some(("B", none)), Some(("L", none)), Some(("R", none)), Some((UseServer, "L", "R")), false, Step::Apply),
@@ -2903,7 +2904,7 @@ async fn playlist_decision_table() {
         assert_eq!(compared.local, expected_local, "{name}");
         assert_eq!(
             left.is_some(),
-            name.starts_with("answered") || *name == "dismissed",
+            name.starts_with("answered") || name.ends_with("dismissed") && step != Step::Agreed,
             "{name}"
         );
     }
@@ -4331,8 +4332,8 @@ async fn unpaired_edits_on_both_sides_always_ask() {
         }
     }
 }
-/// Connecting uploads to an account without playlists, but not over a deletion of all of them that
-/// has met an edit here.
+/// Connecting uploads to an account without playlists, but not over a deletion of all of them,
+/// whether they were edited here or not.
 #[tokio::test]
 async fn connecting_again_asks_when_the_server_lost_the_playlists_that_were_edited_here() {
     for edited in [true, false] {
@@ -4345,22 +4346,20 @@ async fn connecting_again_asks_when_the_server_lost_the_playlists_that_were_edit
             let name = if edited { "Desktop" } else { "Base" };
             rig.snapshot(playlists_snapshot(2, json("[]")));
             rig.actor.command(Command::Connect).await.unwrap();
-            assert_eq!(rig.asked(), edited, "{case}");
+            assert!(rig.asked(), "{case}");
             assert_eq!(rig.local().await, named(name, false), "{case}");
-            if edited {
-                assert_eq!(rig.status(), PAUSED);
-                assert_eq!(rig.pushed_playlists(), [], "{case}");
-                rig.actor.command(Command::Connect).await.unwrap();
-                assert_eq!(rig.pushed_playlists(), [], "{case}");
-                assert!(rig.asked(), "{case}");
-                rig.answer(keep_local).await;
-                assert!(!rig.asked(), "{case}");
-            }
-            if edited && !keep_local {
+            assert_eq!(rig.status(), PAUSED);
+            assert_eq!(rig.pushed_playlists(), [], "{case}");
+            rig.actor.command(Command::Connect).await.unwrap();
+            assert_eq!(rig.pushed_playlists(), [], "{case}");
+            assert!(rig.asked(), "{case}");
+            rig.answer(keep_local).await;
+            assert!(!rig.asked(), "{case}");
+            if keep_local {
+                assert_eq!(rig.pushed_playlists(), [named(name, false)], "{case}");
+            } else {
                 assert_eq!(rig.pushed_playlists(), [], "{case}");
                 assert_eq!(rig.local_playlists().await, json("[]"), "{case}");
-            } else {
-                assert_eq!(rig.pushed_playlists(), [named(name, false)], "{case}");
             }
         }
     }
@@ -4406,6 +4405,98 @@ async fn connecting_again_after_cancel_brings_the_question_back() {
             assert_eq!(rig.pushed_playlists(), kept, "{case}");
             if !keep_local {
                 assert_eq!(rig.local_playlists().await, json("[]"), "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn connect_after_cancel_does_not_seed_an_emptied_server() {
+    for paired in [false, true] {
+        for edited in [false, true] {
+            for keep_local in [false, true] {
+                let case = format!("paired={paired} edited={edited} keep_local={keep_local}");
+                let mut rig = Rig::playlists().await;
+                let pairs: &[(&str, &str)] = if paired { &SENT_PAIRS } else { &[] };
+                let baseline = playlists_snapshot(1, playlists_payload("Base", pairs));
+                rig.snapshot(&baseline);
+                rig.merge(&baseline).await;
+                rig.server
+                    .0
+                    .conditional_playlists
+                    .store(true, Ordering::SeqCst);
+                let emptied = playlists_snapshot(2, json("[]"));
+                rig.snapshot(&emptied);
+                rig.receive_playlists(2).await;
+                assert!(rig.asked(), "{case}");
+
+                for round in 0..2 {
+                    rig.dismiss().await;
+                    rig.receive_playlists(3).await;
+                    assert!(!rig.asked(), "{case}: notice");
+                    rig.upload_playlists().await;
+                    assert!(!rig.asked(), "{case}: upload check");
+                    rig.merge(&emptied).await;
+                    assert!(!rig.asked(), "{case}: reconnect");
+                    if round == 1 {
+                        rig.restart();
+                        rig.start().await;
+                        assert!(!rig.asked(), "{case}: restart");
+                        if edited {
+                            rig.rename("Edited").await;
+                        }
+                    }
+                    rig.actor.command(Command::Connect).await.unwrap();
+                    assert_eq!(rig.pushed_playlists(), [], "{case}: Connect must not seed");
+                    assert!(rig.asked(), "{case}: Connect must ask");
+                }
+
+                let expected = named(if edited { "Edited" } else { "Base" }, paired);
+                assert_eq!(rig.local().await, expected, "{case}");
+                rig.answer(keep_local).await;
+                assert!(!rig.asked(), "{case}");
+                if keep_local {
+                    assert_eq!(
+                        rig.pushed_playlists(),
+                        std::slice::from_ref(&expected),
+                        "{case}"
+                    );
+                    assert_eq!(rig.local().await, expected, "{case}");
+                } else {
+                    assert_eq!(rig.pushed_playlists(), [], "{case}");
+                    assert_eq!(rig.local_playlists().await, json("[]"), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_connect_to_empty_account_seeds_without_asking_even_on_retry() {
+    for paired in [false, true] {
+        for reconnect in [None, Some(false), Some(true)] {
+            let mut rig = Rig::playlists().await;
+            let pairs: &[(&str, &str)] = if paired { &SENT_PAIRS } else { &[] };
+            rig.sql_import(playlists_payload("Local", pairs)).await;
+            rig.snapshot(playlists_snapshot(1, json("[]")));
+            rig.server
+                .0
+                .failed_push
+                .store(reconnect.is_some(), Ordering::SeqCst);
+
+            rig.actor.command(Command::Connect).await.unwrap();
+            assert!(!rig.asked());
+            let expected = named("Local", paired);
+            assert_eq!(rig.pushed_playlists(), std::slice::from_ref(&expected));
+            if let Some(reconnect) = reconnect {
+                rig.server.0.failed_push.store(false, Ordering::SeqCst);
+                if reconnect {
+                    rig.actor.command(Command::Connect).await.unwrap();
+                } else {
+                    rig.upload_playlists().await;
+                }
+                assert!(!rig.asked());
+                assert_eq!(rig.pushed_playlists(), [expected.clone(), expected]);
             }
         }
     }
@@ -4519,4 +4610,374 @@ async fn song_counts_change_nothing_when_anything_else_differs() {
             assert_eq!(taken, !asks, "{case}");
         }
     }
+}
+
+/// All playlists were deleted on the phone; nothing was changed or cancelled here.
+#[tokio::test]
+async fn connecting_asks_before_it_brings_deleted_playlists_back() {
+    let old = OLD_VERSIONS.map(Some).into_iter();
+    let agreements = [false, true].map(|paired| (paired, None)).into_iter();
+    let agreements = agreements.chain(old.map(|old| (old.unwrap().paired, old)));
+    for (paired, old) in agreements {
+        for restart in [false, true] {
+            // Keep local, use server or Cancel.
+            for answer in [Some(true), Some(false), None] {
+                let case = format!("{paired} {old:?} {restart} {answer:?}");
+                let mut rig = if let Some(old) = old {
+                    Rig::upgraded(old, true).await
+                } else {
+                    let mut rig = Rig::playlists().await;
+                    let pairs: &[_] = if paired { &SENT_PAIRS } else { &[] };
+                    let agreed = playlists_snapshot(1, playlists_payload("Base", pairs));
+                    rig.snapshot(&agreed);
+                    rig.merge(&agreed).await;
+                    rig
+                };
+                // The server keeps what it gets.
+                rig.server
+                    .0
+                    .conditional_playlists
+                    .store(true, Ordering::SeqCst);
+                // The first older version did not keep pairs.
+                let base = named("Base", paired && old.is_none_or(|old| old.pairs_known));
+                rig.snapshot(playlists_snapshot(2, json("[]")));
+                if restart {
+                    rig.restart();
+                }
+                for _ in 0..2 {
+                    rig.actor.command(Command::Connect).await.unwrap();
+                    assert!(rig.asked(), "{case}");
+                    assert_eq!(rig.status(), PAUSED, "{case}");
+                    assert_eq!(rig.pushed_playlists(), [], "{case}");
+                    assert_eq!(rig.local().await, base, "{case}");
+                }
+                match answer {
+                    Some(keep_local) => rig.answer(keep_local).await,
+                    None => rig.dismiss().await,
+                }
+                rig.go_on().await;
+                assert!(!rig.asked(), "{case}");
+                let uploads = usize::from(answer == Some(true));
+                let pushed = &[base.clone()][..uploads];
+                assert_eq!(rig.pushed_playlists(), pushed, "{case}");
+                if answer == Some(false) {
+                    assert_eq!(rig.local_playlists().await, json("[]"), "{case}");
+                } else {
+                    assert_eq!(rig.local().await, base, "{case}");
+                }
+                if answer.is_none() {
+                    rig.actor.command(Command::Connect).await.unwrap();
+                    assert!(rig.asked(), "{case}");
+                    assert_eq!(rig.pushed_playlists(), [], "{case}");
+                }
+            }
+        }
+    }
+}
+/// Other data that differs is part of one question about everything; the same data asks nothing
+/// and does not hide the question about the playlists.
+#[tokio::test]
+async fn connecting_to_emptied_playlists_overwrites_no_other_data_before_the_answer() {
+    for (settings_differ, queue) in [(false, false), (true, false), (false, true), (true, true)] {
+        for answer in [Some(true), Some(false), None] {
+            let case = format!("{settings_differ} {queue} {answer:?}");
+            let mut rig = Rig::synced_playlists().await;
+            let settings = rig.actor.deps.settings.clone();
+            settings
+                .update(|s| {
+                    s.sync.domains.settings = true;
+                    s.sync.domains.app_state = true;
+                })
+                .await
+                .unwrap();
+            rig.queue("local").await;
+            let here = settings.get().player.normalization_enabled;
+            let there = here != settings_differ;
+            let strict = settings.get().player.normalization_strict;
+            let mut server = vec![
+                ("version", JsonElement::Number("2".into())),
+                ("playlists", json("[]")),
+                ("settings", signatures::settings_json(there, strict)),
+            ];
+            if queue {
+                server.push(("app_state", state("remote")));
+            }
+            let server = server
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value));
+            rig.snapshot(JsonElement::Object(server.collect()));
+            rig.actor.command(Command::Connect).await.unwrap();
+            let everything = settings_differ || queue;
+            assert_eq!(
+                rig.actor.state.borrow().conflict_pending,
+                everything,
+                "{case}"
+            );
+            assert_eq!(rig.asked(), !everything, "{case}");
+            assert_eq!(rig.pushed_playlists(), [], "{case}");
+            if everything {
+                assert_eq!(rig.pushes("settings").len(), 0, "{case}");
+                assert_eq!(rig.pushes("app-state").len(), 0, "{case}");
+            }
+            for push in rig.pushes("settings") {
+                let same = signatures::settings_json(there, strict);
+                assert_eq!(field(&push, "data"), &same, "{case}");
+            }
+            match answer {
+                Some(keep_local) => rig.answer(keep_local).await,
+                None => rig.dismiss().await,
+            }
+            assert!(!rig.asked(), "{case}");
+            assert!(!rig.actor.state.borrow().conflict_pending, "{case}");
+            let uploads = usize::from(answer == Some(true));
+            let base = named("Base", false);
+            assert_eq!(rig.pushed_playlists(), [base.clone()][..uploads], "{case}");
+            if answer == Some(false) {
+                assert_eq!(rig.local_playlists().await, json("[]"), "{case}");
+                assert_eq!(settings.get().player.normalization_enabled, there, "{case}");
+            } else {
+                assert_eq!(rig.local().await, base, "{case}");
+                assert_eq!(settings.get().player.normalization_enabled, here, "{case}");
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn connecting_to_an_account_that_was_always_empty_asks_nothing() {
+    for paired in [false, true] {
+        for by_button in [false, true] {
+            for restart in [false, true] {
+                let case = format!("{paired} {by_button} {restart}");
+                let mut rig = Rig::playlists().await;
+                // The server keeps what it gets.
+                rig.server
+                    .0
+                    .conditional_playlists
+                    .store(true, Ordering::SeqCst);
+                let empty = playlists_snapshot(1, json("[]"));
+                rig.snapshot(&empty);
+                // Both sides are empty.
+                for _ in 0..2 {
+                    rig.actor.command(Command::Connect).await.unwrap();
+                    assert!(!rig.asked(), "{case}");
+                    assert_eq!(rig.pushed_playlists(), [], "{case}");
+                }
+                // The first upload fails, and the user edits before the next one.
+                let pairs: &[_] = if paired { &SENT_PAIRS } else { &[] };
+                rig.sql_import(playlists_payload("Local", pairs)).await;
+                rig.server.0.failed_push.store(true, Ordering::SeqCst);
+                rig.actor.command(Command::Connect).await.unwrap();
+                rig.server.0.failed_push.store(false, Ordering::SeqCst);
+                rig.rename("Edited").await;
+                if restart {
+                    rig.restart();
+                    rig.actor.set_confirmed(Some(rig.target.clone()));
+                }
+                if by_button {
+                    rig.actor.command(Command::Connect).await.unwrap();
+                } else {
+                    rig.upload_playlists().await;
+                }
+                assert!(!rig.asked(), "{case}");
+                let sent = [named("Local", paired), named("Edited", paired)];
+                assert_eq!(rig.pushed_playlists(), sent, "{case}");
+                rig.go_on().await;
+                assert!(!rig.asked(), "{case}");
+                assert_eq!(rig.pushed_playlists().len(), 2, "{case}");
+            }
+        }
+    }
+}
+
+/// How a question about the playlists was left when the phone went on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    Open,
+    Cancelled,
+    KeepFailed,
+    KeepOvertaken,
+    /// Use server, for copies that could not be read again.
+    ServerUnread,
+    /// The question about all data on connecting.
+    ConnectingOpen,
+    ConnectingCancelled,
+    ConnectingKeepFailed,
+}
+const LEFT: [Left; 8] = [
+    Left::Open,
+    Left::Cancelled,
+    Left::KeepFailed,
+    Left::KeepOvertaken,
+    Left::ServerUnread,
+    Left::ConnectingOpen,
+    Left::ConnectingCancelled,
+    Left::ConnectingKeepFailed,
+];
+impl Rig {
+    /// This device has `Base` as agreed. The phone changed the playlists, this device has asked, and
+    /// the question was left as `left` says.
+    async fn unsettled(left: Left, paired: bool) -> Self {
+        let mut rig = Self::playlists().await;
+        let pairs: &[_] = if paired { &SENT_PAIRS } else { &[] };
+        let agreed = playlists_snapshot(1, playlists_payload("Base", pairs));
+        rig.snapshot(&agreed);
+        rig.merge(&agreed).await;
+        rig.server
+            .0
+            .conditional_playlists
+            .store(true, Ordering::SeqCst);
+        let connecting = matches!(
+            left,
+            Left::ConnectingOpen | Left::ConnectingCancelled | Left::ConnectingKeepFailed
+        );
+        if connecting {
+            rig.snapshot(playlists_snapshot(2, playlists_payload("First", pairs)));
+            rig.actor.command(Command::Connect).await.unwrap();
+            assert!(rig.actor.state.borrow().conflict_pending);
+        } else {
+            rig.snapshot(playlists_snapshot(2, json("[]")));
+            rig.receive_playlists(2).await;
+            assert!(rig.asked());
+        }
+        let failed = &rig.server.0.failed_push;
+        match left {
+            Left::Open | Left::ConnectingOpen | Left::ServerUnread => {}
+            Left::Cancelled | Left::ConnectingCancelled => rig.dismiss().await,
+            Left::KeepFailed | Left::ConnectingKeepFailed => {
+                failed.store(true, Ordering::SeqCst);
+                rig.answer(true).await;
+                rig.server.0.failed_push.store(false, Ordering::SeqCst);
+            }
+            Left::KeepOvertaken => {
+                *rig.server.0.playlist_put_race.lock().unwrap() =
+                    Some(playlists_snapshot(3, playlists_payload("Phone 1", pairs)));
+                rig.answer(true).await;
+            }
+        }
+        if left == Left::ServerUnread {
+            rig.snapshot("not json");
+            rig.answer(false).await;
+        }
+        rig.actor.socket_due = None;
+        assert_eq!(rig.local().await, named("Base", paired), "{left:?}");
+        rig
+    }
+}
+#[tokio::test]
+async fn a_question_stays_in_force_when_the_other_device_goes_on() {
+    for left in LEFT {
+        for paired in [false, true] {
+            for restart in [false, true] {
+                // Without a restart nothing goes on before the question about all data is answered.
+                if !restart && matches!(left, Left::ConnectingOpen | Left::ConnectingCancelled) {
+                    continue;
+                }
+                for first in [First::Notice, First::Start, First::Reconnect, First::Upload] {
+                    if first == First::Start && !restart {
+                        continue;
+                    }
+                    for answer in [Some(true), Some(false), None] {
+                        let case = format!("{left:?} {paired} {restart} {first:?} {answer:?}");
+                        let mut rig = Rig::unsettled(left, paired).await;
+                        let pairs: &[_] = if paired { &SENT_PAIRS } else { &[] };
+                        let base = named("Base", paired);
+                        let sent = rig.pushed_playlists().len();
+                        // Two changes in a row.
+                        for version in [3, 4] {
+                            let name = format!("Phone {}", version - 2);
+                            let phone =
+                                playlists_snapshot(version, playlists_payload(&name, pairs));
+                            if restart {
+                                rig.restart();
+                            }
+                            rig.first(first, &phone, None).await;
+                            if first == First::Upload {
+                                // Without anything to upload the server was not read.
+                                assert_eq!(rig.local().await, base, "{case}");
+                                rig.receive_playlists(version).await;
+                            }
+                            assert!(rig.asked(), "{case} {name}");
+                            assert_eq!(rig.local().await, base, "{case} {name}");
+                            assert_eq!(rig.pushed_playlists().len(), sent, "{case} {name}");
+                            // The same copies again are the same question.
+                            let question = rig.question();
+                            rig.receive_playlists(version + 10).await;
+                            rig.merge(&phone).await;
+                            rig.upload_playlists().await;
+                            assert_eq!(rig.question(), question, "{case} {name}");
+                            assert_eq!(rig.local().await, base, "{case} {name}");
+                        }
+                        match answer {
+                            Some(keep_local) => rig.answer(keep_local).await,
+                            None => rig.dismiss().await,
+                        }
+                        rig.go_on().await;
+                        assert!(!rig.asked(), "{case}");
+                        let kept = match answer {
+                            Some(false) => named("Phone 2", paired),
+                            _ => base.clone(),
+                        };
+                        assert_eq!(rig.local().await, kept, "{case}");
+                        let pushed = rig.pushed_playlists().split_off(sent);
+                        let uploads = usize::from(answer == Some(true));
+                        assert_eq!(pushed, [base.clone()][..uploads], "{case}");
+                        // Once that is settled, an edit of the phone arrives; after Cancel it asks.
+                        let version = 40;
+                        let later = playlists_snapshot(version, playlists_payload("Later", pairs));
+                        rig.first(First::Notice, &later, None).await;
+                        assert_eq!(rig.asked(), answer.is_none(), "{case}");
+                        let last = if answer.is_none() {
+                            base
+                        } else {
+                            named("Later", paired)
+                        };
+                        assert_eq!(rig.local().await, last, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+/// The phone has put back what this device has.
+#[tokio::test]
+async fn a_settled_question_does_not_hold_up_later_changes() {
+    for left in LEFT {
+        for restart in [false, true] {
+            let phone =
+                |version, name: &str| playlists_snapshot(version, playlists_payload(name, &[]));
+            // The server has the playlists of this device again.
+            let mut rig = Rig::unsettled(left, false).await;
+            if restart {
+                rig.restart();
+            }
+            // Ends a question about all data, which a restart does not bring back.
+            rig.actor.conflict = None;
+            rig.actor.state.send_modify(|s| s.conflict_pending = false);
+            rig.first(First::Reconnect, &phone(5, "Base"), None).await;
+            assert!(!rig.asked(), "{left:?} {restart}");
+            rig.first(First::Notice, &phone(6, "Phone"), None).await;
+            assert!(!rig.asked(), "{left:?} {restart}");
+            assert_eq!(rig.local().await, named("Phone", false), "{left:?}");
+        }
+    }
+}
+
+/// Cancelling the connection puts the question about these playlists off, too.
+#[tokio::test]
+async fn a_cancelled_connection_asks_about_the_same_playlists_only_on_connecting() {
+    let mut rig = Rig::unsettled(Left::ConnectingCancelled, false).await;
+    for _ in 0..2 {
+        rig.restart();
+        rig.start().await;
+        rig.actor.socket_due = None;
+        rig.receive_playlists(9).await;
+        assert!(!rig.asked());
+        assert!(rig.actor.state.borrow().playlist_sync_paused);
+        assert_eq!(rig.local().await, named("Base", false));
+        assert_eq!(rig.pushed_playlists(), []);
+    }
+    rig.actor.command(Command::Connect).await.unwrap();
+    assert!(rig.actor.state.borrow().conflict_pending);
+    rig.answer(false).await;
+    assert_eq!(rig.local().await, named("First", false));
 }

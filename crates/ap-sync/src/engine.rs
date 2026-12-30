@@ -496,6 +496,13 @@ impl Actor {
             .as_array()
             .is_some_and(|a| !a.is_empty());
         if (has_playlists && playlists.is_some()) || self.other_data_differs(&snapshot).await? {
+            if let Some(about) = playlists.clone() {
+                let key = target.key();
+                self.deps
+                    .db
+                    .call(move |c| sync_state::set_playlist_question(c, &key, &about))
+                    .await?;
+            }
             self.ask_about_all(Conflict { target, playlists });
         } else {
             self.conflict = None;
@@ -601,7 +608,12 @@ impl Actor {
         Ok(false)
     }
     async fn dismiss(&mut self) -> Result<()> {
-        if self.conflict.is_some() {
+        if let Some(conflict) = self.conflict.clone() {
+            if let Some(playlists) = conflict.playlists {
+                self.question = Some((conflict.target, playlists));
+                self.store_answer(PlaylistAnswer::Dismissed).await?;
+                self.question = None;
+            }
             self.cancel_connection();
             return Ok(());
         }

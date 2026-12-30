@@ -6,7 +6,7 @@
 //! | State | Step |
 //! |---|---|
 //! | Both sides hold the same playlists, apart from the song counts of combined ones | [`Step::Agreed`] |
-//! | Connecting to an account without playlists, unless both changed | [`Step::Upload`] |
+//! | Connecting to an account without playlists that had none at the last agreement either, or without one, unless the question was dismissed for these two copies | [`Step::Upload`] |
 //! | Answered for exactly these two: keep local | [`Step::Upload`] |
 //! | Answered for exactly these two: use server | [`Step::Apply`] |
 //! | Answered for exactly these two: not now | [`Step::Paused`] |
@@ -16,8 +16,13 @@
 //! | Never agreed, and only addresses of artwork differ | [`Step::Agreed`] |
 //! | Never agreed | [`Step::Apply`] without local playlists, else [`Step::Ask`] |
 //! | Neither side changed since the base | [`Step::Unchanged`] |
-//! | Only one side changed | [`Step::Upload`] or [`Step::Apply`] |
+//! | Only one side changed | [`Step::Upload`] or [`Step::Apply`]; [`Step::Ask`] instead of [`Step::Apply`] while a question is unsettled and there are local playlists |
 //! | Both changed | [`Step::Ask`], whatever the occasion and whether there are pairs or not |
+//!
+//! A question is unsettled from the moment it comes up, whatever happens to the copies then and also
+//! after a restart, until the base is recorded again: the user has chosen the server for exactly the
+//! present copies, the local playlists have arrived there, or both sides are the same. "Not now", an
+//! answer that has become void and an upload that is not confirmed do not settle it.
 //!
 //! A base of an older version is about addresses with their credentials. Each side that still has the
 //! signature which that version computed has not changed. Every step that settles the playlists records
@@ -270,19 +275,32 @@ pub(crate) fn decide(
         };
         let remote_pairs = has_pairs(&remote.playlists);
         let base = known_base(conn, target, remote, &compared.local)?;
-        let both_changed = base
-            .as_ref()
-            .is_some_and(|b| b.local != compared.local && b.remote != compared.remote);
         let mut answer = None;
+        let unsettled = sync_state::playlist_question_unsettled(conn, target)?;
         let same = compared.local == compared.remote
             || compared.local == remote.rewritten
             || remote.as_local.as_ref().is_some_and(|remote| {
                 apart_from_combined_counts(remote) == apart_from_combined_counts(&local)
             });
+        let stored_answer = if same {
+            None
+        } else {
+            sync_state::playlist_answer(conn, target)?
+        };
+        let matches = |about: &SyncSignatures| {
+            about.remote == compared.remote
+                && (about.local == before || about.local == compared.local)
+        };
         let step = if same {
             agree(conn, target, &compared, remote_pairs)?;
             Step::Agreed
-        } else if seed && remote.is_empty() && !both_changed {
+        } else if seed
+            && remote.is_empty()
+            && base.as_ref().is_none_or(|b| b.remote == compared.remote)
+            && !stored_answer
+                .as_ref()
+                .is_some_and(|(about, given)| *given == PlaylistAnswer::Dismissed && matches(about))
+        {
             // The base holds even if the first upload needs another try.
             let empty = SyncSignatures {
                 remote: compared.remote.clone(),
@@ -292,11 +310,8 @@ pub(crate) fn decide(
             Step::Upload
         } else {
             let mut base = base;
-            match sync_state::playlist_answer(conn, target)? {
-                Some((about, given))
-                    if about.remote == compared.remote
-                        && (about.local == before || about.local == compared.local) =>
-                {
+            match stored_answer {
+                Some((about, given)) if matches(&about) => {
                     if about != compared {
                         // The restore is not a change by the user.
                         sync_state::set_playlist_answer(conn, target, &compared, given)?;
@@ -311,9 +326,7 @@ pub(crate) fn decide(
                     agree(conn, target, &arrived, remote_pairs)?;
                     base = Some(arrived);
                 }
-                Some(_) => {
-                    sync_state::clear_playlist_answer(conn, target)?;
-                }
+                Some(_) => sync_state::set_playlist_question(conn, target, &compared)?,
                 None => {}
             }
             match answer {
@@ -334,16 +347,24 @@ pub(crate) fn decide(
                             warnings,
                         });
                     }
-                    merge(
-                        !local.as_array().unwrap_or_default().is_empty(),
+                    let local_nonempty = !local.as_array().unwrap_or_default().is_empty();
+                    let step = merge(
+                        local_nonempty,
                         remote.is_empty(),
                         &compared.local,
                         &compared.remote,
                         base.as_ref(),
-                    )
+                    );
+                    match step {
+                        Step::Apply if unsettled && local_nonempty => Step::Ask,
+                        step => step,
+                    }
                 }
             }
         };
+        if step == Step::Ask {
+            sync_state::set_playlist_question(conn, target, &compared)?;
+        }
         Ok(Decision {
             step,
             compared,

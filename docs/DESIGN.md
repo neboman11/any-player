@@ -680,7 +680,8 @@ The behavior follows Android §5.5 point by point:
   - Take a snapshot. Playlists that are the same on both sides are recorded as agreed, and settings and server addresses
     that are the same need no choice either. If the server has other playlists, a queue, or other settings or addresses,
     set `conflict_pending` and show the choice dialog ("Server already has synced data - choose which side to keep.").
-    Otherwise push local and confirm.
+    Otherwise push local and confirm. If only the playlists were deleted on the server since the last agreement, they are
+    not pushed; the question about playlists (§9.5) appears instead.
   - Cancel stops realtime updates and pushes until the next Connect or app start.
 - **Pull** (Settings button): when local playlists exist and playlist sync is on, ask "Which
   playlists do you want to keep?" with three choices: Keep server playlists / Keep this device's playlists / Cancel. The
@@ -776,7 +777,9 @@ seek when |Δ| > 2500 ms → play/pause.
     - Both sides hold the same playlists: record the base. Fields that only repeat a default do not count, nor does
       `track_count` of `union` playlists, which every device counts itself. The base holds each side with its own count.
       If anything else differs, the counts are compared like everything else.
-    - Connecting to an account without playlists: upload, unless both sides changed since the base.
+    - Connecting to an account without playlists: upload if there is no base or its server side was empty too, unless
+      the user has cancelled the question about these two versions. If the server had playlists, they were deleted
+      there: ask, as below.
     - The user has answered for exactly these two versions: do that. Any change of either side makes the answer void.
     - The server lost all playlists: ask.
     - No base, and only artwork addresses of songs differ: record the base.
@@ -784,6 +787,11 @@ seek when |Δ| > 2500 ms → play/pause.
     - Only one side changed: upload or import.
     - Both changed: ask, with or without pairs and whatever led to the comparison: a realtime event, an upload, the
       start or a new connection.
+  - A question stays in force until it is settled: the base is recorded because the user chose the server for exactly the
+    present versions, the local playlists were uploaded, or both sides are the same. Until then an import that would
+    replace local playlists asks instead, also when only the server changed since the base. An open question, "not now"
+    and an upload that is not confirmed settle nothing. The question is stored in `sync_playlist_answer` with the answer
+    `open` until the user gives one, so this holds after a restart. It includes the question on connecting.
   - An answer (keep local, use server, not now) is stored for the account until it is carried out, so it survives a
     failed upload, a lost reply and a restart. "Not now" keeps these two versions from being asked about again, except
     after Pull or Connect in Settings.

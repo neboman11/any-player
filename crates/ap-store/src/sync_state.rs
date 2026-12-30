@@ -156,6 +156,10 @@ impl PlaylistAnswer {
     }
 }
 
+/// Stands in place of a [`PlaylistAnswer`] for a question that has none, or none that still counts.
+/// Without a meaning for [`playlist_answer`].
+const OPEN: &str = "open";
+
 /// The answer to the last playlist question of `target`, with the playlists it was about.
 pub fn playlist_answer(
     conn: &Connection,
@@ -189,14 +193,36 @@ pub fn set_playlist_answer(
     about: &SyncSignatures,
     answer: PlaylistAnswer,
 ) -> Result<()> {
+    set_answer(conn, target, about, answer.as_str())
+}
+
+fn set_answer(conn: &Connection, target: &str, about: &SyncSignatures, answer: &str) -> Result<()> {
     conn.prepare_cached(
         "INSERT OR REPLACE INTO sync_playlist_answer (target, remote_sig, local_sig, answer)
          VALUES (?1, ?2, ?3, ?4)",
     )?
-    .execute(params![target, about.remote, about.local, answer.as_str()])?;
+    .execute(params![target, about.remote, about.local, answer])?;
     Ok(())
 }
 
+/// Records that a question about these playlists waits for an answer, in place of an earlier one.
+pub fn set_playlist_question(
+    conn: &Connection,
+    target: &str,
+    about: &SyncSignatures,
+) -> Result<()> {
+    set_answer(conn, target, about, OPEN)
+}
+
+/// Whether a playlist question of `target` has come up and was not settled since, whatever was
+/// answered.
+pub fn playlist_question_unsettled(conn: &Connection, target: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_playlist_answer WHERE target = ?1)")?
+        .query_row([target], |r| r.get(0))?)
+}
+
+/// The question is settled.
 pub fn clear_playlist_answer(conn: &Connection, target: &str) -> Result<()> {
     conn.prepare_cached("DELETE FROM sync_playlist_answer WHERE target = ?1")?
         .execute([target])?;
